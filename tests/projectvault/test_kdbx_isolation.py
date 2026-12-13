@@ -53,6 +53,30 @@ class KdbxIsolationTest(unittest.TestCase):
                         "Selected field did not round-trip",
                     )
 
+    def test_private_key_attachment_round_trips_without_plaintext_in_kdbx(self):
+        with tempfile.TemporaryDirectory(prefix="vault-attachment-") as directory:
+            root = Path(directory)
+            name = "SSH-key"
+            path, unlock, _ = self.create_fixture(root, name)
+            dummy_key = b"dummy-key-file\n" + secrets.token_bytes(64) + b"\x00\xff\n"
+            original = root / "dummy-key.bin"
+            original.write_bytes(dummy_key)
+            imported = self.run_cli(
+                "attachment-import", path, name, "private-key.bin", str(original), passwords=(unlock,)
+            )
+            self.assertEqual(imported.returncode, 0, "Could not import the synthetic key")
+            self.assertNotIn(dummy_key, path.read_bytes())
+
+            original.unlink()
+            recovered = root / "recovered-key.bin"
+            arguments = (name, "private-key.bin", str(recovered))
+            rejected = self.run_cli("attachment-export", path, *arguments, passwords=(secrets.token_hex(24),))
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertFalse(recovered.exists())
+            accepted = self.run_cli("attachment-export", path, *arguments, passwords=(unlock,))
+            self.assertEqual(accepted.returncode, 0, "Correct credentials did not export the synthetic key")
+            self.assertTrue(secrets.compare_digest(recovered.read_bytes(), dummy_key), "Key file bytes changed")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
