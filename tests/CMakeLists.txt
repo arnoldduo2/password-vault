@@ -201,3 +201,7 @@ endif()
 if(WITH_GUI_TESTS)
     add_subdirectory(gui)
 endif()
+
+add_unit_test(NAME testprojectvaultpayload
+        SOURCES projectvault/TestPayloadStore.cpp ../src/projectvault/PayloadStore.cpp
+        LIBS keepassxc_core Qt6::Test)
