@@ -1,0 +1,1715 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-only
+ */
+
+#include "ProjectVaultWidget.h"
+#include "Authenticator.h"
+#include "BackupService.h"
+#include "CloudBackup.h"
+#include "DeviceProtection.h"
+#include "PayloadStore.h"
+#include "gui/osutils/ScreenLockListener.h"
+#include "core/PasswordGenerator.h"
+#include "keys/CompositeKey.h"
+#include "keys/PasswordKey.h"
+
+#include <QApplication>
+#include <QComboBox>
+#include <QCheckBox>
+#include <QCloseEvent>
+#include <QCryptographicHash>
+#include <QDate>
+#include <QDesktopServices>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QFormLayout>
+#include <QFileInfo>
+#include <QFileDialog>
+#include <QHeaderView>
+#include <QKeySequence>
+#include <QLabel>
+#include <QInputDialog>
+#include <QLineEdit>
+#include <QLocale>
+#include <QListWidget>
+#include <QMessageBox>
+#include <QMenuBar>
+#include <QPlainTextEdit>
+#include <QPushButton>
+#include <QShortcut>
+#include <QScrollArea>
+#include <QScopedValueRollback>
+#include <QSaveFile>
+#include <QSettings>
+#include <QSignalBlocker>
+#include <QSplitter>
+#include <QStackedWidget>
+#include <QTableWidget>
+#include <QTabWidget>
+#include <QTimer>
+#include <QUrl>
+#include <QVBoxLayout>
+
+#include <algorithm>
+
+namespace ProjectVault
+{
+namespace
+{
+QSharedPointer<CompositeKey> payloadKey(QString& password)
+{
+    auto key = QSharedPointer<CompositeKey>::create();
+    key->addKey(QSharedPointer<PasswordKey>::create(password));
+    password.fill(QChar());
+    password.clear();
+    return key;
+}
+
+QLabel* label(const QString& text, const QString& role = {})
+{
+    auto* widget = new QLabel(text);
+    widget->setTextFormat(Qt::PlainText);
+    widget->setObjectName(role);
+    widget->setWordWrap(true);
+    return widget;
+}
+
+QComboBox* combo(const QString& heading, const QStringList& entries)
+{
+    auto* widget = new QComboBox();
+    widget->setAccessibleName(heading);
+    widget->addItems(entries);
+    return widget;
+}
+
+QTableWidget* table(const QString& name, const QStringList& headings)
+{
+    auto* widget = new QTableWidget(0, headings.size());
+    widget->setAccessibleName(name);
+    widget->setHorizontalHeaderLabels(headings);
+    widget->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+    widget->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+    widget->verticalHeader()->hide();
+    widget->verticalHeader()->setDefaultSectionSize(42);
+    widget->setSelectionBehavior(QAbstractItemView::SelectRows);
+    widget->setSelectionMode(QAbstractItemView::SingleSelection);
+    widget->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    widget->setShowGrid(false);
+    return widget;
+}
+
+void appendRow(QTableWidget* widget, int record, const QStringList& fields)
+{
+    const auto row = widget->rowCount();
+    widget->insertRow(row);
+    for (qsizetype column = 0; column < fields.size(); ++column) {
+        auto* cell = new QTableWidgetItem(fields[column]);
+        cell->setToolTip(QStringLiteral("<qt>%1</qt>").arg(fields[column].toHtmlEscaped()));
+        cell->setData(Qt::UserRole, record);
+        widget->setItem(row, column, cell);
+    }
+}
+} // namespace
+
+QVector<CatalogRecord> ProjectVaultWidget::sampleRecords() const
+{
+    return {
+          {tr("Claude API key"), m_projects[0], m_services[0], m_environments[0], m_types[0],
+           QStringLiteral("ANTHROPIC_API_KEY"), tr("Standard"), {}, tr("Nov 18, 2026"), tr("Feb 16, 2027"),
+           tr("Production API access for Project Brain."), {}},
+          {tr("ElevenLabs API key"), m_projects[1], m_services[1], m_environments[1], m_types[0],
+           QStringLiteral("ELEVENLABS_API_KEY"), tr("Standard"), {}, {}, {}, {}, {}},
+          {tr("VPS sudo login"), m_projects[2], m_services[2], m_environments[0], m_types[1],
+           {}, tr("Standard"), {}, {}, {}, {}, tr("Set a rotation date")},
+          {tr("Deploy key"), m_projects[2], m_services[2], m_environments[0], m_types[3],
+           QStringLiteral("BIZOS_DEPLOY_KEY"), tr("Independent vault"), QStringLiteral("Ed25519"),
+           tr("Sep 15, 2026"), tr("Dec 14, 2026"), tr("Dedicated production deployment key."), tr("Rotation due Dec 14")},
+          {tr("Claude dev key"), m_projects[1], m_services[0], m_environments[1], m_types[0],
+           QStringLiteral("ANTHROPIC_API_KEY"), tr("Standard"), {}, {}, {}, {}, {}}};
+}
+
+ProjectVaultWidget::ProjectVaultWidget(const QString& catalogPath, const QString& storageRoot)
+    : m_store(std::make_unique<CatalogStore>(catalogPath))
+    , m_storageRoot(storageRoot.isEmpty() ? QFileInfo(catalogPath).absolutePath() : storageRoot)
+    , m_payloadDirectory(QFileInfo(catalogPath).dir().filePath(QStringLiteral("payloads")))
+{
+    setWindowTitle(tr("Vaultwerk"));
+    setMinimumSize(900, 590);
+    resize(1110, 700);
+    m_expiry = new QTimer(this);
+    m_expiry->setSingleShot(true);
+    connect(m_expiry, &QTimer::timeout, this, [this] { maskSecret(false); });
+    m_idle = new QTimer(this);
+    m_idle->setObjectName(QStringLiteral("vaultIdleTimer"));
+    m_idle->setInterval(120000);
+    m_idle->setSingleShot(true);
+    connect(m_idle, &QTimer::timeout, this, &ProjectVaultWidget::lock);
+    m_clipExpiry = new QTimer(this);
+    m_clipExpiry->setSingleShot(true);
+    connect(m_clipExpiry, &QTimer::timeout, this, &ProjectVaultWidget::revokeClipboard);
+    m_backupSchedule = new QTimer(this);
+    m_backupSchedule->setInterval(60000);
+    connect(m_backupSchedule, &QTimer::timeout, this, &ProjectVaultWidget::runAutomaticBackup);
+    connect(qApp, &QApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
+        if (state != Qt::ApplicationActive) {
+            maskSecret(false);
+        }
+    });
+
+    m_pages = new QStackedWidget(this);
+    setCentralWidget(m_pages);
+    m_pages->addWidget(createUnlockPage());
+    m_workspace = createWorkspace();
+    m_pages->addWidget(m_workspace);
+    auto* settings = menuBar()->addMenu(tr("Settings"));
+    settings->addAction(tr("Backup && Restore"), this, &ProjectVaultWidget::backupSettings);
+    settings->addAction(tr("Authenticator"), this, &ProjectVaultWidget::configureAuthenticator);
+    m_navigation->setCurrentRow(0);
+    updateUnlockPage();
+    m_password->setFocus();
+    qApp->installEventFilter(this);
+    if (QApplication::platformName() == QStringLiteral("windows")) {
+        auto* screenLock = new ScreenLockListener(this);
+        connect(screenLock, &ScreenLockListener::screenLocked, this, &ProjectVaultWidget::lock);
+    }
+
+    auto* searchShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+K")), this);
+    connect(searchShortcut, &QShortcut::activated, this, [this] {
+        if (m_pages->currentWidget() == m_workspace && m_view != View::Audit) {
+            m_search->setFocus();
+            m_search->selectAll();
+        }
+    });
+}
+
+QWidget* ProjectVaultWidget::createUnlockPage()
+{
+    auto* page = new QWidget();
+    page->setObjectName(QStringLiteral("unlockPage"));
+    auto* layout = new QVBoxLayout(page);
+    auto* card = new QWidget();
+    card->setObjectName(QStringLiteral("unlockCard"));
+    card->setFixedWidth(370);
+    auto* fields = new QVBoxLayout(card);
+    fields->setContentsMargins(27, 27, 27, 27);
+    fields->setSpacing(13);
+    fields->addWidget(label(tr("VAULTWERK"), QStringLiteral("brand")));
+    m_unlockTitle = label({}, QStringLiteral("heading"));
+    fields->addWidget(m_unlockTitle);
+    m_password = new QLineEdit();
+    m_password->setEchoMode(QLineEdit::Password);
+    m_password->setPlaceholderText(tr("Catalog master password"));
+    m_password->setAccessibleName(tr("Catalog master password"));
+    fields->addWidget(m_password);
+    m_confirm = new QLineEdit();
+    m_confirm->setEchoMode(QLineEdit::Password);
+    m_confirm->setPlaceholderText(tr("Confirm master password"));
+    m_confirm->setAccessibleName(tr("Confirm master password"));
+    fields->addWidget(m_confirm);
+    m_unlockStatus = label({}, QStringLiteral("muted"));
+    fields->addWidget(m_unlockStatus);
+    m_open = new QPushButton();
+    m_open->setObjectName(QStringLiteral("primary"));
+    fields->addWidget(m_open);
+    auto* sample = new QPushButton(tr("Open sample vault"));
+    fields->addWidget(sample);
+    auto* restore = new QPushButton(tr("Restore from file"));
+    fields->addWidget(restore);
+    layout->addWidget(card, 0, Qt::AlignCenter);
+    connect(m_open, &QPushButton::clicked, this, &ProjectVaultWidget::openCatalog);
+    connect(m_password, &QLineEdit::returnPressed, this, &ProjectVaultWidget::openCatalog);
+    connect(m_confirm, &QLineEdit::returnPressed, this, &ProjectVaultWidget::openCatalog);
+    connect(sample, &QPushButton::clicked, this, [this] { enterWorkspace(true); });
+    connect(restore, &QPushButton::clicked, this, &ProjectVaultWidget::restoreBackup);
+    return page;
+}
+
+void ProjectVaultWidget::backupSettings()
+{
+    maskSecret();
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Backup & Restore"));
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* backup = new QPushButton(tr("Save encrypted backup"));
+    backup->setEnabled(m_store->isOpen());
+    auto* automatic = new QPushButton(tr("Automatic backups"));
+    auto* restore = new QPushButton(tr("Restore from file"));
+    auto* cloud = new QPushButton(tr("Cloud backups"));
+    layout->addWidget(backup);
+    layout->addWidget(automatic);
+    layout->addWidget(restore);
+    layout->addWidget(cloud);
+    connect(backup, &QPushButton::clicked, &dialog, [this, &dialog] {
+        dialog.accept();
+        saveBackup();
+    });
+    connect(restore, &QPushButton::clicked, &dialog, [this, &dialog] {
+        dialog.accept();
+        restoreBackup();
+    });
+    connect(automatic, &QPushButton::clicked, &dialog, [this, &dialog] {
+        dialog.accept();
+        automaticBackupSettings();
+    });
+    connect(cloud, &QPushButton::clicked, &dialog, [this, &dialog] {
+        dialog.accept();
+        cloudBackupSettings();
+    });
+    dialog.exec();
+}
+
+void ProjectVaultWidget::cloudBackupSettings()
+{
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Cloud backups"));
+    auto* fields = new QFormLayout(&dialog);
+    auto* provider = combo(tr("Backup provider"), {tr("Google Drive"), tr("OneDrive"), tr("MyStorage")});
+    fields->addRow(tr("Provider"), provider);
+    auto* connectAccount = new QPushButton(tr("Connect account"));
+    auto* upload = new QPushButton(tr("Upload encrypted backup"));
+    auto* download = new QPushButton(tr("Restore a cloud backup"));
+    upload->setEnabled(m_store->isOpen());
+    fields->addRow(connectAccount);
+    fields->addRow(upload);
+    fields->addRow(download);
+    const auto selectedProvider = [provider] { return static_cast<BackupProvider>(provider->currentIndex()); };
+    connect(connectAccount, &QPushButton::clicked, &dialog, [&] {
+        const auto choice = selectedProvider();
+        const auto gateway = choice == BackupProvider::MyStorage;
+        bool accepted = false;
+        const auto identifier = QInputDialog::getText(&dialog,
+                                                      tr("Connect backup provider"),
+                                                      gateway ? tr("MyStorage backup gateway HTTPS address")
+                                                              : tr("Registered desktop OAuth client ID"),
+                                                      QLineEdit::Normal,
+                                                      {},
+                                                      &accepted).trimmed();
+        if (!accepted || identifier.isEmpty()) {
+            return;
+        }
+        QString secret;
+        if (gateway || choice == BackupProvider::GoogleDrive) {
+            secret = QInputDialog::getText(&dialog,
+                                           tr("Connect backup provider"),
+                                           gateway ? tr("Vaultwerk gateway access key") : tr("Desktop OAuth client secret"),
+                                           QLineEdit::Password,
+                                           {},
+                                           &accepted);
+        }
+        if (!accepted) {
+            secret.fill(QChar());
+            return;
+        }
+        CloudBackup account(choice, m_storageRoot, &dialog);
+        QString error;
+        const auto connected = account.connectAccount(identifier, secret, error);
+        secret.fill(QChar());
+        if (connected) {
+            QMessageBox::information(&dialog, tr("Connection saved"), tr("Backup account connected."));
+        } else {
+            QMessageBox::warning(&dialog, tr("Connection failed"), error);
+        }
+    });
+    connect(upload, &QPushButton::clicked, &dialog, [&] {
+        bool accepted = false;
+        auto password = QInputDialog::getText(&dialog, tr("Backup recovery password"), tr("Recovery password"),
+                                              QLineEdit::Password, {}, &accepted);
+        QString confirmation;
+        if (accepted && !password.trimmed().isEmpty()) {
+            confirmation = QInputDialog::getText(&dialog, tr("Backup recovery password"), tr("Confirm recovery password"),
+                                                 QLineEdit::Password, {}, &accepted);
+        }
+        if (!accepted || password.isEmpty() || password != confirmation) {
+            password.fill(QChar());
+            confirmation.fill(QChar());
+            return;
+        }
+        QTemporaryDir temporary;
+        const auto path = temporary.filePath(QStringLiteral("upload.vwbak"));
+        QString error;
+        const auto staged = temporary.isValid() && BackupService::save(path, password, *m_store, m_payloadDirectory, error);
+        password.fill(QChar());
+        confirmation.fill(QChar());
+        CloudBackup account(selectedProvider(), m_storageRoot, &dialog);
+        if (staged && account.upload(path, error)) {
+            QMessageBox::information(&dialog, tr("Backup uploaded"), tr("The provider confirmed the encrypted backup upload."));
+        } else {
+            QMessageBox::warning(&dialog, tr("Backup failed"), error.isEmpty() ? tr("Could not stage the backup.") : error);
+        }
+    });
+    connect(download, &QPushButton::clicked, &dialog, [&] {
+        CloudBackup account(selectedProvider(), m_storageRoot, &dialog);
+        QString error;
+        const auto files = account.list(error);
+        if (files.isEmpty()) {
+            QMessageBox::information(&dialog, tr("Cloud backups"), error.isEmpty() ? tr("No backups found.") : error);
+            return;
+        }
+        QStringList names;
+        for (qsizetype i = 0; i < files.size(); ++i) {
+            const auto& file = files[i];
+            const auto date = QDateTime::fromString(file.date, Qt::ISODate);
+            names.append(date.isValid() ? tr("%1. %2  %3").arg(i + 1).arg(file.name, QLocale().toString(date.toLocalTime()))
+                                        : tr("%1. %2").arg(i + 1).arg(file.name));
+        }
+        bool accepted = false;
+        const auto name = QInputDialog::getItem(&dialog, tr("Choose backup"), tr("Dated backup"), names, 0, false, &accepted);
+        const auto index = names.indexOf(name);
+        if (!accepted || index < 0) {
+            return;
+        }
+        QTemporaryDir temporary;
+        const auto path = temporary.filePath(QStringLiteral("download.vwbak"));
+        if (!temporary.isValid() || !account.download(files[index], path, error)) {
+            QMessageBox::warning(&dialog, tr("Download failed"), error.isEmpty() ? tr("Could not stage the download.") : error);
+            return;
+        }
+        dialog.accept();
+        restoreBackupFrom(path);
+    });
+    dialog.exec();
+}
+
+void ProjectVaultWidget::automaticBackupSettings()
+{
+    QSettings settings(backupSettingsPath(), QSettings::IniFormat);
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Automatic backups"));
+    auto* fields = new QFormLayout(&dialog);
+    auto* enabled = new QCheckBox(tr("Save a daily backup while the catalog is unlocked"));
+    enabled->setChecked(settings.value(QStringLiteral("enabled")).toBool());
+    fields->addRow(enabled);
+    auto* folder = new QLineEdit(settings.value(QStringLiteral("folder")).toString());
+    auto* browse = new QPushButton(tr("Choose folder"));
+    fields->addRow(tr("Destination folder"), folder);
+    fields->addRow(browse);
+    auto* provider = combo(tr("Optional upload"),
+                           {tr("Folder only"), tr("Google Drive"), tr("OneDrive"), tr("MyStorage")});
+    provider->setCurrentIndex(settings.value(QStringLiteral("provider"), 0).toInt());
+    fields->addRow(tr("Optional upload"), provider);
+    connect(browse, &QPushButton::clicked, &dialog, [&] {
+        const auto selected = QFileDialog::getExistingDirectory(&dialog, tr("Choose backup folder"), folder->text());
+        if (!selected.isEmpty()) {
+            folder->setText(selected);
+        }
+    });
+    fields->addRow(label(tr("A local or synced folder receives dated encrypted files. Cloud upload is handled by your sync app.")));
+    auto* recovery = new QLineEdit();
+    recovery->setEchoMode(QLineEdit::Password);
+    auto* confirmation = new QLineEdit();
+    confirmation->setEchoMode(QLineEdit::Password);
+    fields->addRow(tr("Set or update recovery password"), recovery);
+    fields->addRow(tr("Confirm recovery password"), confirmation);
+    auto* status = label(settings.value(QStringLiteral("status")).toString(), QStringLiteral("muted"));
+    fields->addRow(status);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
+    fields->addRow(buttons);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+        auto protectedPassword = settings.value(QStringLiteral("password")).toByteArray();
+        if (enabled->isChecked()) {
+            if (!QFileInfo(folder->text().trimmed()).isDir() || recovery->text() != confirmation->text()) {
+                status->setText(tr("Choose an existing folder and enter matching passwords."));
+                return;
+            }
+            if (!recovery->text().isEmpty()) {
+                auto password = recovery->text().toUtf8();
+                protectedPassword = protectDeviceData(password);
+                password.fill(0);
+            }
+            if (protectedPassword.isEmpty()) {
+                status->setText(tr("Enter a recovery password Windows can protect on this device."));
+                return;
+            }
+            settings.setValue(QStringLiteral("folder"), folder->text().trimmed());
+            settings.setValue(QStringLiteral("provider"), provider->currentIndex());
+            settings.setValue(QStringLiteral("password"), protectedPassword);
+            settings.remove(QStringLiteral("lastAttempt"));
+            settings.remove(QStringLiteral("lastLocalAttempt"));
+            settings.remove(QStringLiteral("lastSuccess"));
+            settings.remove(QStringLiteral("pendingFile"));
+            settings.remove(QStringLiteral("pendingHash"));
+        } else {
+            settings.remove(QStringLiteral("password"));
+        }
+        settings.setValue(QStringLiteral("enabled"), enabled->isChecked());
+        settings.sync();
+        if (settings.status() != QSettings::NoError) {
+            status->setText(tr("Could not save the automatic backup settings."));
+            return;
+        }
+        dialog.accept();
+    });
+    if (dialog.exec() == QDialog::Accepted) {
+        runAutomaticBackup();
+    }
+}
+
+QString ProjectVaultWidget::backupSettingsPath() const
+{
+    return QFileInfo(m_payloadDirectory.absolutePath()).dir().filePath(QStringLiteral("backup-settings.ini"));
+}
+
+void ProjectVaultWidget::runAutomaticBackup()
+{
+    if (!m_store->isOpen() || m_runningBackup) {
+        return;
+    }
+    const QScopedValueRollback<bool> running(m_runningBackup, true);
+    QSettings settings(backupSettingsPath(), QSettings::IniFormat);
+    const auto now = QDateTime::currentSecsSinceEpoch();
+    const auto pending = settings.value(QStringLiteral("pendingFile")).toString();
+    const auto provider = settings.value(QStringLiteral("provider")).toInt();
+    const bool localDue = now - settings.value(QStringLiteral("lastSuccess")).toLongLong() >= 24 * 60 * 60;
+    if (!settings.value(QStringLiteral("enabled")).toBool()) {
+        return;
+    }
+    if (!localDue && !pending.isEmpty() && provider >= 1 && provider <= 3
+        && now - settings.value(QStringLiteral("lastAttempt")).toLongLong() >= 15 * 60) {
+        settings.setValue(QStringLiteral("lastAttempt"), now);
+        const auto hash = settings.value(QStringLiteral("pendingHash")).toByteArray();
+        CloudBackup account(static_cast<BackupProvider>(provider - 1), m_storageRoot, this);
+        QString error;
+        if (hash.size() == 32 && account.upload(pending, error, hash)) {
+            settings.remove(QStringLiteral("pendingFile"));
+            settings.remove(QStringLiteral("pendingHash"));
+            settings.setValue(QStringLiteral("status"), tr("Provider confirmed upload of %1.").arg(QFileInfo(pending).fileName()));
+        } else {
+            settings.setValue(QStringLiteral("status"), tr("Upload pending. %1").arg(error));
+        }
+        settings.sync();
+        return;
+    }
+    if (!localDue || now - settings.value(QStringLiteral("lastLocalAttempt")).toLongLong() < 15 * 60) {
+        return;
+    }
+    settings.setValue(QStringLiteral("lastLocalAttempt"), now);
+    const auto folder = settings.value(QStringLiteral("folder")).toString();
+    auto bytes = unprotectDeviceData(settings.value(QStringLiteral("password")).toByteArray());
+    auto recovery = QString::fromUtf8(bytes);
+    bytes.fill(0);
+    QString error;
+    if (recovery.isEmpty()) {
+        error = tr("Windows could not unlock the saved backup password.");
+    } else if (!QFileInfo(folder).isDir()) {
+        error = tr("The automatic backup folder is unavailable.");
+    } else {
+        const auto filename = QStringLiteral("Vaultwerk-%1-%2.vwbak")
+                                  .arg(QDateTime::currentDateTimeUtc().toString(QStringLiteral("yyyyMMdd-HHmmss")),
+                                       QUuid::createUuid().toString(QUuid::WithoutBraces));
+        const auto path = QDir(folder).filePath(filename);
+        if (BackupService::save(path, recovery, *m_store, m_payloadDirectory, error)) {
+            settings.setValue(QStringLiteral("lastSuccess"), now);
+            settings.setValue(QStringLiteral("status"), tr("Last backup saved to %1").arg(folder));
+            if (provider >= 1 && provider <= 3) {
+                QFile file(path);
+                QCryptographicHash hash(QCryptographicHash::Sha256);
+                if (file.open(QIODevice::ReadOnly) && hash.addData(&file)) {
+                    settings.setValue(QStringLiteral("pendingFile"), path);
+                    settings.setValue(QStringLiteral("pendingHash"), hash.result());
+                    settings.remove(QStringLiteral("lastAttempt"));
+                    settings.setValue(QStringLiteral("status"), tr("Backup saved locally. Cloud upload pending."));
+                }
+            }
+        }
+    }
+    recovery.fill(QChar());
+    if (!error.isEmpty()) {
+        settings.setValue(QStringLiteral("status"), error);
+    }
+    settings.sync();
+}
+
+void ProjectVaultWidget::configureAuthenticator()
+{
+    maskSecret();
+    if (!m_store->isOpen()) {
+        QMessageBox::information(this, tr("Authenticator"), tr("Unlock your real vault to set up Authenticator."));
+        return;
+    }
+    const bool recovery = !m_store->authenticator().isEmpty();
+    QDialog dialog(this);
+    dialog.setWindowTitle(recovery ? tr("Re-enroll Authenticator") : tr("Set up Authenticator"));
+    auto seed = Authenticator::newSeed();
+    auto recoveryCode = Authenticator::newRecoveryCode();
+    auto* form = new QFormLayout(&dialog);
+    form->addRow(label(tr("In Google Authenticator, choose Enter a setup key and add this time-based key.")));
+    form->addRow(tr("Setup key"), label(seed));
+    form->addRow(tr("New recovery code"), label(recoveryCode));
+    form->addRow(label(tr("Save the recovery code separately. You will need it to re-enroll after restoring a backup.")));
+    auto* catalogPassword = new QLineEdit();
+    catalogPassword->setEchoMode(QLineEdit::Password);
+    form->addRow(tr("Catalog password"), catalogPassword);
+    auto* previous = new QLineEdit(&dialog);
+    previous->setEchoMode(QLineEdit::Password);
+    if (recovery) {
+        form->addRow(tr("Previous recovery code"), previous);
+    } else {
+        previous->hide();
+    }
+    auto* code = new QLineEdit();
+    code->setMaxLength(6);
+    form->addRow(tr("Current Authenticator code"), code);
+    auto* status = label({}, QStringLiteral("muted"));
+    form->addRow(status);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
+    form->addRow(buttons);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+        auto password = catalogPassword->text();
+        catalogPassword->setText({});
+        if (password.isEmpty() || !m_store->usesKey(*payloadKey(password))) {
+            status->setText(tr("Enter the current catalog password."));
+            return;
+        }
+        const auto now = QDateTime::currentSecsSinceEpoch();
+        if (!Authenticator::matchesCode(seed, code->text(), now)) {
+            status->setText(tr("Enter a current code from the new Authenticator entry."));
+            return;
+        }
+        QString error;
+        if (!BackupService::rememberAuthenticator(m_storageRoot, error)
+            || !Authenticator::enroll(*m_store, seed, recoveryCode, previous->text(), code->text(), now, error)) {
+            status->setText(error);
+            return;
+        }
+        dialog.accept();
+    });
+    dialog.exec();
+    seed.fill(QChar());
+    recoveryCode.fill(QChar());
+    catalogPassword->setText({});
+    previous->setText({});
+    code->setText({});
+}
+
+bool ProjectVaultWidget::approveAuthenticator(const CatalogRecord& record, SecretAction action)
+{
+    const auto state = m_store->authenticator();
+    if (state.isEmpty()) {
+        if (BackupService::authenticatorRequired(m_storageRoot)) {
+            m_status->setText(tr("Complete Authenticator enrollment in Settings."));
+            return false;
+        }
+        return true;
+    }
+    if (state.value(QStringLiteral("recoveryRequired")).toBool()) {
+        m_status->setText(tr("Re-enroll Authenticator in Settings with your recovery code."));
+        return false;
+    }
+    const auto id = record.id.toString().toStdString();
+    const auto request = m_access.begin(id, action);
+    bool accepted = false;
+    auto code = QInputDialog::getText(this,
+                                      tr("Authenticator approval"),
+                                      tr("Current six-digit code"),
+                                      QLineEdit::Password,
+                                      {},
+                                      &accepted);
+    const auto index = selectedRecord();
+    if (!accepted || index < 0 || m_records[index].id != record.id || !m_store->isOpen()
+        || !m_access.consume(request, id, action)) {
+        code.fill(QChar());
+        m_access.invalidate();
+        return false;
+    }
+    QString error;
+    const auto approved = Authenticator::approve(*m_store, code, QDateTime::currentSecsSinceEpoch(), error);
+    code.fill(QChar());
+    if (!approved) {
+        m_status->setText(error);
+    }
+    return approved;
+}
+
+void ProjectVaultWidget::saveBackup()
+{
+    if (!m_store->isOpen()) {
+        return;
+    }
+    const auto path = QFileDialog::getSaveFileName(
+        this,
+        tr("Save encrypted backup"),
+        QStringLiteral("Vaultwerk-%1.vwbak").arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd-HHmmss"))),
+        tr("Vaultwerk backup (*.vwbak)"));
+    if (path.isEmpty()) {
+        return;
+    }
+    bool accepted = false;
+    auto password = QInputDialog::getText(this, tr("Backup recovery password"), tr("Recovery password"),
+                                          QLineEdit::Password, {}, &accepted);
+    if (!accepted || password.trimmed().isEmpty()) {
+        password.fill(QChar());
+        return;
+    }
+    auto confirmation = QInputDialog::getText(this, tr("Backup recovery password"), tr("Confirm recovery password"),
+                                              QLineEdit::Password, {}, &accepted);
+    QString error;
+    if (accepted && password != confirmation) {
+        error = tr("The recovery passwords did not match.");
+    } else if (accepted && BackupService::save(path, password, *m_store, m_payloadDirectory, error)) {
+        QMessageBox::information(this, tr("Backup saved"), tr("Encrypted backup saved to %1.").arg(path));
+    }
+    password.fill(QChar());
+    confirmation.fill(QChar());
+    if (!error.isEmpty()) {
+        QMessageBox::warning(this, tr("Backup failed"), error);
+    }
+}
+
+void ProjectVaultWidget::restoreBackup()
+{
+    maskSecret();
+    const auto source = QFileDialog::getOpenFileName(
+        this, tr("Restore from file"), {}, tr("Vaultwerk backup (*.vwbak);;All files (*)"));
+    if (source.isEmpty()) {
+        return;
+    }
+    restoreBackupFrom(source);
+}
+
+void ProjectVaultWidget::restoreBackupFrom(const QString& source)
+{
+    bool accepted = false;
+    auto recovery = QInputDialog::getText(this, tr("Unlock backup"), tr("Backup recovery password"),
+                                          QLineEdit::Password, {}, &accepted);
+    if (!accepted || recovery.trimmed().isEmpty()) {
+        recovery.fill(QChar());
+        return;
+    }
+    auto original = QInputDialog::getText(this, tr("Recovered catalog"), tr("Original catalog password"),
+                                          QLineEdit::Password, {}, &accepted);
+    QString newPassword;
+    if (accepted && !original.isEmpty()) {
+        newPassword = QInputDialog::getText(this, tr("Recovered catalog"), tr("New catalog password (optional)"),
+                                            QLineEdit::Password, {}, &accepted);
+    }
+    QString error;
+    if (accepted && !newPassword.isEmpty()) {
+        auto confirmation = QInputDialog::getText(this, tr("Recovered catalog"), tr("Confirm the new catalog password"),
+                                                  QLineEdit::Password, {}, &accepted);
+        if (accepted && confirmation != newPassword) {
+            error = tr("The new catalog passwords did not match.");
+            accepted = false;
+        }
+        confirmation.fill(QChar());
+    }
+    std::unique_ptr<PreparedRestore> prepared;
+    if (accepted && !original.isEmpty()) {
+        prepared = BackupService::prepare(m_storageRoot, source, recovery, original, newPassword, error);
+    }
+    recovery.fill(QChar());
+    original.fill(QChar());
+    newPassword.fill(QChar());
+    if (!prepared) {
+        if (!error.isEmpty()) {
+            QMessageBox::warning(this, tr("Restore failed"), error);
+        }
+        return;
+    }
+    const auto question = tr("Activate the backup from %1? The previous vault files will be kept.")
+                              .arg(QLocale().toString(prepared->created().toLocalTime(), QLocale::ShortFormat));
+    if (QMessageBox::question(this, tr("Activate restored vault"), question, QMessageBox::Yes | QMessageBox::Cancel,
+                              QMessageBox::Cancel) != QMessageBox::Yes) {
+        return;
+    }
+    if (!prepared->activate(m_storageRoot, error)) {
+        QMessageBox::warning(this, tr("Restore failed"), error);
+        return;
+    }
+    lock();
+    const auto catalog = BackupService::activeCatalog(m_storageRoot, error);
+    m_store = std::make_unique<CatalogStore>(catalog);
+    m_payloadDirectory = QFileInfo(catalog).dir().filePath(QStringLiteral("payloads"));
+    updateUnlockPage();
+    m_unlockStatus->setText(error.isEmpty() ? tr("Backup restored. Enter the restored catalog password.") : error);
+}
+
+void ProjectVaultWidget::updateUnlockPage()
+{
+    m_createCatalog = !m_store->exists();
+    m_unlockTitle->setText(m_createCatalog ? tr("Create your catalog") : tr("Unlock your catalog"));
+    m_open->setText(m_createCatalog ? tr("Create encrypted catalog") : tr("Unlock catalog"));
+    m_confirm->setVisible(m_createCatalog);
+    m_unlockStatus->setText(m_createCatalog ? tr("Choose a separate master password for your catalog.") : QString());
+}
+
+void ProjectVaultWidget::openCatalog()
+{
+    if (m_createCatalog && (m_password->text().trimmed().isEmpty() || m_password->text() != m_confirm->text())) {
+        m_unlockStatus->setText(tr("Enter the same non-empty master password in both fields."));
+        return;
+    }
+    QString error;
+    if (m_store->open(m_password->text(), m_createCatalog, error)) {
+        enterWorkspace(false);
+        return;
+    }
+    updateUnlockPage();
+    m_unlockStatus->setText(error);
+    m_password->setText({});
+    m_confirm->setText({});
+    m_password->setFocus();
+}
+
+void ProjectVaultWidget::enterWorkspace(bool sample)
+{
+    m_password->setText({});
+    m_confirm->setText({});
+    m_sample = sample;
+    m_records = sample ? sampleRecords() : m_store->records();
+    refreshChoices();
+    m_workspaceStatus->setText(sample ? tr("Sample vault") : tr("Encrypted catalog"));
+    setWindowTitle(sample ? tr("Vaultwerk - Sample vault") : tr("Vaultwerk"));
+    m_pages->setCurrentWidget(m_workspace);
+    if (!sample) {
+        m_idle->start();
+        m_backupSchedule->start();
+        QTimer::singleShot(0, this, &ProjectVaultWidget::runAutomaticBackup);
+    }
+    m_navigation->setCurrentRow(0);
+    navigate(0);
+    m_search->setFocus();
+}
+
+void ProjectVaultWidget::refreshChoices()
+{
+    QStringList projects;
+    QStringList services;
+    for (const auto& record : m_records) {
+        projects.append(record.project);
+        services.append(record.service);
+    }
+    projects.removeDuplicates();
+    services.removeDuplicates();
+    projects.sort(Qt::CaseInsensitive);
+    services.sort(Qt::CaseInsensitive);
+    const QSignalBlocker navigationBlocker(m_navigation);
+    const QSignalBlocker serviceBlocker(m_service);
+    m_navigation->setCurrentRow(0);
+    while (m_navigation->count() > 4) {
+        delete m_navigation->takeItem(4);
+    }
+    m_navigation->addItems(projects);
+    m_service->clear();
+    m_service->addItem(tr("All services"));
+    m_service->addItems(services);
+}
+
+QWidget* ProjectVaultWidget::createWorkspace()
+{
+    auto* workspace = new QWidget();
+    auto* layout = new QHBoxLayout(workspace);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+
+    auto* rail = new QWidget();
+    rail->setObjectName(QStringLiteral("rail"));
+    rail->setFixedWidth(175);
+    auto* navigation = new QVBoxLayout(rail);
+    navigation->setContentsMargins(12, 23, 12, 15);
+    navigation->setSpacing(12);
+    navigation->addWidget(label(tr("Vaultwerk"), QStringLiteral("brand")));
+    m_workspaceStatus = label({}, QStringLiteral("muted"));
+    navigation->addWidget(m_workspaceStatus);
+    m_navigation = new QListWidget();
+    m_navigation->setAccessibleName(tr("Vault and projects"));
+    m_navigation->addItems({tr("Vault"), tr("Services"), tr("Security audit")});
+    auto* projects = new QListWidgetItem(tr("PROJECTS"), m_navigation);
+    projects->setFlags(Qt::NoItemFlags);
+    m_navigation->addItems(m_projects);
+    navigation->addWidget(m_navigation, 1);
+    auto* lockButton = new QPushButton(tr("Lock vault"));
+    navigation->addWidget(lockButton);
+    connect(lockButton, &QPushButton::clicked, this, &ProjectVaultWidget::lock);
+    layout->addWidget(rail);
+
+    auto* body = new QVBoxLayout();
+    body->setContentsMargins(20, 19, 20, 16);
+    body->setSpacing(14);
+    auto* top = new QHBoxLayout();
+    m_title = label(tr("All credentials"), QStringLiteral("heading"));
+    top->addWidget(m_title, 1);
+    auto* views = combo(tr("Catalog layout"), {tr("Inspector"), tr("Wide catalog")});
+    top->addWidget(views);
+    m_add = new QPushButton(tr("Add credential"));
+    m_add->setObjectName(QStringLiteral("primary"));
+    top->addWidget(m_add);
+    body->addLayout(top);
+
+    m_filters = new QWidget();
+    auto* filters = new QHBoxLayout(m_filters);
+    filters->setContentsMargins(0, 0, 0, 0);
+    m_search = new QLineEdit();
+    m_search->setAccessibleName(tr("Search catalog metadata"));
+    m_search->setPlaceholderText(tr("Search names or variables    Ctrl+K"));
+    m_search->setClearButtonEnabled(true);
+    filters->addWidget(m_search, 1);
+    m_service = combo(tr("Service"), QStringList{tr("All services")} + m_services);
+    m_environment = combo(tr("Environment"), QStringList{tr("All environments")} + m_environments);
+    m_type = combo(tr("Credential type"), QStringList{tr("All types")} + m_types);
+    for (auto* filter : {m_service, m_environment, m_type}) {
+        filters->addWidget(filter);
+        connect(filter, &QComboBox::currentIndexChanged, this, &ProjectVaultWidget::refreshCatalog);
+    }
+    body->addWidget(m_filters);
+    m_views = new QStackedWidget();
+    body->addWidget(m_views, 1);
+    layout->addLayout(body, 1);
+
+    m_splitter = new QSplitter(Qt::Horizontal);
+    m_splitter->setChildrenCollapsible(false);
+    auto* results = new QWidget();
+    auto* resultsLayout = new QVBoxLayout(results);
+    resultsLayout->setContentsMargins(0, 0, 0, 0);
+    m_catalog = table(tr("Credentials"), {tr("Credential"), tr("Project"), tr("Environment"), tr("Service")});
+    resultsLayout->addWidget(m_catalog);
+    m_count = label({}, QStringLiteral("muted"));
+    resultsLayout->addWidget(m_count);
+    m_splitter->addWidget(results);
+    m_splitter->addWidget(createInspector());
+    m_splitter->setStretchFactor(0, 2);
+    m_splitter->setStretchFactor(1, 1);
+    m_splitter->setSizes({560, 330});
+    m_views->addWidget(m_splitter);
+    m_auditPage = createAudit();
+    m_views->addWidget(m_auditPage);
+
+    connect(views, &QComboBox::currentIndexChanged, this, [this](int index) { setWideCatalog(index == 1); });
+    connect(m_search, &QLineEdit::textChanged, this, &ProjectVaultWidget::refreshCatalog);
+    connect(m_catalog, &QTableWidget::currentCellChanged, this, [this] { showSelected(); });
+    connect(m_navigation, &QListWidget::currentRowChanged, this, &ProjectVaultWidget::navigate);
+    connect(m_add, &QPushButton::clicked, this, [this] { editMetadata(true); });
+    return workspace;
+}
+
+QWidget* ProjectVaultWidget::createInspector()
+{
+    auto* inspector = new QWidget();
+    inspector->setObjectName(QStringLiteral("inspector"));
+    inspector->setMinimumWidth(275);
+    auto* layout = new QVBoxLayout(inspector);
+    layout->setContentsMargins(15, 14, 15, 14);
+    m_recordTitle = label({}, QStringLiteral("recordTitle"));
+    m_recordSubtitle = label({}, QStringLiteral("muted"));
+    layout->addWidget(m_recordTitle);
+    layout->addWidget(m_recordSubtitle);
+    m_tabs = new QTabWidget();
+    auto* credentials = new QWidget();
+    auto* fields = new QVBoxLayout(credentials);
+    m_metadata = label({});
+    fields->addWidget(m_metadata);
+    m_secret = label({}, QStringLiteral("secret"));
+    m_secret->setAccessibleName(tr("Credential value"));
+    auto* scroll = new QScrollArea();
+    scroll->setWidgetResizable(true);
+    scroll->setWidget(m_secret);
+    scroll->setFixedHeight(64);
+    m_secretPanel = scroll;
+    fields->addWidget(scroll);
+    auto* actions = new QHBoxLayout();
+    m_reveal = new QPushButton(tr("Reveal"));
+    m_reveal->setObjectName(QStringLiteral("primary"));
+    m_copy = new QPushButton(tr("Copy"));
+    m_storePayload = new QPushButton(tr("Store value"));
+    m_import = new QPushButton(tr("Import file"));
+    m_export = new QPushButton(tr("Export file"));
+    actions->addWidget(m_reveal);
+    actions->addWidget(m_copy);
+    actions->addWidget(m_storePayload);
+    actions->addWidget(m_import);
+    actions->addWidget(m_export);
+    actions->addStretch(1);
+    fields->addLayout(actions);
+    m_status = label({}, QStringLiteral("muted"));
+    fields->addWidget(m_status);
+    m_edit = new QPushButton(tr("Edit metadata"));
+    m_delete = new QPushButton(tr("Delete credential"));
+    m_console = new QPushButton(tr("Open provider console"));
+    auto* metadataActions = new QHBoxLayout();
+    metadataActions->addWidget(m_edit);
+    metadataActions->addWidget(m_console);
+    metadataActions->addStretch();
+    fields->addLayout(metadataActions);
+    fields->addWidget(m_delete, 0, Qt::AlignLeft);
+    fields->addStretch();
+    m_tabs->addTab(credentials, tr("Credentials"));
+    m_rotation = label({});
+    m_rotation->setMargin(10);
+    m_rotation->setAlignment(Qt::AlignTop);
+    m_tabs->addTab(m_rotation, tr("Rotation"));
+    m_notes = label({});
+    m_notes->setMargin(10);
+    m_notes->setAlignment(Qt::AlignTop);
+    m_tabs->addTab(m_notes, tr("Notes"));
+    layout->addWidget(m_tabs, 1);
+    connect(m_tabs, &QTabWidget::currentChanged, this, [this] { maskSecret(); });
+    connect(m_reveal, &QPushButton::clicked, this, [this] {
+        if (m_sample) {
+            requestSampleAction(true);
+        } else {
+            revealPayload();
+        }
+    });
+    connect(m_copy, &QPushButton::clicked, this, [this] {
+        if (m_sample) {
+            requestSampleAction(false);
+        } else {
+            copyPayload();
+        }
+    });
+    connect(m_storePayload, &QPushButton::clicked, this, [this] { storePayload(false); });
+    connect(m_import, &QPushButton::clicked, this, [this] { storePayload(true); });
+    connect(m_export, &QPushButton::clicked, this, &ProjectVaultWidget::exportPayload);
+    connect(m_edit, &QPushButton::clicked, this, [this] { editMetadata(false); });
+    connect(m_delete, &QPushButton::clicked, this, &ProjectVaultWidget::deleteCredential);
+    connect(m_console, &QPushButton::clicked, this, [this] {
+        const auto index = selectedRecord();
+        if (index >= 0 && validConsoleUrl(m_records[index].consoleUrl)) {
+            QDesktopServices::openUrl(QUrl(m_records[index].consoleUrl, QUrl::StrictMode));
+        }
+    });
+    return inspector;
+}
+
+QWidget* ProjectVaultWidget::createAudit()
+{
+    auto* page = new QWidget();
+    auto* layout = new QVBoxLayout(page);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->addWidget(label(tr("Review missing or overdue rotation dates"), QStringLiteral("muted")));
+    m_audit = table(tr("Rotation findings"), {tr("Credential"), tr("Project"), tr("Finding")});
+    layout->addWidget(m_audit, 1);
+    auto* review = new QPushButton(tr("Review selected credential"));
+    review->setEnabled(false);
+    layout->addWidget(review, 0, Qt::AlignLeft);
+    connect(m_audit, &QTableWidget::currentCellChanged, review, [review](int row) { review->setEnabled(row >= 0); });
+    connect(m_audit, &QTableWidget::cellDoubleClicked, this, &ProjectVaultWidget::openAuditRecord);
+    connect(review, &QPushButton::clicked, this, &ProjectVaultWidget::openAuditRecord);
+    return page;
+}
+
+void ProjectVaultWidget::refreshAudit()
+{
+    m_audit->setRowCount(0);
+    for (qsizetype i = 0; i < m_records.size(); ++i) {
+        const auto& record = m_records[i];
+        auto finding = record.review;
+        if (!m_sample) {
+            const auto due = QDate::fromString(record.due, Qt::ISODate);
+            if (record.due.isEmpty()) {
+                finding = tr("Set a rotation date");
+            } else if (due.isValid() && due <= QDate::currentDate()) {
+                finding = tr("Rotation due %1").arg(record.due);
+            }
+        }
+        if (!finding.isEmpty()) {
+            appendRow(m_audit, static_cast<int>(i), {record.name, record.project, finding});
+        }
+    }
+}
+
+void ProjectVaultWidget::setWideCatalog(bool wide)
+{
+    m_splitter->setOrientation(wide ? Qt::Vertical : Qt::Horizontal);
+    m_splitter->setSizes(wide ? QList<int>{275, 290} : QList<int>{560, 330});
+}
+
+void ProjectVaultWidget::navigate(int row)
+{
+    if (row < 0 || row == 3) {
+        return;
+    }
+    maskSecret();
+    m_project = row > 3 ? m_navigation->item(row)->text() : QString();
+    m_view = row == 2 ? View::Audit : row == 1 ? View::Services : row > 3 ? View::Project : View::Vault;
+    const bool audit = m_view == View::Audit;
+    m_add->setVisible(!audit);
+    m_filters->setVisible(!audit);
+    m_views->setCurrentWidget(audit ? m_auditPage : m_splitter);
+    if (audit) {
+        m_title->setText(tr("Security audit"));
+        refreshAudit();
+        m_audit->setFocus();
+        return;
+    }
+    m_title->setText(m_view == View::Services ? tr("Connected services")
+                                             : m_view == View::Project ? m_project : tr("All credentials"));
+    const QSignalBlocker searchBlocker(m_search);
+    const QSignalBlocker serviceBlocker(m_service);
+    const QSignalBlocker environmentBlocker(m_environment);
+    const QSignalBlocker typeBlocker(m_type);
+    m_search->clear();
+    m_service->setCurrentIndex(0);
+    m_environment->setCurrentIndex(0);
+    m_type->setCurrentIndex(0);
+    refreshCatalog();
+}
+
+int ProjectVaultWidget::selectedRecord() const
+{
+    const auto* item = m_catalog->item(m_catalog->currentRow(), 0);
+    return item ? item->data(Qt::UserRole).toInt() : -1;
+}
+
+void ProjectVaultWidget::refreshCatalog()
+{
+    const auto selected = selectedRecord();
+    const CatalogFilters filters{m_project,
+                                 m_service->currentIndex() ? m_service->currentText() : QString(),
+                                 m_environment->currentIndex() ? m_environment->currentText() : QString(),
+                                 m_type->currentIndex() ? m_type->currentText() : QString()};
+    auto matches = searchCatalog(m_records, m_search->text(), filters);
+    const bool services = m_view == View::Services;
+    if (services) {
+        std::stable_sort(matches.begin(), matches.end(), [this](int left, int right) {
+            return m_records[left].service.localeAwareCompare(m_records[right].service) < 0;
+        });
+    }
+
+    const QSignalBlocker blocker(m_catalog);
+    m_catalog->setHorizontalHeaderLabels(services ? QStringList{tr("Service"), tr("Project"), tr("Environment"), tr("Credential")}
+                                                  : QStringList{tr("Credential"), tr("Project"), tr("Environment"), tr("Service")});
+    m_catalog->setRowCount(0);
+    int rowToSelect = 0;
+    for (const auto index : matches) {
+        const auto& record = m_records[index];
+        if (index == selected) {
+            rowToSelect = m_catalog->rowCount();
+        }
+        appendRow(m_catalog,
+                  index,
+                  {services ? record.service : record.name, record.project, record.environment,
+                   services ? record.name : record.service});
+    }
+    if (!matches.isEmpty()) {
+        m_catalog->setCurrentCell(rowToSelect, 0);
+    }
+    m_count->setText(matches.isEmpty() ? tr("No credentials match your search.")
+                                        : tr("%n credential(s)", nullptr, matches.size()));
+    showSelected();
+}
+
+void ProjectVaultWidget::showSelected()
+{
+    maskSecret();
+    m_tabs->setCurrentIndex(0);
+    const auto index = selectedRecord();
+    m_tabs->setVisible(index >= 0);
+    if (index < 0) {
+        m_recordTitle->setText(tr("No credential selected"));
+        m_recordSubtitle->clear();
+        m_metadata->clear();
+        m_rotation->clear();
+        m_notes->clear();
+        return;
+    }
+    const auto& record = m_records[index];
+    m_recordTitle->setText(record.name);
+    m_recordSubtitle->setText(tr("%1 / %2").arg(record.service, record.type));
+    QStringList facts{tr("Project   %1").arg(record.project),
+                      tr("Environment   %1").arg(record.environment),
+                      tr("Protection   %1").arg(m_sample ? record.protection
+                                                        : record.hasPayload ? tr("Separate encrypted file")
+                                                                            : tr("Metadata only"))};
+    if (!record.algorithm.isEmpty()) {
+        facts.append(tr("Algorithm   %1").arg(record.algorithm));
+    }
+    if (!record.variable.isEmpty()) {
+        facts.append(tr("Variable   %1").arg(record.variable));
+    }
+    if (!record.account.isEmpty()) {
+        facts.append(tr("Account   %1").arg(record.account));
+    }
+    m_secretPanel->setVisible(m_sample || (record.hasPayload && !record.payloadFile));
+    m_copy->setVisible(m_sample);
+#ifdef VAULTWERK_ENABLE_PROTECTED_CLIPBOARD
+    m_copy->setVisible(m_sample || (record.hasPayload && !record.payloadFile
+                                    && QApplication::platformName() == QStringLiteral("windows")));
+#endif
+    m_reveal->setVisible(m_sample || (record.hasPayload && !record.payloadFile));
+    m_storePayload->setVisible(!m_sample && !record.payloadFile);
+    m_storePayload->setText(record.hasPayload ? tr("Replace value") : tr("Store value"));
+    m_import->setVisible(!m_sample && (!record.hasPayload || record.payloadFile));
+    m_import->setText(record.payloadFile ? tr("Replace file") : tr("Import file"));
+    m_export->setVisible(!m_sample && record.payloadFile);
+    m_delete->setVisible(!m_sample);
+    m_console->setVisible(validConsoleUrl(record.consoleUrl));
+    m_metadata->setText(facts.join(QLatin1Char('\n')));
+    m_rotation->setText(tr("Last rotated   %1\nNext due   %2")
+                            .arg(record.rotated.isEmpty() ? tr("No date recorded") : record.rotated,
+                                 record.due.isEmpty() ? tr("No date set") : record.due));
+    m_notes->setText(record.notes.isEmpty() ? tr("No notes for this credential.") : record.notes);
+}
+
+void ProjectVaultWidget::maskSecret(bool clearClipboard)
+{
+    m_expiry->stop();
+    m_access.invalidate();
+    if (clearClipboard) {
+        revokeClipboard();
+    }
+    m_revealed = false;
+    m_secret->setText(QString(8, QChar(0x2022)));
+    m_reveal->setText(tr("Reveal"));
+    const auto index = selectedRecord();
+    m_status->setText(m_sample ? tr("Reveal and copy each require sample approval.")
+                               : index >= 0 && index < m_records.size() && m_records[index].hasPayload
+                                     ? tr("Use the credential password to access its encrypted content.")
+                                     : tr("Store a value or import a credential file."));
+}
+
+void ProjectVaultWidget::revokeClipboard()
+{
+    m_clipExpiry->stop();
+    if (QApplication::platformName() == QStringLiteral("windows") && !m_clipboard.revoke(winId())) {
+        m_clipExpiry->start(150);
+    }
+}
+
+void ProjectVaultWidget::closeEvent(QCloseEvent* event)
+{
+    if (QApplication::platformName() == QStringLiteral("windows") && !m_clipboard.revoke(winId())) {
+        event->ignore();
+        QTimer::singleShot(150, this, &QWidget::close);
+        return;
+    }
+    QMainWindow::closeEvent(event);
+}
+
+bool ProjectVaultWidget::eventFilter(QObject* object, QEvent* event)
+{
+    if (m_idle->isActive() && (event->type() == QEvent::KeyPress || event->type() == QEvent::MouseButtonPress
+                              || event->type() == QEvent::Wheel || event->type() == QEvent::TouchBegin)) {
+        m_idle->start();
+    }
+    return QMainWindow::eventFilter(object, event);
+}
+
+void ProjectVaultWidget::changeEvent(QEvent* event)
+{
+    QMainWindow::changeEvent(event);
+    if (event->type() == QEvent::WindowStateChange && isMinimized() && m_secret) {
+        maskSecret();
+    }
+}
+
+void ProjectVaultWidget::revealPayload()
+{
+    const auto index = selectedRecord();
+    if (m_revealed) {
+        maskSecret();
+        return;
+    }
+    if (index < 0 || !m_store->isOpen() || !m_records[index].hasPayload) {
+        return;
+    }
+    const auto record = m_records[index];
+    const auto key = approvePayload(record, SecretAction::Reveal, tr("Reveal credential"));
+    if (!key) {
+        return;
+    }
+    auto value = readPayloadPassword(m_payloadDirectory, payloadForRecord(record), key, m_records[index].payloadDigest);
+    if (!value) {
+        m_status->setText(tr("Could not open the value. Check its password and confirm its KDBX file is present."));
+        return;
+    }
+    m_revealed = true;
+    m_secret->setText(*value);
+    m_reveal->setText(tr("Hide"));
+    m_status->setText(tr("Value visible for 15 seconds."));
+    m_expiry->start(15000);
+}
+
+QSharedPointer<CompositeKey>
+ProjectVaultWidget::approvePayload(const CatalogRecord& record, SecretAction action, const QString& title)
+{
+    maskSecret();
+    const auto id = record.id.toString().toStdString();
+    const auto request = m_access.begin(id, action);
+    bool approved = false;
+    auto password = QInputDialog::getText(this,
+                                          title,
+                                          tr("Credential password"),
+                                          QLineEdit::Password,
+                                          {},
+                                          &approved,
+                                          Qt::WindowFlags(),
+                                          Qt::ImhHiddenText | Qt::ImhNoPredictiveText);
+    const auto current = selectedRecord();
+    if (!approved || password.isEmpty() || current < 0 || m_records[current].id != record.id
+        || !m_store->isOpen() || !m_access.consume(request, id, action)) {
+        password.fill(QChar());
+        m_access.invalidate();
+        return {};
+    }
+    auto key = payloadKey(password);
+    QByteArray checksum;
+    if (!verifyPayload(m_payloadDirectory, payloadForRecord(record), key, &checksum)
+        || (!record.payloadDigest.isEmpty() && record.payloadDigest != checksum)) {
+        m_status->setText(tr("Could not unlock the credential file or verify its saved identity."));
+        return {};
+    }
+    if (!approveAuthenticator(record, action)) {
+        return {};
+    }
+    if (record.payloadDigest.isEmpty()) {
+        auto verified = record;
+        verified.payloadDigest = checksum;
+        QString error;
+        if (!m_store->saveRecord(verified, error)) {
+            m_status->setText(error);
+            return {};
+        }
+        m_records[current] = verified;
+    }
+    return key;
+}
+
+void ProjectVaultWidget::exportPayload()
+{
+    const auto index = selectedRecord();
+    if (index < 0 || !m_store->isOpen() || !m_records[index].payloadFile) {
+        return;
+    }
+    const auto record = m_records[index];
+    const auto path = QFileDialog::getSaveFileName(this, tr("Export credential file"), QStringLiteral("credential.bin"));
+    if (path.isEmpty()) {
+        return;
+    }
+    const QFileInfo target(path);
+    if (target.exists() || target.isSymLink()) {
+        m_status->setText(tr("Choose a new filename for the exported credential."));
+        return;
+    }
+    const auto key = approvePayload(record, SecretAction::Export, tr("Approve file export"));
+    if (!key) {
+        return;
+    }
+    auto bytes = readPayloadFile(m_payloadDirectory, payloadForRecord(record), key, m_records[index].payloadDigest);
+    if (!bytes) {
+        m_status->setText(tr("Could not unlock the credential file."));
+        return;
+    }
+    QSaveFile file(path);
+    file.setDirectWriteFallback(false);
+    const auto written = file.open(QIODevice::WriteOnly) && file.write(*bytes) == bytes->size()
+                         && !QFileInfo::exists(path) && !QFileInfo(path).isSymLink() && file.commit();
+    bytes->fill(0);
+    m_status->setText(written ? tr("Credential file exported.") : tr("Could not write the exported credential file."));
+}
+
+void ProjectVaultWidget::copyPayload()
+{
+#ifdef VAULTWERK_ENABLE_PROTECTED_CLIPBOARD
+    const auto index = selectedRecord();
+    if (index < 0 || !m_store->isOpen() || !m_records[index].hasPayload || m_records[index].payloadFile
+        || QApplication::platformName() != QStringLiteral("windows")) {
+        return;
+    }
+    const auto record = m_records[index];
+    const auto key = approvePayload(record, SecretAction::Copy, tr("Approve copying credential"));
+    if (!key) {
+        return;
+    }
+    auto value = readPayloadPassword(m_payloadDirectory, payloadForRecord(record), key, m_records[index].payloadDigest);
+    const auto copied = value && m_clipboard.publish(winId(), *value);
+    if (value) {
+        value->fill(QChar());
+    }
+    if (copied) {
+        m_clipExpiry->start(20000);
+    }
+    m_status->setText(copied ? tr("Copied for 20 seconds.") : tr("Could not unlock or copy the credential."));
+#endif
+}
+
+void ProjectVaultWidget::deleteCredential()
+{
+    const auto index = selectedRecord();
+    if (index < 0 || !m_store->isOpen()) {
+        return;
+    }
+    maskSecret();
+    const auto record = m_records[index];
+    if (QMessageBox::warning(this,
+                             tr("Delete credential"),
+                             tr("Permanently delete the selected credential from this vault? Existing backups are retained."),
+                             QMessageBox::Yes | QMessageBox::Cancel,
+                             QMessageBox::Cancel) != QMessageBox::Yes) {
+        return;
+    }
+    if (record.hasPayload) {
+        const auto key = approvePayload(record, SecretAction::Delete, tr("Approve credential deletion"));
+        if (!key) {
+            return;
+        }
+    } else {
+        bool accepted = false;
+        auto password = QInputDialog::getText(this, tr("Approve credential deletion"), tr("Catalog password"),
+                                              QLineEdit::Password, {}, &accepted);
+        if (!accepted || password.isEmpty() || !m_store->usesKey(*payloadKey(password))
+            || !approveAuthenticator(record, SecretAction::Delete)) {
+            password.fill(QChar());
+            return;
+        }
+    }
+    QString error;
+    if (!m_store->removeRecord(record.id, error)) {
+        m_status->setText(error);
+        return;
+    }
+    const bool removed = !record.hasPayload || QFile::remove(payloadPath(m_payloadDirectory, payloadForRecord(record)));
+    m_records = m_store->records();
+    refreshChoices();
+    navigate(0);
+    if (!removed) {
+        QMessageBox::warning(this, tr("Credential deleted"), tr("The encrypted file could not be removed from local storage."));
+    }
+}
+
+void ProjectVaultWidget::storePayload(bool importFile)
+{
+    const auto index = selectedRecord();
+    if (index < 0 || !m_store->isOpen()) {
+        return;
+    }
+    maskSecret();
+    auto record = m_records[index];
+    const auto previousReference = payloadForRecord(record);
+    const auto reference = record.hasPayload
+                               ? payloadForRecord(QUuid::createUuidV5(previousReference.vaultId, QByteArrayLiteral("replacement")))
+                               : previousReference;
+    const QFileInfo file(payloadPath(m_payloadDirectory, reference));
+    const bool recover = file.exists();
+    QString sourcePath;
+    if (importFile && !recover) {
+        sourcePath = QFileDialog::getOpenFileName(this, tr("Import credential file"));
+        if (sourcePath.isEmpty()) {
+            return;
+        }
+    }
+    if (record.hasPayload && !QFileInfo(payloadPath(m_payloadDirectory, previousReference)).isFile()) {
+        m_status->setText(tr("The credential file is missing. Restore its KDBX file before replacing the value."));
+        return;
+    }
+    const auto id = record.id.toString().toStdString();
+    const auto request = m_access.begin(id, SecretAction::Edit);
+    QDialog dialog(this);
+    dialog.setWindowTitle(recover ? tr("Recover stored value")
+                                  : record.hasPayload ? tr("Replace credential value") : tr("Store credential value"));
+    auto* form = new QFormLayout(&dialog);
+    form->addRow(label(record.name));
+    auto* password = new QLineEdit();
+    password->setEchoMode(QLineEdit::Password);
+    form->addRow(tr("Credential password"), password);
+    auto* confirm = new QLineEdit(&dialog);
+    confirm->setEchoMode(QLineEdit::Password);
+    if (!record.hasPayload && !recover) {
+        form->addRow(tr("Confirm password"), confirm);
+        form->addRow(label(tr("Choose a separate password for this credential."), QStringLiteral("muted")));
+        auto* generatedPassword = label({});
+        form->addRow(generatedPassword);
+        auto* generate = new QPushButton(tr("Generate credential password"));
+        form->addRow(generate);
+        connect(generate, &QPushButton::clicked, &dialog, [password, confirm, generatedPassword] {
+            PasswordGenerator generator;
+            generator.setLength(32);
+            const auto generated = generator.generatePassword();
+            password->setText(generated);
+            confirm->setText(generated);
+            generatedPassword->setText(tr("Save independently: %1").arg(generated));
+        });
+        if (record.protection == tr("Independent vault")) {
+            generate->click();
+        }
+    } else {
+        confirm->hide();
+    }
+    auto* value = new QPlainTextEdit(&dialog);
+    value->setUndoRedoEnabled(false);
+    value->setFixedHeight(84);
+    if (!recover && !importFile) {
+        form->addRow(record.hasPayload ? tr("New value") : tr("Value"), value);
+        if (record.type == m_types[1]) {
+            auto* generate = new QPushButton(tr("Generate password"));
+            form->addRow(generate);
+            connect(generate, &QPushButton::clicked, &dialog, [value] {
+                PasswordGenerator generator;
+                generator.setLength(24);
+                value->setPlainText(generator.generatePassword());
+            });
+        }
+    } else {
+        value->hide();
+        form->addRow(label(recover ? tr("Unlock the credential file to finish linking it to the catalog.")
+                                   : QFileInfo(sourcePath).fileName(),
+                           QStringLiteral("muted")));
+    }
+    auto* error = label({}, QStringLiteral("muted"));
+    form->addRow(error);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
+    form->addRow(buttons);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+        if (password->text().trimmed().isEmpty() || (!recover && !importFile && value->document()->isEmpty())
+            || (!record.hasPayload && !recover && password->text() != confirm->text())) {
+            error->setText(tr("Enter the required value and credential password."));
+            return;
+        }
+        dialog.accept();
+    });
+    const auto accepted = dialog.exec() == QDialog::Accepted;
+    auto text = password->text();
+    password->setText({});
+    confirm->setText({});
+    const auto current = selectedRecord();
+    if (!accepted || current < 0 || m_records[current].id != record.id || !m_store->isOpen()
+        || !m_access.consume(request, id, SecretAction::Edit)) {
+        text.fill(QChar());
+        m_access.invalidate();
+        return;
+    }
+    const auto key = payloadKey(text);
+    if (!record.hasPayload && !recover && m_store->usesKey(*key)) {
+        m_status->setText(tr("Use a credential password different from the catalog password."));
+        return;
+    }
+    if (record.hasPayload) {
+        QByteArray checksum;
+        if (!verifyPayload(m_payloadDirectory, previousReference, key, &checksum)
+            || (!record.payloadDigest.isEmpty() && record.payloadDigest != checksum)) {
+            m_status->setText(tr("Could not unlock or verify the current credential file."));
+            return;
+        }
+    }
+    if (!approveAuthenticator(record, SecretAction::Edit)) {
+        return;
+    }
+    bool saved = false;
+    if (recover) {
+        const auto isFile = payloadIsFile(m_payloadDirectory, reference, key);
+        saved = isFile.has_value();
+        record.payloadFile = isFile.value_or(false);
+    } else if (importFile) {
+        constexpr qint64 MaxCredentialFile = 16 * 1024 * 1024;
+        QFile input(sourcePath);
+        if (!QFileInfo(sourcePath).isFile() || !input.open(QIODevice::ReadOnly)
+            || input.size() <= 0 || input.size() > MaxCredentialFile) {
+            m_status->setText(tr("Choose a readable credential file between 1 byte and 16 MiB."));
+            return;
+        }
+        auto bytes = input.read(MaxCredentialFile + 1);
+        saved = input.atEnd() && input.error() == QFile::NoError && bytes.size() <= MaxCredentialFile
+                && writePayloadFile(m_payloadDirectory, reference, key, bytes, false);
+        bytes.fill(0);
+        record.payloadFile = true;
+    } else {
+        auto replacement = value->toPlainText();
+        value->clear();
+        saved = writePayloadPassword(m_payloadDirectory, reference, key, replacement, false);
+        replacement.fill(QChar());
+    }
+    if (!saved || !verifyPayload(m_payloadDirectory, reference, key, &record.payloadDigest)) {
+        m_status->setText(tr("Could not save or open the credential file. Check its password and try again."));
+        return;
+    }
+    const bool replacing = record.hasPayload;
+    record.hasPayload = true;
+    record.payloadId = reference.vaultId;
+    QString saveError;
+    if (!m_store->saveRecord(record, saveError)) {
+        m_status->setText(tr("%1 Retry the action to finish linking the staged credential.").arg(saveError));
+        return;
+    }
+    m_records[current] = record;
+    if (replacing) {
+        QFile::remove(payloadPath(m_payloadDirectory, previousReference));
+    }
+    showSelected();
+    m_status->setText(tr("Credential value saved."));
+}
+
+void ProjectVaultWidget::requestSampleAction(bool reveal)
+{
+    if (!m_sample) {
+        return;
+    }
+    if (reveal && m_revealed) {
+        maskSecret();
+        return;
+    }
+    const auto index = selectedRecord();
+    if (index < 0) {
+        return;
+    }
+    maskSecret();
+    QMessageBox prompt(QMessageBox::Question,
+                       reveal ? tr("Reveal credential") : tr("Copy credential"),
+                       tr("Approve this sample action for %1?").arg(m_records[index].name),
+                       QMessageBox::Yes | QMessageBox::Cancel,
+                       this);
+    prompt.setTextFormat(Qt::PlainText);
+    prompt.button(QMessageBox::Yes)->setText(tr("Approve sample action"));
+    prompt.setDefaultButton(QMessageBox::Cancel);
+    if (prompt.exec() != QMessageBox::Yes || selectedRecord() != index || m_pages->currentWidget() != m_workspace) {
+        return;
+    }
+    if (reveal) {
+        m_revealed = true;
+        m_secret->setText(tr("sample-value-%1").arg(index + 1));
+        m_reveal->setText(tr("Hide"));
+        m_status->setText(tr("Sample value visible for 15 seconds."));
+        m_expiry->start(15000);
+    } else {
+        m_status->setText(tr("Copy simulated. Clipboard untouched."));
+        m_expiry->start(5000);
+    }
+}
+
+void ProjectVaultWidget::editMetadata(bool add)
+{
+    maskSecret();
+    const auto index = selectedRecord();
+    if (!add && index < 0) {
+        return;
+    }
+    CatalogRecord record = add ? CatalogRecord{} : m_records[index];
+    QDialog dialog(this);
+    dialog.setWindowTitle(add ? tr("Add credential metadata") : tr("Edit credential metadata"));
+    auto* fields = new QFormLayout(&dialog);
+    auto* name = new QLineEdit(record.name);
+    auto* project = new QLineEdit(add ? m_project : record.project);
+    auto* service = new QLineEdit(record.service);
+    name->setObjectName(QStringLiteral("recordName"));
+    project->setObjectName(QStringLiteral("recordProject"));
+    service->setObjectName(QStringLiteral("recordService"));
+    auto* environment = combo(tr("Environment"), m_environments);
+    auto* type = combo(tr("Type"), m_types);
+    if (!add) {
+        environment->setCurrentText(record.environment);
+        type->setCurrentText(record.type);
+    }
+    auto* variable = new QLineEdit(record.variable);
+    auto* account = new QLineEdit(record.account);
+    auto* console = new QLineEdit(record.consoleUrl);
+    auto* due = new QLineEdit(record.due);
+    for (auto* input : {name, project, service, account}) {
+        input->setMaxLength(100);
+    }
+    variable->setMaxLength(80);
+    console->setMaxLength(2048);
+    due->setMaxLength(10);
+    variable->setPlaceholderText(QStringLiteral("EXAMPLE_API_KEY"));
+    console->setPlaceholderText(QStringLiteral("https://console.example.com/"));
+    due->setPlaceholderText(QStringLiteral("YYYY-MM-DD"));
+    fields->addRow(tr("&Name"), name);
+    fields->addRow(tr("&Project"), project);
+    fields->addRow(tr("&Service"), service);
+    fields->addRow(tr("&Environment"), environment);
+    fields->addRow(tr("&Type"), type);
+    fields->addRow(tr("&Variable name"), variable);
+    fields->addRow(tr("&Account label"), account);
+    fields->addRow(tr("Provider &console"), console);
+    if (!m_sample) {
+        fields->addRow(tr("&Rotation due"), due);
+    }
+    fields->addRow(label(m_sample ? tr("Sample changes are discarded when you lock the vault.")
+                                  : tr("Enter labels and metadata only. Credential values are stored separately."),
+                         QStringLiteral("muted")));
+    auto* errorLabel = label({}, QStringLiteral("muted"));
+    fields->addRow(errorLabel);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
+    fields->addRow(buttons);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+        record.name = name->text().trimmed();
+        record.project = project->text().trimmed();
+        record.service = service->text().trimmed();
+        record.environment = environment->currentText();
+        record.type = type->currentText();
+        record.variable = variable->text().trimmed();
+        record.account = account->text().trimmed();
+        record.consoleUrl = console->text().trimmed();
+        const auto typeIndex = type->currentIndex();
+        const bool independent = environment->currentIndex() == 0 && (typeIndex == 3 || typeIndex == 4 || typeIndex == 6);
+        record.protection = independent ? tr("Independent vault") : tr("Standard");
+        if (record.name.isEmpty() || record.project.isEmpty() || record.service.isEmpty()) {
+            errorLabel->setText(tr("Name, project, and service are required."));
+            return;
+        }
+        if (!record.consoleUrl.isEmpty() && !validConsoleUrl(record.consoleUrl)) {
+            errorLabel->setText(tr("Enter an HTTPS console URL without sign-in information, a query, or a fragment."));
+            return;
+        }
+        if (!m_sample) {
+            record.due = due->text().trimmed();
+            const auto date = QDate::fromString(record.due, Qt::ISODate);
+            if (!record.due.isEmpty() && (!date.isValid() || date.toString(Qt::ISODate) != record.due)) {
+                errorLabel->setText(tr("Enter a rotation date in YYYY-MM-DD format."));
+                return;
+            }
+            QString error;
+            if (!m_store->saveRecord(record, error)) {
+                errorLabel->setText(error);
+                return;
+            }
+        }
+        dialog.accept();
+    });
+    if (dialog.exec() != QDialog::Accepted) {
+        return;
+    }
+    if (!m_sample) {
+        m_records = m_store->records();
+    } else if (add) {
+        m_records.append(record);
+    } else {
+        m_records[index] = record;
+    }
+    refreshChoices();
+    navigate(0);
+    m_catalog->setCurrentCell(add ? m_catalog->rowCount() - 1 : index, 0);
+    m_catalog->setFocus();
+}
+
+void ProjectVaultWidget::openAuditRecord()
+{
+    const auto* finding = m_audit->item(m_audit->currentRow(), 0);
+    if (!finding) {
+        return;
+    }
+    const int index = finding->data(Qt::UserRole).toInt();
+    m_navigation->setCurrentRow(0);
+    m_catalog->setCurrentCell(index, 0);
+    m_tabs->setCurrentIndex(1);
+    m_tabs->setFocus();
+}
+
+void ProjectVaultWidget::lock()
+{
+    if (m_pages->currentWidget() != m_workspace) {
+        return;
+    }
+    m_idle->stop();
+    m_backupSchedule->stop();
+    m_pages->setCurrentIndex(0);
+    maskSecret();
+    for (auto* dialog : findChildren<QDialog*>()) {
+        if (dialog->isVisible()) {
+            dialog->reject();
+        }
+    }
+    m_store->close();
+    m_records.clear();
+    refreshChoices();
+    refreshAudit();
+    navigate(0);
+    m_sample = false;
+    m_password->setText({});
+    m_confirm->setText({});
+    setWindowTitle(tr("Vaultwerk"));
+    updateUnlockPage();
+    m_password->setFocus();
+}
+} // namespace ProjectVault

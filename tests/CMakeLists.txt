@@ -205,3 +205,40 @@ endif()
 add_unit_test(NAME testprojectvaultpayload
         SOURCES projectvault/TestPayloadStore.cpp ../src/projectvault/PayloadStore.cpp
         LIBS keepassxc_core Qt6::Test)
+
+add_unit_test(NAME testprojectvaultcatalog
+        SOURCES projectvault/TestCatalogStore.cpp ../src/projectvault/Authenticator.cpp ../src/projectvault/BackupService.cpp
+                ../src/projectvault/CatalogStore.cpp ../src/projectvault/PayloadStore.cpp
+        LIBS keepassxc_core)
+
+add_unit_test(NAME testprojectvaultaccess
+        SOURCES projectvault/TestAccessController.cpp ../src/projectvault/AccessController.cpp
+        LIBS Qt6::Core)
+target_include_directories(testprojectvaultaccess PRIVATE ../src/projectvault)
+
+if(WIN32)
+    add_unit_test(NAME testprojectvaultcatalogui
+            SOURCES projectvault/TestCatalogWindow.cpp
+            LIBS vaultwerk_ui)
+    set_property(TEST testprojectvaultcatalogui APPEND PROPERTY ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    add_unit_test(NAME testprojectvaultclipboard
+            SOURCES projectvault/TestProtectedClipboard.cpp ../src/projectvault/ProtectedClipboard.cpp
+            LIBS Qt6::Core User32)
+    set_tests_properties(testprojectvaultclipboard PROPERTIES SKIP_RETURN_CODE 77)
+    add_executable(testprojectvaultcloud projectvault/TestCloudBackup.cpp)
+    target_link_libraries(testprojectvaultcloud PRIVATE vaultwerk_ui Qt6::Network)
+    add_unit_test(NAME testprojectvaultcloudtransfer
+            SOURCES projectvault/TestCloudBackupTransfer.cpp ../src/projectvault/CloudBackupTransfer.cpp
+            LIBS Qt6::Core)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        set(vaultwerk_gateway_test "${CMAKE_CURRENT_SOURCE_DIR}/projectvault/test_mystorage_gateway.py")
+        add_test(NAME testprojectvaultgateway COMMAND "${Python3_EXECUTABLE}" -I "${vaultwerk_gateway_test}")
+        find_program(VAULTWERK_TEST_OPENSSL NAMES openssl HINTS "$ENV{ProgramFiles}/Git/usr/bin")
+        if(VAULTWERK_TEST_OPENSSL)
+            add_test(NAME testprojectvaultcloud
+                    COMMAND "${Python3_EXECUTABLE}" -I "${vaultwerk_gateway_test}"
+                            --native $<TARGET_FILE:testprojectvaultcloud> "${VAULTWERK_TEST_OPENSSL}")
+        endif()
+    endif()
+endif()

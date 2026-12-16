@@ -1,0 +1,63 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-only
+ */
+
+#include "ProjectVaultWidget.h"
+#include "BackupService.h"
+#include "crypto/Crypto.h"
+
+#include <QApplication>
+#include <QCommandLineParser>
+#include <QDir>
+#include <QFile>
+#include <QFont>
+#include <QMessageBox>
+#include <QLockFile>
+#include <QStandardPaths>
+
+int main(int argc, char* argv[])
+{
+    QApplication app(argc, argv);
+    QApplication::setApplicationName(QStringLiteral("Vaultwerk"));
+    QApplication::setStyle(QStringLiteral("Fusion"));
+    QApplication::setFont(QFont(QStringLiteral("Segoe UI"), 10));
+
+    QFile theme(QStringLiteral(":/vaultwerk/vaultwerk.qss"));
+    if (theme.open(QIODevice::ReadOnly)) {
+        app.setStyleSheet(QString::fromUtf8(theme.readAll()));
+    }
+
+    if (!Crypto::init()) {
+        QMessageBox::critical(nullptr, QObject::tr("Vaultwerk"), QObject::tr("The vault's cryptography could not be initialized."));
+        return 1;
+    }
+    QCommandLineParser parser;
+    parser.setApplicationDescription(QObject::tr("Encrypted project credential vault"));
+    parser.addHelpOption();
+    const QCommandLineOption dataDirectory(QStringLiteral("data-directory"),
+                                           QObject::tr("Open a separate local vault directory."),
+                                           QObject::tr("absolute path"));
+    parser.addOption(dataDirectory);
+    parser.process(app);
+    const auto directory = parser.isSet(dataDirectory) ? parser.value(dataDirectory)
+                                                       : QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+    if (!QDir::isAbsolutePath(directory) || !QDir().mkpath(directory)) {
+        QMessageBox::critical(nullptr, QObject::tr("Vaultwerk"), QObject::tr("Could not create the vault directory."));
+        return 1;
+    }
+    const QDir root(directory);
+    QLockFile instance(root.filePath(QStringLiteral("vaultwerk.instance")));
+    instance.setStaleLockTime(0);
+    if (!instance.tryLock(0)) {
+        QMessageBox::warning(nullptr, QObject::tr("Vaultwerk"), QObject::tr("The vault is already open or its directory is unavailable."));
+        return 1;
+    }
+    QString error;
+    const auto catalogPath = ProjectVault::BackupService::activeCatalog(root, error);
+    if (catalogPath.isEmpty()) {
+        QMessageBox::warning(nullptr, QObject::tr("Vaultwerk"), error);
+    }
+    ProjectVault::ProjectVaultWidget window(catalogPath, directory);
+    window.show();
+    return app.exec();
+}
