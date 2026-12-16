@@ -22,9 +22,13 @@
 #include <QDesktopServices>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QEasingCurve>
+#include <QFontMetrics>
 #include <QFormLayout>
 #include <QFileInfo>
 #include <QFileDialog>
+#include <QGraphicsOpacityEffect>
+#include <QGuiApplication>
 #include <QHeaderView>
 #include <QKeySequence>
 #include <QLabel>
@@ -35,7 +39,11 @@
 #include <QMessageBox>
 #include <QMenuBar>
 #include <QPlainTextEdit>
+#include <QProgressBar>
+#include <QPropertyAnimation>
 #include <QPushButton>
+#include <QScreen>
+#include <QSequentialAnimationGroup>
 #include <QShortcut>
 #include <QScrollArea>
 #include <QScopedValueRollback>
@@ -44,11 +52,25 @@
 #include <QSignalBlocker>
 #include <QSplitter>
 #include <QStackedWidget>
+#include <QStyle>
+#include <QStyleHints>
 #include <QTableWidget>
 #include <QTabWidget>
 #include <QTimer>
 #include <QUrl>
+#include <QVariantAnimation>
 #include <QVBoxLayout>
+
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <dwmapi.h>
+#endif
 
 #include <algorithm>
 
@@ -56,6 +78,30 @@ namespace ProjectVault
 {
 namespace
 {
+bool animationsEnabled()
+{
+    return QApplication::platformName() != QStringLiteral("offscreen");
+}
+
+void applyTitleBarTheme(QWidget* widget, bool dark)
+{
+#ifdef Q_OS_WIN
+    if (!widget || QApplication::platformName() != QStringLiteral("windows")) {
+        return;
+    }
+    const auto hwnd = reinterpret_cast<HWND>(widget->winId());
+    if (!hwnd) {
+        return;
+    }
+    const BOOL value = dark ? TRUE : FALSE;
+    constexpr DWORD DwmwaUseImmersiveDarkMode = 20;
+    DwmSetWindowAttribute(hwnd, DwmwaUseImmersiveDarkMode, &value, sizeof(value));
+#else
+    Q_UNUSED(widget);
+    Q_UNUSED(dark);
+#endif
+}
+
 QSharedPointer<CompositeKey> payloadKey(QString& password)
 {
     auto key = QSharedPointer<CompositeKey>::create();
@@ -94,6 +140,7 @@ QTableWidget* table(const QString& name, const QStringList& headings)
     widget->setSelectionBehavior(QAbstractItemView::SelectRows);
     widget->setSelectionMode(QAbstractItemView::SingleSelection);
     widget->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    widget->setAlternatingRowColors(true);
     widget->setShowGrid(false);
     return widget;
 }
@@ -133,9 +180,10 @@ ProjectVaultWidget::ProjectVaultWidget(const QString& catalogPath, const QString
     , m_storageRoot(storageRoot.isEmpty() ? QFileInfo(catalogPath).absolutePath() : storageRoot)
     , m_payloadDirectory(QFileInfo(catalogPath).dir().filePath(QStringLiteral("payloads")))
 {
+    Q_INIT_RESOURCE(vaultwerk_theme);
     setWindowTitle(tr("Vaultwerk"));
-    setMinimumSize(900, 590);
-    resize(1110, 700);
+    setMinimumSize(980, 640);
+    resize(1220, 760);
     m_expiry = new QTimer(this);
     m_expiry->setSingleShot(true);
     connect(m_expiry, &QTimer::timeout, this, [this] { maskSecret(false); });
@@ -164,8 +212,18 @@ ProjectVaultWidget::ProjectVaultWidget(const QString& catalogPath, const QString
     auto* settings = menuBar()->addMenu(tr("Settings"));
     settings->addAction(tr("Backup && Restore"), this, &ProjectVaultWidget::backupSettings);
     settings->addAction(tr("Authenticator"), this, &ProjectVaultWidget::configureAuthenticator);
+    settings->addSeparator();
+    auto* themeAction = settings->addAction(tr("Toggle light / dark theme"), this, &ProjectVaultWidget::toggleTheme);
+    themeAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+T")));
     m_navigation->setCurrentRow(0);
     updateUnlockPage();
+    QSettings uiSettings(QStringLiteral("Vaultwerk"), QStringLiteral("UI"));
+    const bool systemDark = QGuiApplication::styleHints()
+                            && QGuiApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark;
+    const bool initialDark = uiSettings.contains(QStringLiteral("darkMode"))
+                                 ? uiSettings.value(QStringLiteral("darkMode")).toBool()
+                                 : systemDark;
+    applyTheme(initialDark, false);
     m_password->setFocus();
     qApp->installEventFilter(this);
     if (QApplication::platformName() == QStringLiteral("windows")) {
@@ -182,6 +240,216 @@ ProjectVaultWidget::ProjectVaultWidget(const QString& catalogPath, const QString
     });
 }
 
+void ProjectVaultWidget::applyTheme(bool dark, bool persist)
+{
+    m_darkMode = dark;
+    QFile sheet(dark ? QStringLiteral(":/vaultwerk/vaultwerk-dark.qss")
+                     : QStringLiteral(":/vaultwerk/vaultwerk-light.qss"));
+    if (sheet.open(QIODevice::ReadOnly)) {
+        qApp->setStyleSheet(QString::fromUtf8(sheet.readAll()));
+    }
+    const auto nextLabel = dark ? tr("Light mode") : tr("Dark mode");
+    const auto nextAccessible = dark ? tr("Switch to light mode") : tr("Switch to dark mode");
+    if (m_unlockThemeToggle) {
+        m_unlockThemeToggle->setText(nextLabel);
+        m_unlockThemeToggle->setAccessibleName(nextAccessible);
+    }
+    if (m_railThemeToggle) {
+        m_railThemeToggle->setText(nextLabel);
+        m_railThemeToggle->setAccessibleName(nextAccessible);
+    }
+    applyTitleBarTheme(this, dark);
+    if (persist) {
+        QSettings uiSettings(QStringLiteral("Vaultwerk"), QStringLiteral("UI"));
+        uiSettings.setValue(QStringLiteral("darkMode"), dark);
+    }
+}
+
+void ProjectVaultWidget::toggleTheme()
+{
+    applyTheme(!m_darkMode, true);
+    animateReveal(m_pages->currentWidget(), 140);
+}
+
+void ProjectVaultWidget::animateReveal(QWidget* target, int durationMs)
+{
+    if (!target || !target->isVisible() || !animationsEnabled()) {
+        return;
+    }
+    auto* effect = new QGraphicsOpacityEffect(target);
+    effect->setOpacity(0.0);
+    target->setGraphicsEffect(effect);
+    auto* anim = new QPropertyAnimation(effect, "opacity", target);
+    anim->setDuration(durationMs);
+    anim->setStartValue(0.0);
+    anim->setEndValue(1.0);
+    anim->setEasingCurve(QEasingCurve::OutCubic);
+    connect(anim, &QPropertyAnimation::finished, target, [target] {
+        target->setGraphicsEffect(nullptr);
+    });
+    anim->start(QAbstractAnimation::DeleteWhenStopped);
+}
+
+void ProjectVaultWidget::animateShake(QWidget* target)
+{
+    if (!target || !target->isVisible() || !animationsEnabled()) {
+        return;
+    }
+    const auto origin = target->pos();
+    auto* group = new QSequentialAnimationGroup(target);
+    const QList<int> offsets{-10, 10, -7, 7, -3, 0};
+    for (int dx : offsets) {
+        auto* step = new QPropertyAnimation(target, "pos", group);
+        step->setDuration(36);
+        step->setEndValue(QPoint(origin.x() + dx, origin.y()));
+        step->setEasingCurve(QEasingCurve::InOutSine);
+        group->addAnimation(step);
+    }
+    group->start(QAbstractAnimation::DeleteWhenStopped);
+}
+
+void ProjectVaultWidget::startCountdown(int durationMs)
+{
+    if (!m_countdownBar) {
+        return;
+    }
+    if (m_countdownAnim) {
+        m_countdownAnim->stop();
+        m_countdownAnim->deleteLater();
+        m_countdownAnim = nullptr;
+    }
+    m_countdownBar->setRange(0, 1000);
+    m_countdownBar->setValue(1000);
+    m_countdownBar->setVisible(true);
+    if (!animationsEnabled()) {
+        return;
+    }
+    m_countdownAnim = new QVariantAnimation(this);
+    m_countdownAnim->setDuration(durationMs);
+    m_countdownAnim->setStartValue(1000);
+    m_countdownAnim->setEndValue(0);
+    connect(m_countdownAnim, &QVariantAnimation::valueChanged, this, [this](const QVariant& val) {
+        if (m_countdownBar) {
+            m_countdownBar->setValue(val.toInt());
+        }
+    });
+    connect(m_countdownAnim, &QVariantAnimation::finished, this, [this] {
+        if (m_countdownBar) {
+            m_countdownBar->setVisible(false);
+        }
+    });
+    m_countdownAnim->start();
+}
+
+void ProjectVaultWidget::stopCountdown()
+{
+    if (m_countdownAnim) {
+        m_countdownAnim->stop();
+        m_countdownAnim->deleteLater();
+        m_countdownAnim = nullptr;
+    }
+    if (m_countdownBar) {
+        m_countdownBar->setVisible(false);
+    }
+}
+
+void ProjectVaultWidget::prepareDialog(QDialog& dialog, int minWidth, int maxWidth) const
+{
+    if (auto* layout = dialog.layout()) {
+        layout->setContentsMargins(22, 20, 22, 20);
+        layout->setSpacing(12);
+        if (auto* form = qobject_cast<QFormLayout*>(layout)) {
+            form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+            form->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+            form->setHorizontalSpacing(14);
+            form->setVerticalSpacing(10);
+        }
+    }
+    const auto* scr = screen() ? screen() : QGuiApplication::primaryScreen();
+    const auto avail = scr ? scr->availableGeometry().size() : QSize(1280, 800);
+    const int cappedMaxW = std::min(maxWidth, static_cast<int>(avail.width() * 0.85));
+    const int cappedMaxH = static_cast<int>(avail.height() * 0.85);
+    const QFontMetrics fm(dialog.font());
+    int contentWidth = std::max(minWidth, fm.horizontalAdvance(dialog.windowTitle()) + 140);
+    for (auto* edit : dialog.findChildren<QLineEdit*>()) {
+        if (!edit->isHidden()) {
+            const int hint = std::max(fm.horizontalAdvance(edit->placeholderText()),
+                                      fm.horizontalAdvance(edit->text())) + 80;
+            contentWidth = std::max(contentWidth, std::min(hint + 140, cappedMaxW));
+        }
+    }
+    dialog.setMinimumWidth(std::min(contentWidth, cappedMaxW));
+    dialog.setMaximumWidth(cappedMaxW);
+    dialog.setMaximumHeight(cappedMaxH);
+    dialog.adjustSize();
+    const auto hint = dialog.sizeHint();
+    dialog.resize(std::clamp(std::max(hint.width(), contentWidth), minWidth, cappedMaxW),
+                  std::min(hint.height() + 12, cappedMaxH));
+    applyTitleBarTheme(&dialog, m_darkMode);
+}
+
+QString ProjectVaultWidget::promptText(QWidget* parent,
+                                       const QString& title,
+                                       const QString& labelText,
+                                       int echoMode,
+                                       const QString& initial,
+                                       bool* accepted,
+                                       int minWidth,
+                                       int maxLength) const
+{
+    QInputDialog dialog(parent ? parent : const_cast<ProjectVaultWidget*>(this));
+    dialog.setWindowTitle(title);
+    dialog.setLabelText(labelText);
+    dialog.setTextEchoMode(static_cast<QLineEdit::EchoMode>(echoMode));
+    dialog.setTextValue(initial);
+    dialog.setInputMethodHints(echoMode == QLineEdit::Password
+                                   ? (Qt::ImhHiddenText | Qt::ImhNoPredictiveText)
+                                   : Qt::ImhNone);
+    if (auto* edit = dialog.findChild<QLineEdit*>()) {
+        if (maxLength > 0) {
+            edit->setMaxLength(maxLength);
+        }
+        edit->setMinimumWidth(std::max(280, minWidth - 64));
+    }
+    const QFontMetrics fm(dialog.font());
+    const int measured = std::max({minWidth,
+                                   fm.horizontalAdvance(title) + 120,
+                                   fm.horizontalAdvance(labelText) + 80});
+    prepareDialog(dialog, measured, 620);
+    const bool ok = dialog.exec() == QDialog::Accepted;
+    if (accepted) {
+        *accepted = ok;
+    }
+    const auto result = ok ? dialog.textValue() : QString();
+    dialog.setTextValue({});
+    return result;
+}
+
+QString ProjectVaultWidget::promptItem(QWidget* parent,
+                                       const QString& title,
+                                       const QString& labelText,
+                                       const QStringList& items,
+                                       bool* accepted,
+                                       int minWidth) const
+{
+    QInputDialog dialog(parent ? parent : const_cast<ProjectVaultWidget*>(this));
+    dialog.setWindowTitle(title);
+    dialog.setLabelText(labelText);
+    dialog.setComboBoxItems(items);
+    dialog.setComboBoxEditable(false);
+    const QFontMetrics fm(dialog.font());
+    int widest = std::max(minWidth, fm.horizontalAdvance(labelText) + 80);
+    for (const auto& item : items) {
+        widest = std::max(widest, fm.horizontalAdvance(item) + 110);
+    }
+    prepareDialog(dialog, widest, 680);
+    const bool ok = dialog.exec() == QDialog::Accepted;
+    if (accepted) {
+        *accepted = ok;
+    }
+    return ok ? dialog.textValue() : QString();
+}
+
 QWidget* ProjectVaultWidget::createUnlockPage()
 {
     auto* page = new QWidget();
@@ -189,11 +457,20 @@ QWidget* ProjectVaultWidget::createUnlockPage()
     auto* layout = new QVBoxLayout(page);
     auto* card = new QWidget();
     card->setObjectName(QStringLiteral("unlockCard"));
-    card->setFixedWidth(370);
+    card->setFixedWidth(420);
+    m_unlockCard = card;
     auto* fields = new QVBoxLayout(card);
-    fields->setContentsMargins(27, 27, 27, 27);
-    fields->setSpacing(13);
-    fields->addWidget(label(tr("VAULTWERK"), QStringLiteral("brand")));
+    fields->setContentsMargins(30, 28, 30, 28);
+    fields->setSpacing(14);
+    auto* headerRow = new QHBoxLayout();
+    headerRow->setContentsMargins(0, 0, 0, 0);
+    headerRow->addWidget(label(tr("VAULTWERK"), QStringLiteral("brand")));
+    headerRow->addStretch(1);
+    m_unlockThemeToggle = new QPushButton(tr("Dark mode"));
+    m_unlockThemeToggle->setObjectName(QStringLiteral("themeToggle"));
+    m_unlockThemeToggle->setAccessibleName(tr("Toggle light or dark theme"));
+    headerRow->addWidget(m_unlockThemeToggle);
+    fields->addLayout(headerRow);
     m_unlockTitle = label({}, QStringLiteral("heading"));
     fields->addWidget(m_unlockTitle);
     m_password = new QLineEdit();
@@ -211,11 +488,15 @@ QWidget* ProjectVaultWidget::createUnlockPage()
     m_open = new QPushButton();
     m_open->setObjectName(QStringLiteral("primary"));
     fields->addWidget(m_open);
+    auto* secondaryRow = new QHBoxLayout();
+    secondaryRow->setSpacing(10);
     auto* sample = new QPushButton(tr("Open sample vault"));
-    fields->addWidget(sample);
     auto* restore = new QPushButton(tr("Restore from file"));
-    fields->addWidget(restore);
+    secondaryRow->addWidget(sample, 1);
+    secondaryRow->addWidget(restore, 1);
+    fields->addLayout(secondaryRow);
     layout->addWidget(card, 0, Qt::AlignCenter);
+    connect(m_unlockThemeToggle, &QPushButton::clicked, this, &ProjectVaultWidget::toggleTheme);
     connect(m_open, &QPushButton::clicked, this, &ProjectVaultWidget::openCatalog);
     connect(m_password, &QLineEdit::returnPressed, this, &ProjectVaultWidget::openCatalog);
     connect(m_confirm, &QLineEdit::returnPressed, this, &ProjectVaultWidget::openCatalog);
@@ -255,6 +536,7 @@ void ProjectVaultWidget::backupSettings()
         dialog.accept();
         cloudBackupSettings();
     });
+    prepareDialog(dialog, 380, 460);
     dialog.exec();
 }
 
@@ -277,24 +559,26 @@ void ProjectVaultWidget::cloudBackupSettings()
         const auto choice = selectedProvider();
         const auto gateway = choice == BackupProvider::MyStorage;
         bool accepted = false;
-        const auto identifier = QInputDialog::getText(&dialog,
-                                                      tr("Connect backup provider"),
-                                                      gateway ? tr("MyStorage backup gateway HTTPS address")
-                                                              : tr("Registered desktop OAuth client ID"),
-                                                      QLineEdit::Normal,
-                                                      {},
-                                                      &accepted).trimmed();
+        const auto identifier = promptText(&dialog,
+                                           tr("Connect backup provider"),
+                                           gateway ? tr("MyStorage backup gateway HTTPS address")
+                                                   : tr("Registered desktop OAuth client ID"),
+                                           QLineEdit::Normal,
+                                           {},
+                                           &accepted,
+                                           500).trimmed();
         if (!accepted || identifier.isEmpty()) {
             return;
         }
         QString secret;
         if (gateway || choice == BackupProvider::GoogleDrive) {
-            secret = QInputDialog::getText(&dialog,
-                                           tr("Connect backup provider"),
-                                           gateway ? tr("Vaultwerk gateway access key") : tr("Desktop OAuth client secret"),
-                                           QLineEdit::Password,
-                                           {},
-                                           &accepted);
+            secret = promptText(&dialog,
+                                tr("Connect backup provider"),
+                                gateway ? tr("Vaultwerk gateway access key") : tr("Desktop OAuth client secret"),
+                                QLineEdit::Password,
+                                {},
+                                &accepted,
+                                500);
         }
         if (!accepted) {
             secret.fill(QChar());
@@ -312,12 +596,12 @@ void ProjectVaultWidget::cloudBackupSettings()
     });
     connect(upload, &QPushButton::clicked, &dialog, [&] {
         bool accepted = false;
-        auto password = QInputDialog::getText(&dialog, tr("Backup recovery password"), tr("Recovery password"),
-                                              QLineEdit::Password, {}, &accepted);
+        auto password = promptText(&dialog, tr("Backup recovery password"), tr("Recovery password"),
+                                   QLineEdit::Password, {}, &accepted, 440);
         QString confirmation;
         if (accepted && !password.trimmed().isEmpty()) {
-            confirmation = QInputDialog::getText(&dialog, tr("Backup recovery password"), tr("Confirm recovery password"),
-                                                 QLineEdit::Password, {}, &accepted);
+            confirmation = promptText(&dialog, tr("Backup recovery password"), tr("Confirm recovery password"),
+                                      QLineEdit::Password, {}, &accepted, 440);
         }
         if (!accepted || password.isEmpty() || password != confirmation) {
             password.fill(QChar());
@@ -353,7 +637,7 @@ void ProjectVaultWidget::cloudBackupSettings()
                                         : tr("%1. %2").arg(i + 1).arg(file.name));
         }
         bool accepted = false;
-        const auto name = QInputDialog::getItem(&dialog, tr("Choose backup"), tr("Dated backup"), names, 0, false, &accepted);
+        const auto name = promptItem(&dialog, tr("Choose backup"), tr("Dated backup"), names, &accepted, 500);
         const auto index = names.indexOf(name);
         if (!accepted || index < 0) {
             return;
@@ -367,6 +651,7 @@ void ProjectVaultWidget::cloudBackupSettings()
         dialog.accept();
         restoreBackupFrom(path);
     });
+    prepareDialog(dialog, 440, 560);
     dialog.exec();
 }
 
@@ -440,6 +725,7 @@ void ProjectVaultWidget::automaticBackupSettings()
         }
         dialog.accept();
     });
+    prepareDialog(dialog, 520, 680);
     if (dialog.exec() == QDialog::Accepted) {
         runAutomaticBackup();
     }
@@ -534,8 +820,12 @@ void ProjectVaultWidget::configureAuthenticator()
     auto recoveryCode = Authenticator::newRecoveryCode();
     auto* form = new QFormLayout(&dialog);
     form->addRow(label(tr("In Google Authenticator, choose Enter a setup key and add this time-based key.")));
-    form->addRow(tr("Setup key"), label(seed));
-    form->addRow(tr("New recovery code"), label(recoveryCode));
+    auto* seedLabel = label(seed, QStringLiteral("mono"));
+    seedLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    auto* recoveryLabel = label(recoveryCode, QStringLiteral("mono"));
+    recoveryLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    form->addRow(tr("Setup key"), seedLabel);
+    form->addRow(tr("New recovery code"), recoveryLabel);
     form->addRow(label(tr("Save the recovery code separately. You will need it to re-enroll after restoring a backup.")));
     auto* catalogPassword = new QLineEdit();
     catalogPassword->setEchoMode(QLineEdit::Password);
@@ -575,6 +865,7 @@ void ProjectVaultWidget::configureAuthenticator()
         }
         dialog.accept();
     });
+    prepareDialog(dialog, 560, 700);
     dialog.exec();
     seed.fill(QChar());
     recoveryCode.fill(QChar());
@@ -600,12 +891,14 @@ bool ProjectVaultWidget::approveAuthenticator(const CatalogRecord& record, Secre
     const auto id = record.id.toString().toStdString();
     const auto request = m_access.begin(id, action);
     bool accepted = false;
-    auto code = QInputDialog::getText(this,
-                                      tr("Authenticator approval"),
-                                      tr("Current six-digit code"),
-                                      QLineEdit::Password,
-                                      {},
-                                      &accepted);
+    auto code = promptText(this,
+                           tr("Authenticator approval"),
+                           tr("Current six-digit code"),
+                           QLineEdit::Password,
+                           {},
+                           &accepted,
+                           380,
+                           6);
     const auto index = selectedRecord();
     if (!accepted || index < 0 || m_records[index].id != record.id || !m_store->isOpen()
         || !m_access.consume(request, id, action)) {
@@ -636,14 +929,14 @@ void ProjectVaultWidget::saveBackup()
         return;
     }
     bool accepted = false;
-    auto password = QInputDialog::getText(this, tr("Backup recovery password"), tr("Recovery password"),
-                                          QLineEdit::Password, {}, &accepted);
+    auto password = promptText(this, tr("Backup recovery password"), tr("Recovery password"),
+                               QLineEdit::Password, {}, &accepted, 440);
     if (!accepted || password.trimmed().isEmpty()) {
         password.fill(QChar());
         return;
     }
-    auto confirmation = QInputDialog::getText(this, tr("Backup recovery password"), tr("Confirm recovery password"),
-                                              QLineEdit::Password, {}, &accepted);
+    auto confirmation = promptText(this, tr("Backup recovery password"), tr("Confirm recovery password"),
+                                   QLineEdit::Password, {}, &accepted, 440);
     QString error;
     if (accepted && password != confirmation) {
         error = tr("The recovery passwords did not match.");
@@ -671,23 +964,23 @@ void ProjectVaultWidget::restoreBackup()
 void ProjectVaultWidget::restoreBackupFrom(const QString& source)
 {
     bool accepted = false;
-    auto recovery = QInputDialog::getText(this, tr("Unlock backup"), tr("Backup recovery password"),
-                                          QLineEdit::Password, {}, &accepted);
+    auto recovery = promptText(this, tr("Unlock backup"), tr("Backup recovery password"),
+                               QLineEdit::Password, {}, &accepted, 440);
     if (!accepted || recovery.trimmed().isEmpty()) {
         recovery.fill(QChar());
         return;
     }
-    auto original = QInputDialog::getText(this, tr("Recovered catalog"), tr("Original catalog password"),
-                                          QLineEdit::Password, {}, &accepted);
+    auto original = promptText(this, tr("Recovered catalog"), tr("Original catalog password"),
+                               QLineEdit::Password, {}, &accepted, 440);
     QString newPassword;
     if (accepted && !original.isEmpty()) {
-        newPassword = QInputDialog::getText(this, tr("Recovered catalog"), tr("New catalog password (optional)"),
-                                            QLineEdit::Password, {}, &accepted);
+        newPassword = promptText(this, tr("Recovered catalog"), tr("New catalog password (optional)"),
+                                 QLineEdit::Password, {}, &accepted, 440);
     }
     QString error;
     if (accepted && !newPassword.isEmpty()) {
-        auto confirmation = QInputDialog::getText(this, tr("Recovered catalog"), tr("Confirm the new catalog password"),
-                                                  QLineEdit::Password, {}, &accepted);
+        auto confirmation = promptText(this, tr("Recovered catalog"), tr("Confirm the new catalog password"),
+                                       QLineEdit::Password, {}, &accepted, 440);
         if (accepted && confirmation != newPassword) {
             error = tr("The new catalog passwords did not match.");
             accepted = false;
@@ -738,6 +1031,7 @@ void ProjectVaultWidget::openCatalog()
 {
     if (m_createCatalog && (m_password->text().trimmed().isEmpty() || m_password->text() != m_confirm->text())) {
         m_unlockStatus->setText(tr("Enter the same non-empty master password in both fields."));
+        animateShake(m_unlockCard);
         return;
     }
     QString error;
@@ -750,6 +1044,7 @@ void ProjectVaultWidget::openCatalog()
     m_password->setText({});
     m_confirm->setText({});
     m_password->setFocus();
+    animateShake(m_unlockCard);
 }
 
 void ProjectVaultWidget::enterWorkspace(bool sample)
@@ -762,6 +1057,7 @@ void ProjectVaultWidget::enterWorkspace(bool sample)
     m_workspaceStatus->setText(sample ? tr("Sample vault") : tr("Encrypted catalog"));
     setWindowTitle(sample ? tr("Vaultwerk - Sample vault") : tr("Vaultwerk"));
     m_pages->setCurrentWidget(m_workspace);
+    animateReveal(m_workspace, 200);
     if (!sample) {
         m_idle->start();
         m_backupSchedule->start();
@@ -805,11 +1101,11 @@ QWidget* ProjectVaultWidget::createWorkspace()
 
     auto* rail = new QWidget();
     rail->setObjectName(QStringLiteral("rail"));
-    rail->setFixedWidth(175);
+    rail->setFixedWidth(224);
     auto* navigation = new QVBoxLayout(rail);
-    navigation->setContentsMargins(12, 23, 12, 15);
-    navigation->setSpacing(12);
-    navigation->addWidget(label(tr("Vaultwerk"), QStringLiteral("brand")));
+    navigation->setContentsMargins(16, 22, 16, 16);
+    navigation->setSpacing(10);
+    navigation->addWidget(label(tr("VAULTWERK"), QStringLiteral("brand")));
     m_workspaceStatus = label({}, QStringLiteral("muted"));
     navigation->addWidget(m_workspaceStatus);
     m_navigation = new QListWidget();
@@ -819,13 +1115,18 @@ QWidget* ProjectVaultWidget::createWorkspace()
     projects->setFlags(Qt::NoItemFlags);
     m_navigation->addItems(m_projects);
     navigation->addWidget(m_navigation, 1);
+    m_railThemeToggle = new QPushButton(tr("Dark mode"));
+    m_railThemeToggle->setObjectName(QStringLiteral("themeToggle"));
+    m_railThemeToggle->setAccessibleName(tr("Toggle light or dark theme"));
+    navigation->addWidget(m_railThemeToggle);
+    connect(m_railThemeToggle, &QPushButton::clicked, this, &ProjectVaultWidget::toggleTheme);
     auto* lockButton = new QPushButton(tr("Lock vault"));
     navigation->addWidget(lockButton);
     connect(lockButton, &QPushButton::clicked, this, &ProjectVaultWidget::lock);
     layout->addWidget(rail);
 
     auto* body = new QVBoxLayout();
-    body->setContentsMargins(20, 19, 20, 16);
+    body->setContentsMargins(24, 20, 24, 18);
     body->setSpacing(14);
     auto* top = new QHBoxLayout();
     m_title = label(tr("All credentials"), QStringLiteral("heading"));
@@ -870,7 +1171,7 @@ QWidget* ProjectVaultWidget::createWorkspace()
     m_splitter->addWidget(createInspector());
     m_splitter->setStretchFactor(0, 2);
     m_splitter->setStretchFactor(1, 1);
-    m_splitter->setSizes({560, 330});
+    m_splitter->setSizes({620, 360});
     m_views->addWidget(m_splitter);
     m_auditPage = createAudit();
     m_views->addWidget(m_auditPage);
@@ -887,16 +1188,33 @@ QWidget* ProjectVaultWidget::createInspector()
 {
     auto* inspector = new QWidget();
     inspector->setObjectName(QStringLiteral("inspector"));
-    inspector->setMinimumWidth(275);
+    inspector->setMinimumWidth(340);
+    m_inspector = inspector;
     auto* layout = new QVBoxLayout(inspector);
-    layout->setContentsMargins(15, 14, 15, 14);
+    layout->setContentsMargins(18, 16, 18, 16);
+    layout->setSpacing(10);
     m_recordTitle = label({}, QStringLiteral("recordTitle"));
     m_recordSubtitle = label({}, QStringLiteral("muted"));
     layout->addWidget(m_recordTitle);
     layout->addWidget(m_recordSubtitle);
+    auto* badgeRow = new QHBoxLayout();
+    badgeRow->setContentsMargins(0, 0, 0, 2);
+    badgeRow->setSpacing(6);
+    m_envBadge = label({}, QStringLiteral("badge"));
+    m_envBadge->setWordWrap(false);
+    m_envBadge->hide();
+    m_protectionBadge = label({}, QStringLiteral("badgeAccent"));
+    m_protectionBadge->setWordWrap(false);
+    m_protectionBadge->hide();
+    badgeRow->addWidget(m_envBadge);
+    badgeRow->addWidget(m_protectionBadge);
+    badgeRow->addStretch(1);
+    layout->addLayout(badgeRow);
     m_tabs = new QTabWidget();
     auto* credentials = new QWidget();
     auto* fields = new QVBoxLayout(credentials);
+    fields->setContentsMargins(12, 12, 12, 12);
+    fields->setSpacing(10);
     m_metadata = label({});
     fields->addWidget(m_metadata);
     m_secret = label({}, QStringLiteral("secret"));
@@ -904,10 +1222,18 @@ QWidget* ProjectVaultWidget::createInspector()
     auto* scroll = new QScrollArea();
     scroll->setWidgetResizable(true);
     scroll->setWidget(m_secret);
-    scroll->setFixedHeight(64);
+    scroll->setFixedHeight(74);
     m_secretPanel = scroll;
     fields->addWidget(scroll);
+    m_countdownBar = new QProgressBar();
+    m_countdownBar->setObjectName(QStringLiteral("countdownBar"));
+    m_countdownBar->setTextVisible(false);
+    m_countdownBar->setRange(0, 1000);
+    m_countdownBar->setValue(0);
+    m_countdownBar->hide();
+    fields->addWidget(m_countdownBar);
     auto* actions = new QHBoxLayout();
+    actions->setSpacing(8);
     m_reveal = new QPushButton(tr("Reveal"));
     m_reveal->setObjectName(QStringLiteral("primary"));
     m_copy = new QPushButton(tr("Copy"));
@@ -925,8 +1251,10 @@ QWidget* ProjectVaultWidget::createInspector()
     fields->addWidget(m_status);
     m_edit = new QPushButton(tr("Edit metadata"));
     m_delete = new QPushButton(tr("Delete credential"));
+    m_delete->setObjectName(QStringLiteral("destructive"));
     m_console = new QPushButton(tr("Open provider console"));
     auto* metadataActions = new QHBoxLayout();
+    metadataActions->setSpacing(8);
     metadataActions->addWidget(m_edit);
     metadataActions->addWidget(m_console);
     metadataActions->addStretch();
@@ -1027,6 +1355,7 @@ void ProjectVaultWidget::navigate(int row)
     m_add->setVisible(!audit);
     m_filters->setVisible(!audit);
     m_views->setCurrentWidget(audit ? m_auditPage : m_splitter);
+    animateReveal(m_views->currentWidget(), 150);
     if (audit) {
         m_title->setText(tr("Security audit"));
         refreshAudit();
@@ -1099,6 +1428,8 @@ void ProjectVaultWidget::showSelected()
     if (index < 0) {
         m_recordTitle->setText(tr("No credential selected"));
         m_recordSubtitle->clear();
+        m_envBadge->hide();
+        m_protectionBadge->hide();
         m_metadata->clear();
         m_rotation->clear();
         m_notes->clear();
@@ -1107,6 +1438,20 @@ void ProjectVaultWidget::showSelected()
     const auto& record = m_records[index];
     m_recordTitle->setText(record.name);
     m_recordSubtitle->setText(tr("%1 / %2").arg(record.service, record.type));
+    m_envBadge->setText(record.environment);
+    m_envBadge->setObjectName(record.environment == m_environments[0] ? QStringLiteral("badgeWarn")
+                                                                      : QStringLiteral("badge"));
+    m_envBadge->show();
+    const auto protText = m_sample ? record.protection
+                                   : record.hasPayload ? tr("Separate encrypted file") : tr("Metadata only");
+    m_protectionBadge->setText(protText);
+    m_protectionBadge->setObjectName(record.hasPayload || m_sample ? QStringLiteral("badgeAccent")
+                                                                   : QStringLiteral("badge"));
+    m_protectionBadge->show();
+    m_envBadge->style()->unpolish(m_envBadge);
+    m_envBadge->style()->polish(m_envBadge);
+    m_protectionBadge->style()->unpolish(m_protectionBadge);
+    m_protectionBadge->style()->polish(m_protectionBadge);
     QStringList facts{tr("Project   %1").arg(record.project),
                       tr("Environment   %1").arg(record.environment),
                       tr("Protection   %1").arg(m_sample ? record.protection
@@ -1140,11 +1485,13 @@ void ProjectVaultWidget::showSelected()
                             .arg(record.rotated.isEmpty() ? tr("No date recorded") : record.rotated,
                                  record.due.isEmpty() ? tr("No date set") : record.due));
     m_notes->setText(record.notes.isEmpty() ? tr("No notes for this credential.") : record.notes);
+    animateReveal(m_inspector, 100);
 }
 
 void ProjectVaultWidget::maskSecret(bool clearClipboard)
 {
     m_expiry->stop();
+    stopCountdown();
     m_access.invalidate();
     if (clearClipboard) {
         revokeClipboard();
@@ -1220,6 +1567,7 @@ void ProjectVaultWidget::revealPayload()
     m_reveal->setText(tr("Hide"));
     m_status->setText(tr("Value visible for 15 seconds."));
     m_expiry->start(15000);
+    startCountdown(15000);
 }
 
 QSharedPointer<CompositeKey>
@@ -1229,14 +1577,13 @@ ProjectVaultWidget::approvePayload(const CatalogRecord& record, SecretAction act
     const auto id = record.id.toString().toStdString();
     const auto request = m_access.begin(id, action);
     bool approved = false;
-    auto password = QInputDialog::getText(this,
-                                          title,
-                                          tr("Credential password"),
-                                          QLineEdit::Password,
-                                          {},
-                                          &approved,
-                                          Qt::WindowFlags(),
-                                          Qt::ImhHiddenText | Qt::ImhNoPredictiveText);
+    auto password = promptText(this,
+                               title,
+                               tr("Credential password"),
+                               QLineEdit::Password,
+                               {},
+                               &approved,
+                               440);
     const auto current = selectedRecord();
     if (!approved || password.isEmpty() || current < 0 || m_records[current].id != record.id
         || !m_store->isOpen() || !m_access.consume(request, id, action)) {
@@ -1325,6 +1672,7 @@ void ProjectVaultWidget::copyPayload()
     }
     if (copied) {
         m_clipExpiry->start(20000);
+        startCountdown(20000);
     }
     m_status->setText(copied ? tr("Copied for 20 seconds.") : tr("Could not unlock or copy the credential."));
 #endif
@@ -1352,8 +1700,8 @@ void ProjectVaultWidget::deleteCredential()
         }
     } else {
         bool accepted = false;
-        auto password = QInputDialog::getText(this, tr("Approve credential deletion"), tr("Catalog password"),
-                                              QLineEdit::Password, {}, &accepted);
+        auto password = promptText(this, tr("Approve credential deletion"), tr("Catalog password"),
+                                   QLineEdit::Password, {}, &accepted, 440);
         if (!accepted || password.isEmpty() || !m_store->usesKey(*payloadKey(password))
             || !approveAuthenticator(record, SecretAction::Delete)) {
             password.fill(QChar());
@@ -1417,17 +1765,21 @@ void ProjectVaultWidget::storePayload(bool importFile)
     if (!record.hasPayload && !recover) {
         form->addRow(tr("Confirm password"), confirm);
         form->addRow(label(tr("Choose a separate password for this credential."), QStringLiteral("muted")));
-        auto* generatedPassword = label({});
+        auto* generatedPassword = label({}, QStringLiteral("mono"));
+        generatedPassword->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        generatedPassword->hide();
         form->addRow(generatedPassword);
         auto* generate = new QPushButton(tr("Generate credential password"));
         form->addRow(generate);
-        connect(generate, &QPushButton::clicked, &dialog, [password, confirm, generatedPassword] {
+        connect(generate, &QPushButton::clicked, &dialog, [password, confirm, generatedPassword, &dialog] {
             PasswordGenerator generator;
             generator.setLength(32);
             const auto generated = generator.generatePassword();
             password->setText(generated);
             confirm->setText(generated);
             generatedPassword->setText(tr("Save independently: %1").arg(generated));
+            generatedPassword->show();
+            dialog.adjustSize();
         });
         if (record.protection == tr("Independent vault")) {
             generate->click();
@@ -1437,7 +1789,7 @@ void ProjectVaultWidget::storePayload(bool importFile)
     }
     auto* value = new QPlainTextEdit(&dialog);
     value->setUndoRedoEnabled(false);
-    value->setFixedHeight(84);
+    value->setMinimumHeight(120);
     if (!recover && !importFile) {
         form->addRow(record.hasPayload ? tr("New value") : tr("Value"), value);
         if (record.type == m_types[1]) {
@@ -1468,6 +1820,7 @@ void ProjectVaultWidget::storePayload(bool importFile)
         }
         dialog.accept();
     });
+    prepareDialog(dialog, 520, 680);
     const auto accepted = dialog.exec() == QDialog::Accepted;
     auto text = password->text();
     password->setText({});
@@ -1570,9 +1923,11 @@ void ProjectVaultWidget::requestSampleAction(bool reveal)
         m_reveal->setText(tr("Hide"));
         m_status->setText(tr("Sample value visible for 15 seconds."));
         m_expiry->start(15000);
+        startCountdown(15000);
     } else {
         m_status->setText(tr("Copy simulated. Clipboard untouched."));
         m_expiry->start(5000);
+        startCountdown(5000);
     }
 }
 
@@ -1666,6 +2021,7 @@ void ProjectVaultWidget::editMetadata(bool add)
         }
         dialog.accept();
     });
+    prepareDialog(dialog, 540, 680);
     if (dialog.exec() != QDialog::Accepted) {
         return;
     }
@@ -1719,6 +2075,7 @@ void ProjectVaultWidget::lock()
     m_confirm->setText({});
     setWindowTitle(tr("Vaultwerk"));
     updateUnlockPage();
+    animateReveal(m_pages->currentWidget(), 180);
     m_password->setFocus();
 }
 } // namespace ProjectVault

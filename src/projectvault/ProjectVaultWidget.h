@@ -18,15 +18,18 @@
 
 class QComboBox;
 class QCloseEvent;
+class QDialog;
 class QLabel;
 class QLineEdit;
 class QListWidget;
+class QProgressBar;
 class QPushButton;
 class QSplitter;
 class QStackedWidget;
 class QTableWidget;
 class QTabWidget;
 class QTimer;
+class QVariantAnimation;
 
 namespace ProjectVault
 {
@@ -84,6 +87,27 @@ private:
     void lock();
     void setWideCatalog(bool wide);
     int selectedRecord() const;
+    void applyTheme(bool dark, bool persist = true);
+    void toggleTheme();
+    void animateReveal(QWidget* target, int durationMs = 180);
+    void animateShake(QWidget* target);
+    void startCountdown(int durationMs);
+    void stopCountdown();
+    void prepareDialog(QDialog& dialog, int minWidth, int maxWidth = 720) const;
+    QString promptText(QWidget* parent,
+                       const QString& title,
+                       const QString& labelText,
+                       int echoMode,
+                       const QString& initial,
+                       bool* accepted,
+                       int minWidth = 440,
+                       int maxLength = 0) const;
+    QString promptItem(QWidget* parent,
+                       const QString& title,
+                       const QString& labelText,
+                       const QStringList& items,
+                       bool* accepted,
+                       int minWidth = 460) const;
 
     const QStringList m_projects{QStringLiteral("Project Brain"), QStringLiteral("VISION OS"), QStringLiteral("BizOS")};
     const QStringList m_services{QStringLiteral("Anthropic"), QStringLiteral("ElevenLabs"), QStringLiteral("Hostinger")};
@@ -109,9 +133,12 @@ private:
     bool m_sample = false;
     bool m_createCatalog = false;
     bool m_runningBackup = false;
+    bool m_darkMode = false;
     QStackedWidget* m_pages = nullptr;
     QStackedWidget* m_views = nullptr;
+    QWidget* m_unlockCard = nullptr;
     QWidget* m_workspace = nullptr;
+    QWidget* m_inspector = nullptr;
     QWidget* m_auditPage = nullptr;
     QWidget* m_filters = nullptr;
     QListWidget* m_navigation = nullptr;
@@ -133,12 +160,18 @@ private:
     QPushButton* m_edit = nullptr;
     QPushButton* m_open = nullptr;
     QPushButton* m_console = nullptr;
+    QPushButton* m_unlockThemeToggle = nullptr;
+    QPushButton* m_railThemeToggle = nullptr;
     QTabWidget* m_tabs = nullptr;
     QLabel* m_recordTitle = nullptr;
     QLabel* m_recordSubtitle = nullptr;
+    QLabel* m_envBadge = nullptr;
+    QLabel* m_protectionBadge = nullptr;
     QLabel* m_metadata = nullptr;
     QLabel* m_secret = nullptr;
     QWidget* m_secretPanel = nullptr;
+    QProgressBar* m_countdownBar = nullptr;
+    QVariantAnimation* m_countdownAnim = nullptr;
     QLabel* m_status = nullptr;
     QLabel* m_rotation = nullptr;
     QLabel* m_notes = nullptr;

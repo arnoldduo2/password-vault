@@ -22,11 +22,6 @@ int main(int argc, char* argv[])
     QApplication::setStyle(QStringLiteral("Fusion"));
     QApplication::setFont(QFont(QStringLiteral("Segoe UI"), 10));
 
-    QFile theme(QStringLiteral(":/vaultwerk/vaultwerk.qss"));
-    if (theme.open(QIODevice::ReadOnly)) {
-        app.setStyleSheet(QString::fromUtf8(theme.readAll()));
-    }
-
     if (!Crypto::init()) {
         QMessageBox::critical(nullptr, QObject::tr("Vaultwerk"), QObject::tr("The vault's cryptography could not be initialized."));
         return 1;
