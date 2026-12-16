@@ -6,10 +6,19 @@
 #define PROJECTVAULT_AUTHENTICATOR_H
 
 #include <QString>
+#include <QVector>
 
 namespace ProjectVault
 {
 class CatalogStore;
+
+// A one-time code computed for display or copy. Codes are never persisted.
+struct OtpCode
+{
+    QString code;
+    qint64 validFrom = 0;
+    qint64 validUntil = 0;
+};
 
 class Authenticator
 {
@@ -25,6 +34,9 @@ public:
                        qint64 now,
                        QString& error);
     static bool approve(CatalogStore& store, const QString& code, qint64 now, QString& error);
+    // Computes TOTP codes for a stored website seed (raw base32 or an otpauth://totp/ URI) covering
+    // [now, now + windowSeconds]. Returns an empty list when the seed is not a usable TOTP secret.
+    static QVector<OtpCode> websiteCodes(const QString& seedOrUri, qint64 now, qint64 windowSeconds = 0);
 };
 } // namespace ProjectVault
 

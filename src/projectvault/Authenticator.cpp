@@ -11,6 +11,7 @@
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
+#include <QUrl>
 #include <botan/mem_ops.h>
 
 #include <algorithm>
@@ -75,6 +76,46 @@ bool Authenticator::matchesCode(const QString& seed, const QString& code, qint64
     bool valid = false;
     const auto expected = Totp::generateTotp(Totp::createSettings(seed), &valid, static_cast<quint64>(now));
     return valid && sameBytes(expected.toLatin1(), code.toLatin1());
+}
+
+QVector<OtpCode> Authenticator::websiteCodes(const QString& seedOrUri, qint64 now, qint64 windowSeconds)
+{
+    const auto input = seedOrUri.trimmed();
+    QSharedPointer<Totp::Settings> settings;
+    if (input.startsWith(QStringLiteral("otpauth:"), Qt::CaseInsensitive)) {
+        const QUrl url(input);
+        if (!url.isValid() || url.host().compare(QStringLiteral("totp"), Qt::CaseInsensitive) != 0) {
+            return {};
+        }
+        settings = Totp::parseSettings(input);
+    } else {
+        auto compact = input;
+        compact.remove(QLatin1Char(' '));
+        compact.remove(QLatin1Char('-'));
+        settings = Totp::createSettings(compact.toUpper());
+        compact.fill(QChar());
+    }
+    if (!settings || now <= 0 || windowSeconds < 0 || settings->step == 0) {
+        return {};
+    }
+    auto secret = Base32::decode(Base32::sanitizeInput(settings->key.toLatin1()));
+    const bool usable = secret.size() >= 10;
+    secret.fill(0);
+    if (!usable) {
+        return {};
+    }
+    const qint64 step = settings->step;
+    QVector<OtpCode> codes;
+    for (auto start = (now / step) * step; start <= now + windowSeconds && codes.size() < 64; start += step) {
+        bool valid = false;
+        const auto code = Totp::generateTotp(settings, &valid, static_cast<quint64>(start));
+        if (!valid) {
+            return {};
+        }
+        codes.append({code, start, start + step});
+    }
+    settings->key.fill(QChar());
+    return codes;
 }
 
 bool Authenticator::enroll(CatalogStore& store,

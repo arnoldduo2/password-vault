@@ -185,8 +185,26 @@ bool BackupService::save(const QString& destination,
     files->set(CatalogName, catalogBytes);
     QJsonObject hashes{{CatalogName, hash(catalogBytes)}};
     qint64 total = catalogBytes.size();
+    const auto& shared = catalog.sharedVault();
+    if (!shared.generation.isNull()) {
+        // The shared Standard-tier vault is captured once and must match the catalog's digest.
+        const auto path = sharedVaultPath(payloadDirectory, shared.generation);
+        QFile vault(path);
+        const auto bytes = !QFileInfo(path).isSymLink() && vault.open(QIODevice::ReadOnly)
+                               ? vault.read(MaxSnapshotBytes - total + 1)
+                               : QByteArray();
+        if (!vault.atEnd() || vault.error() != QFile::NoError || bytes.size() > MaxSnapshotBytes - total
+            || !isDatabase(bytes) || QCryptographicHash::hash(bytes, QCryptographicHash::Sha256) != shared.digest) {
+            error = message("The shared credential vault is missing or does not match the catalog. Lock and reopen the vault before backing up.");
+            return false;
+        }
+        const auto filename = QFileInfo(path).fileName();
+        hashes.insert(filename, hash(bytes));
+        files->set(filename, bytes);
+        total += bytes.size();
+    }
     for (const auto& record : catalog.records()) {
-        if (!record.hasPayload) {
+        if (!record.hasPayload || record.payloadShared) {
             continue;
         }
         const auto path = payloadPath(payloadDirectory, payloadForRecord(record));
@@ -262,7 +280,8 @@ std::unique_ptr<PreparedRestore> BackupService::prepare(const QDir& root,
     for (auto file = hashes.constBegin(); file != hashes.constEnd(); ++file) {
         const bool isCatalog = file.key() == CatalogName;
         const auto bytes = files->value(file.key());
-        if ((!isCatalog && !validPayloadName(file.key())) || bytes.size() > MaxSnapshotBytes - total
+        if ((!isCatalog && !validPayloadName(file.key()) && !validSharedVaultName(file.key()))
+            || bytes.size() > MaxSnapshotBytes - total
             || !isDatabase(bytes) || hash(bytes) != file.value().toString()
             || !saveBytes(stage.filePath(isCatalog ? CatalogName : PayloadFolder + QLatin1Char('/') + file.key()), bytes)) {
             error = message("A file in the backup is missing, damaged, or could not be staged.");
@@ -276,8 +295,18 @@ std::unique_ptr<PreparedRestore> BackupService::prepare(const QDir& root,
         return {};
     }
     QSet<QString> expected{CatalogName};
+    const auto& shared = catalog.sharedVault();
+    if (!shared.generation.isNull()) {
+        // Backups made before the shared tier have no shared reference and skip this check.
+        const auto name = QFileInfo(sharedVaultPath(stage, shared.generation)).fileName();
+        if (hashes.value(name).toString() != QString::fromLatin1(shared.digest.toHex())) {
+            error = message("The shared credential vault does not match the digest recorded in the catalog.");
+            return {};
+        }
+        expected.insert(name);
+    }
     for (const auto& record : catalog.records()) {
-        if (record.hasPayload) {
+        if (record.hasPayload && !record.payloadShared) {
             const auto name = QFileInfo(payloadPath(stage, payloadForRecord(record))).fileName();
             if (record.payloadDigest.isEmpty()
                 || hashes.value(name).toString() != QString::fromLatin1(record.payloadDigest.toHex())) {

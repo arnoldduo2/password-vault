@@ -3,6 +3,7 @@
  */
 
 #include "CatalogStore.h"
+#include "PayloadStore.h"
 
 #include "core/CustomData.h"
 #include "core/Database.h"
@@ -37,6 +38,10 @@ const auto PayloadKey = QStringLiteral("Vaultwerk.Payload");
 const auto PayloadIdKey = QStringLiteral("Vaultwerk.PayloadId");
 const auto PayloadDigestKey = QStringLiteral("Vaultwerk.PayloadSha256");
 const auto AuthenticatorKey = QStringLiteral("Vaultwerk.Authenticator");
+const auto SharedPayload = QStringLiteral("shared");
+const auto PayloadStoreKey = QStringLiteral("Vaultwerk.PayloadStore");
+const auto SharedVaultKey = QStringLiteral("Vaultwerk.SharedVault");
+const auto SharedDigestKey = QStringLiteral("Vaultwerk.SharedVaultSha256");
 const QPair<QString, QString CatalogRecord::*> Fields[] = {
     {QStringLiteral("Project"), &CatalogRecord::project},
     {QStringLiteral("Service"), &CatalogRecord::service},
@@ -51,6 +56,7 @@ const QPair<QString, QString CatalogRecord::*> Fields[] = {
     {QStringLiteral("Review"), &CatalogRecord::review},
     {QStringLiteral("Account"), &CatalogRecord::account},
     {QStringLiteral("ConsoleUrl"), &CatalogRecord::consoleUrl},
+    {QStringLiteral("Username"), &CatalogRecord::username},
 };
 
 QString message(const char* text)
@@ -72,6 +78,13 @@ bool validRecord(const CatalogRecord& record)
 }
 } // namespace
 
+bool isProductionEnvironment(const QString& environment)
+{
+    const auto name = environment.trimmed();
+    return name.compare(QStringLiteral("Production"), Qt::CaseInsensitive) == 0
+           || name.compare(QStringLiteral("Prod"), Qt::CaseInsensitive) == 0;
+}
+
 bool validConsoleUrl(const QString& value)
 {
     const QUrl url(value, QUrl::StrictMode);
@@ -87,12 +100,14 @@ QVector<int> searchCatalog(const QVector<CatalogRecord>& records, const QString&
         const auto& record = records[i];
         if ((!filters.project.isEmpty() && record.project != filters.project)
             || (!filters.service.isEmpty() && record.service != filters.service)
-            || (!filters.environment.isEmpty() && record.environment != filters.environment)
+            || (!filters.environment.isEmpty()
+                && record.environment.compare(filters.environment, Qt::CaseInsensitive) != 0)
             || (!filters.type.isEmpty() && record.type != filters.type)) {
             continue;
         }
         const QStringList searchable{
-            record.name, record.project, record.service, record.environment, record.variable, record.account, record.type};
+            record.name, record.project, record.service, record.environment, record.variable, record.account, record.type,
+            record.username};
         if (term.isEmpty() || std::any_of(searchable.cbegin(), searchable.cend(), [&term](const QString& field) {
                 return field.contains(term, Qt::CaseInsensitive);
             })) {
@@ -188,6 +203,16 @@ bool CatalogStore::open(const QString& password, bool create, QString& error)
             return false;
         }
     }
+    const auto sharedId = db.metadata()->customData()->value(SharedVaultKey);
+    const auto sharedDigest = db.metadata()->customData()->value(SharedDigestKey).toLatin1();
+    if (!sharedId.isEmpty() || !sharedDigest.isEmpty()) {
+        m_shared = {QUuid(sharedId), QByteArray::fromHex(sharedDigest)};
+        if (m_shared.generation.isNull() || m_shared.digest.size() != 32 || m_shared.digest.toHex() != sharedDigest) {
+            error = message("The shared credential vault reference is damaged.");
+            close();
+            return false;
+        }
+    }
     QSet<QUuid> ids;
     for (const auto* entry : db.rootGroup()->entries()) {
         CatalogRecord record;
@@ -196,6 +221,7 @@ bool CatalogStore::open(const QString& password, bool create, QString& error)
         const auto kind = entry->customData()->value(PayloadKey);
         record.payloadFile = kind == QStringLiteral("file");
         record.hasPayload = record.payloadFile || kind == QStringLiteral("1");
+        record.payloadShared = record.hasPayload && entry->customData()->value(PayloadStoreKey) == SharedPayload;
         const auto storedId = entry->customData()->value(PayloadIdKey);
         const auto storedDigest = entry->customData()->value(PayloadDigestKey).toLatin1();
         record.payloadId = QUuid(storedId);
@@ -209,7 +235,8 @@ bool CatalogStore::open(const QString& password, bool create, QString& error)
         for (const auto& field : Fields) {
             record.*(field.second) = entry->customData()->value(field.first);
         }
-        if (record.id.isNull() || ids.contains(record.id) || !validRecord(record) || !entry->password().isEmpty()) {
+        if (record.id.isNull() || ids.contains(record.id) || !validRecord(record) || !entry->password().isEmpty()
+            || (record.payloadShared && (m_shared.generation.isNull() || !record.payloadDigest.isEmpty()))) {
             error = message("The catalog contains an invalid record.");
             close();
             return false;
@@ -224,15 +251,19 @@ void CatalogStore::close()
 {
     m_records.clear();
     m_authenticator = {};
+    m_shared = {};
     m_key.clear();
     m_fileHash.clear();
     m_lock.unlock();
 }
 
-bool CatalogStore::saveRecord(CatalogRecord& record, QString& error)
+bool CatalogStore::saveRecord(CatalogRecord& record, QString& error, const SharedVaultReference* shared)
 {
     if (!isOpen() || !validRecord(record)) {
         error = message("Unlock the catalog and enter valid credential metadata.");
+        if (shared) {
+            discardSharedVault(payloadDirectory(), shared->generation);
+        }
         return false;
     }
     auto next = m_records;
@@ -246,11 +277,14 @@ bool CatalogStore::saveRecord(CatalogRecord& record, QString& error)
         });
         if (index == next.end()) {
             error = message("The credential no longer exists in this catalog.");
+            if (shared) {
+                discardSharedVault(payloadDirectory(), shared->generation);
+            }
             return false;
         }
         *index = replacement;
     }
-    if (!write(next, error)) {
+    if (!commit(next, shared, error)) {
         return false;
     }
     m_records = std::move(next);
@@ -263,7 +297,7 @@ const QVector<CatalogRecord>& CatalogStore::records() const
     return m_records;
 }
 
-bool CatalogStore::removeRecord(const QUuid& id, QString& error)
+bool CatalogStore::removeRecord(const QUuid& id, QString& error, const SharedVaultReference* shared)
 {
     auto next = m_records;
     const auto existing = std::find_if(next.begin(), next.end(), [&id](const CatalogRecord& record) {
@@ -271,13 +305,44 @@ bool CatalogStore::removeRecord(const QUuid& id, QString& error)
     });
     if (!isOpen() || existing == next.end()) {
         error = message("The credential no longer exists in the unlocked catalog.");
+        if (shared) {
+            discardSharedVault(payloadDirectory(), shared->generation);
+        }
         return false;
     }
     next.erase(existing);
-    if (!write(next, error)) {
+    if (!commit(next, shared, error)) {
         return false;
     }
     m_records = std::move(next);
+    return true;
+}
+
+const SharedVaultReference& CatalogStore::sharedVault() const
+{
+    return m_shared;
+}
+
+QDir CatalogStore::payloadDirectory() const
+{
+    return QFileInfo(m_path).dir().filePath(QStringLiteral("payloads"));
+}
+
+bool CatalogStore::commit(const QVector<CatalogRecord>& records, const SharedVaultReference* shared, QString& error)
+{
+    if (!shared) {
+        return write(records, error);
+    }
+    // The staged shared generation is already committed to disk (shared vault first); the catalog
+    // commit below is what makes it live.
+    const auto previous = m_shared;
+    m_shared = *shared;
+    if (!write(records, error)) {
+        m_shared = previous;
+        discardSharedVault(payloadDirectory(), shared->generation);
+        return false;
+    }
+    removeStaleSharedVaults(payloadDirectory(), m_shared.generation);
     return true;
 }
 
@@ -324,8 +389,17 @@ bool CatalogStore::changePassword(const QString& password, QString& error)
     const auto oldKey = m_key;
     auto newKey = QSharedPointer<CompositeKey>::create();
     newKey->addKey(QSharedPointer<PasswordKey>::create(password));
+    std::optional<SharedVaultReference> rekeyed;
+    if (!m_shared.generation.isNull()) {
+        // Shared vault first, as a new generation; the old generation stays until the catalog commits.
+        rekeyed = rekeySharedVault(payloadDirectory(), m_shared, oldKey, newKey);
+        if (!rekeyed) {
+            error = message("Could not re-key the shared credential vault. The previous password still applies.");
+            return false;
+        }
+    }
     m_key = newKey;
-    if (write(m_records, error)) {
+    if (commit(m_records, rekeyed ? &*rekeyed : nullptr, error)) {
         return true;
     }
     m_key = oldKey;
@@ -342,6 +416,10 @@ bool CatalogStore::write(const QVector<CatalogRecord>& records, QString& error, 
         db.metadata()->customData()->set(
             AuthenticatorKey, QString::fromUtf8(QJsonDocument(m_authenticator).toJson(QJsonDocument::Compact)));
     }
+    if (!m_shared.generation.isNull()) {
+        db.metadata()->customData()->set(SharedVaultKey, m_shared.generation.toString(QUuid::WithoutBraces));
+        db.metadata()->customData()->set(SharedDigestKey, QString::fromLatin1(m_shared.digest.toHex()));
+    }
     db.rootGroup()->setAutoTypeEnabled(Group::Disable);
     db.setKdf(KeePass2::uuidToKdf(KeePass2::KDF_ARGON2ID));
     if (!db.setKey(m_key)) {
@@ -354,6 +432,9 @@ bool CatalogStore::write(const QVector<CatalogRecord>& records, QString& error, 
         entry->setTitle(record.name);
         if (record.hasPayload) {
             entry->customData()->set(PayloadKey, record.payloadFile ? QStringLiteral("file") : QStringLiteral("1"));
+            if (record.payloadShared) {
+                entry->customData()->set(PayloadStoreKey, SharedPayload);
+            }
             if (!record.payloadId.isNull()) {
                 entry->customData()->set(PayloadIdKey, record.payloadId.toString(QUuid::WithoutBraces));
             }

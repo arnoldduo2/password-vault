@@ -7,6 +7,9 @@
 
 #include <QAction>
 #include <QApplication>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDateEdit>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
@@ -17,6 +20,7 @@
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QSettings>
 #include <QTableWidget>
 #include <QTemporaryDir>
@@ -57,6 +61,43 @@ QTableWidget* credentials(QWidget& parent)
     }
     qFatal("Credential table missing");
     return nullptr;
+}
+
+// Fills the add-credential dialog. tier: -1 keeps the default rule, 0 Standard, 1 Independent vault.
+void fillMetadata(const QString& name, int typeIndex, const QString& environmentName, int tier)
+{
+    auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+    if (!dialog) {
+        qFatal("Add credential dialog did not open");
+    }
+    dialog->findChild<QLineEdit*>(QStringLiteral("recordName"))->setText(name);
+    dialog->findChild<QLineEdit*>(QStringLiteral("recordProject"))->setText(QStringLiteral("New project"));
+    dialog->findChild<QLineEdit*>(QStringLiteral("recordService"))->setText(QStringLiteral("New service"));
+    auto* environment = dialog->findChild<QComboBox*>(QStringLiteral("recordEnvironment"));
+    auto* tierBox = dialog->findChild<QComboBox*>(QStringLiteral("recordTier"));
+    auto* username = dialog->findChild<QLineEdit*>(QStringLiteral("recordUsername"));
+    auto* notes = dialog->findChild<QPlainTextEdit*>(QStringLiteral("recordNotes"));
+    auto* rotatedSet = dialog->findChild<QCheckBox*>(QStringLiteral("recordRotatedSet"));
+    auto* rotated = dialog->findChild<QDateEdit*>(QStringLiteral("recordRotated"));
+    if (!environment || !environment->isEditable() || !tierBox || !username || !notes || !rotatedSet || !rotated) {
+        qFatal("Missing metadata fields");
+    }
+    if (!environmentName.isEmpty()) {
+        environment->setCurrentText(environmentName);
+    }
+    for (auto* candidate : dialog->findChildren<QComboBox*>()) {
+        if (candidate->accessibleName() == QStringLiteral("Type")) {
+            candidate->setCurrentIndex(typeIndex);
+        }
+    }
+    if (tier >= 0) {
+        tierBox->setCurrentIndex(tier);
+    }
+    username->setText(QStringLiteral("synthetic-login@example.test"));
+    notes->setPlainText(QStringLiteral("Synthetic note"));
+    rotatedSet->setChecked(true);
+    rotated->setDate(QDate(2026, 11, 1));
+    dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
 }
 
 // Polls from inside nested event loops (menus, dialogs) and runs action on the first match.
@@ -155,20 +196,7 @@ int main(int argc, char** argv)
             qFatal("A new catalog should open empty");
         }
         QTimer::singleShot(0, [] {
-            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
-            if (!dialog) {
-                qFatal("Add credential dialog did not open");
-            }
-            auto* name = dialog->findChild<QLineEdit*>(QStringLiteral("recordName"));
-            auto* project = dialog->findChild<QLineEdit*>(QStringLiteral("recordProject"));
-            auto* service = dialog->findChild<QLineEdit*>(QStringLiteral("recordService"));
-            if (!name || !project || !service) {
-                qFatal("Missing metadata fields");
-            }
-            name->setText(QStringLiteral("Synthetic catalog record"));
-            project->setText(QStringLiteral("New project"));
-            service->setText(QStringLiteral("New service"));
-            dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
+            fillMetadata(QStringLiteral("Synthetic catalog record"), 0, QStringLiteral("QA sandbox"), 1);
         });
         button(window, QStringLiteral("Add credential"))->click();
         if (credentials(window)->rowCount() != 1) {
@@ -272,6 +300,76 @@ int main(int argc, char** argv)
     if (secret->text() == testValue) {
         qFatal("Hide left the value visible");
     }
+
+    // Username, custom environment, and the environment filter list.
+    bool usernameShown = false;
+    for (auto* candidate : reopened.findChildren<QLabel*>()) {
+        usernameShown = usernameShown || candidate->text().contains(QStringLiteral("Username   synthetic-login@example.test"));
+    }
+    QComboBox* environmentFilter = nullptr;
+    for (auto* candidate : reopened.findChildren<QComboBox*>()) {
+        if (candidate->accessibleName() == QStringLiteral("Environment")) {
+            environmentFilter = candidate;
+        }
+    }
+    if (!usernameShown || !environmentFilter || environmentFilter->findText(QStringLiteral("QA sandbox")) < 0
+        || environmentFilter->findText(QStringLiteral("Production")) < 0) {
+        qFatal("Username or custom environment missing from the workspace");
+    }
+
+    // Standard tier: stored in the shared vault and opened with the catalog password.
+    const auto storeShared = [&](const QString& name, int typeIndex, const QString& enteredPassword, const QString& value) {
+        QTimer::singleShot(0, [&] { fillMetadata(name, typeIndex, {}, -1); });
+        button(reopened, QStringLiteral("Add credential"))->click();
+        QTimer::singleShot(0, [&] {
+            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            if (!dialog || dialog->findChildren<QLineEdit*>().size() != 1) {
+                qFatal("Standard store dialog should ask only for the catalog password");
+            }
+            dialog->findChild<QLineEdit*>()->setText(enteredPassword);
+            dialog->findChild<QPlainTextEdit*>()->setPlainText(value);
+            dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
+        });
+        button(reopened, QStringLiteral("Store value"))->click();
+    };
+    const auto sharedValue = QStringLiteral("dummy shared standard value");
+    storeShared(QStringLiteral("Synthetic standard record"), 0, credentialPassword, sharedValue);
+    button(reopened, QStringLiteral("Store value"));
+    QTimer::singleShot(0, [&] {
+        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        dialog->findChild<QLineEdit*>()->setText(password);
+        dialog->findChild<QPlainTextEdit*>()->setPlainText(sharedValue);
+        dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
+    });
+    button(reopened, QStringLiteral("Store value"))->click();
+    reveal(credentialPassword);
+    if (secret->text() == sharedValue) {
+        qFatal("Another password opened a Standard credential");
+    }
+    reveal(password);
+    if (secret->text() != sharedValue) {
+        qFatal("Catalog password did not open the Standard credential");
+    }
+    button(reopened, QStringLiteral("Hide"))->click();
+
+    // OTP seed: an approved reveal shows the current code with a countdown.
+    storeShared(QStringLiteral("Synthetic OTP record"), 5, password, QStringLiteral("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"));
+    reveal(password);
+    QLabel* otpCode = nullptr;
+    for (auto* candidate : reopened.findChildren<QLabel*>()) {
+        if (candidate->accessibleName() == QStringLiteral("Current one-time code")) {
+            otpCode = candidate;
+        }
+    }
+    if (!otpCode || !otpCode->isVisible()
+        || !QRegularExpression(QStringLiteral("\\d{3} \\d{3}\\s+\\d+ s left")).match(otpCode->text()).hasMatch()) {
+        qFatal("OTP reveal did not show a current code: %s", otpCode ? qPrintable(otpCode->text()) : "missing");
+    }
+    button(reopened, QStringLiteral("Hide"))->click();
+    if (otpCode->isVisible() || !otpCode->text().isEmpty()) {
+        qFatal("Hide left the one-time code visible");
+    }
+    credentials(reopened)->setCurrentCell(0, 0);
     reveal(credentialPassword);
     auto* idle = reopened.findChild<QTimer*>(QStringLiteral("vaultIdleTimer"));
     if (!idle || !idle->isActive() || !QMetaObject::invokeMethod(idle, "timeout", Qt::DirectConnection)) {

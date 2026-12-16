@@ -199,4 +199,262 @@ std::optional<QString> readPayloadPassword(const QDir& directory,
 
     return entry->password();
 }
+QString sharedVaultPath(const QDir& directory, const QUuid& generation)
+{
+    return directory.filePath(QStringLiteral("standard-") + generation.toString(QUuid::WithoutBraces) + QStringLiteral(".kdbx"));
+}
+
+bool validSharedVaultName(const QString& filename)
+{
+    const auto prefix = QStringLiteral("standard-");
+    if (!filename.startsWith(prefix) || !filename.endsWith(QStringLiteral(".kdbx"))) {
+        return false;
+    }
+    const auto name = filename.mid(prefix.size()).chopped(5);
+    const QUuid id(name);
+    return !id.isNull() && id.toString(QUuid::WithoutBraces) == name;
+}
+
+namespace
+{
+constexpr qint64 MaxSharedVault = 256 * 1024 * 1024;
+
+enum class SharedChange
+{
+    Text,
+    File,
+    Remove,
+    Rekey
+};
+
+// Decrypts the live generation only if its encrypted bytes match the catalog digest and its root
+// group carries the expected generation identity.
+bool loadShared(Database& db,
+                const QDir& directory,
+                const SharedVaultReference& vault,
+                const QSharedPointer<const CompositeKey>& key)
+{
+    if (vault.generation.isNull() || vault.digest.size() != 32 || !key || key->isEmpty()) {
+        return false;
+    }
+    const auto path = sharedVaultPath(directory, vault.generation);
+    QFile file(path);
+    if (QFileInfo(path).isSymLink() || !file.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+    auto bytes = file.read(MaxSharedVault + 1);
+    if (!file.atEnd() || file.error() != QFile::NoError || bytes.size() > MaxSharedVault
+        || QCryptographicHash::hash(bytes, QCryptographicHash::Sha256) != vault.digest) {
+        return false;
+    }
+    QBuffer input(&bytes);
+    KeePass2Reader reader;
+    const auto* root = input.open(QIODevice::ReadOnly) && reader.readDatabase(&input, key, &db) ? db.rootGroup() : nullptr;
+    return root && root->uuid() == vault.generation && root->children().isEmpty();
+}
+
+const Entry* sharedEntry(Database& db,
+                         const QDir& directory,
+                         const SharedVaultReference& vault,
+                         const QUuid& entryId,
+                         const QSharedPointer<const CompositeKey>& key)
+{
+    return !entryId.isNull() && loadShared(db, directory, vault, key) ? db.rootGroup()->findEntryByUuid(entryId) : nullptr;
+}
+
+std::optional<SharedVaultReference> stageShared(const QDir& directory,
+                                                const SharedVaultReference& vault,
+                                                const QUuid& entryId,
+                                                const QSharedPointer<const CompositeKey>& key,
+                                                const QSharedPointer<const CompositeKey>& newKey,
+                                                SharedChange change,
+                                                const QString& value,
+                                                const QByteArray& bytes,
+                                                bool replace)
+{
+    if (!key || key->isEmpty() || !newKey || newKey->isEmpty() || (change == SharedChange::Text && value.isEmpty())
+        || (change == SharedChange::File && bytes.isEmpty()) || (change != SharedChange::Rekey && entryId.isNull())) {
+        return std::nullopt;
+    }
+    const bool fresh = vault.generation.isNull();
+    Database current;
+    if (fresh ? (change == SharedChange::Remove || change == SharedChange::Rekey || replace)
+              : !loadShared(current, directory, vault, key)) {
+        return std::nullopt;
+    }
+    if (change != SharedChange::Rekey) {
+        const auto* existing = fresh ? nullptr : current.rootGroup()->findEntryByUuid(entryId);
+        const bool expected = change == SharedChange::Remove || replace;
+        if ((existing != nullptr) != expected
+            || (existing && change != SharedChange::Remove
+                && existing->attachments()->hasKey(AttachmentName) != (change == SharedChange::File))) {
+            return std::nullopt;
+        }
+    }
+    if (!QDir().mkpath(directory.absolutePath())) {
+        return std::nullopt;
+    }
+
+    // Build a fresh database so the new generation carries only entry identities and values, with
+    // no history or deleted-object records from earlier generations.
+    SharedVaultReference next{QUuid::createUuid(), {}};
+    Database staged;
+    staged.rootGroup()->setUuid(next.generation);
+    staged.rootGroup()->setAutoTypeEnabled(Group::Disable);
+    staged.setKdf(KeePass2::uuidToKdf(KeePass2::KDF_ARGON2ID));
+    if (!staged.setKey(newKey)) {
+        return std::nullopt;
+    }
+    const auto add = [&staged](const QUuid& id, const QString* text, const QByteArray* data) {
+        auto* entry = new Entry();
+        entry->setUuid(id);
+        if (data) {
+            entry->attachments()->set(AttachmentName, *data);
+        } else {
+            entry->setPassword(*text);
+        }
+        entry->setGroup(staged.rootGroup());
+    };
+    if (!fresh) {
+        for (const auto* entry : current.rootGroup()->entries()) {
+            if (change != SharedChange::Rekey && entry->uuid() == entryId) {
+                continue;
+            }
+            if (entry->attachments()->hasKey(AttachmentName)) {
+                const auto data = entry->attachments()->value(AttachmentName);
+                add(entry->uuid(), nullptr, &data);
+            } else {
+                const auto text = entry->password();
+                add(entry->uuid(), &text, nullptr);
+            }
+        }
+    }
+    if (change == SharedChange::Text) {
+        add(entryId, &value, nullptr);
+    } else if (change == SharedChange::File) {
+        add(entryId, nullptr, &bytes);
+    }
+
+    QByteArray encrypted;
+    QBuffer buffer(&encrypted);
+    KeePass2Writer writer;
+    if (!buffer.open(QIODevice::WriteOnly) || !writer.writeDatabase(&buffer, &staged)) {
+        return std::nullopt;
+    }
+    buffer.close();
+    next.digest = QCryptographicHash::hash(encrypted, QCryptographicHash::Sha256);
+    const auto path = sharedVaultPath(directory, next.generation);
+    QSaveFile file(path);
+    file.setDirectWriteFallback(false);
+    if (!file.open(QIODevice::WriteOnly) || file.write(encrypted) != encrypted.size() || QFileInfo(path).isSymLink()
+        || QFileInfo::exists(path) || !file.commit()) {
+        return std::nullopt;
+    }
+    Database check;
+    if (!loadShared(check, directory, next, newKey)) {
+        QFile::remove(path);
+        return std::nullopt;
+    }
+    return next;
+}
+} // namespace
+
+bool verifySharedEntry(const QDir& directory,
+                       const SharedVaultReference& vault,
+                       const QUuid& entryId,
+                       const QSharedPointer<const CompositeKey>& key)
+{
+    Database db;
+    return sharedEntry(db, directory, vault, entryId, key) != nullptr;
+}
+
+std::optional<QString> readSharedPassword(const QDir& directory,
+                                          const SharedVaultReference& vault,
+                                          const QUuid& entryId,
+                                          const QSharedPointer<const CompositeKey>& key)
+{
+    Database db;
+    const auto* entry = sharedEntry(db, directory, vault, entryId, key);
+    if (!entry || entry->attachments()->hasKey(AttachmentName) || entry->password().isEmpty()) {
+        return std::nullopt;
+    }
+    return entry->password();
+}
+
+std::optional<QByteArray> readSharedFile(const QDir& directory,
+                                         const SharedVaultReference& vault,
+                                         const QUuid& entryId,
+                                         const QSharedPointer<const CompositeKey>& key)
+{
+    Database db;
+    const auto* entry = sharedEntry(db, directory, vault, entryId, key);
+    if (!entry || !entry->attachments()->hasKey(AttachmentName)) {
+        return std::nullopt;
+    }
+    return entry->attachments()->value(AttachmentName);
+}
+
+std::optional<bool> sharedEntryIsFile(const QDir& directory,
+                                      const SharedVaultReference& vault,
+                                      const QUuid& entryId,
+                                      const QSharedPointer<const CompositeKey>& key)
+{
+    Database db;
+    const auto* entry = sharedEntry(db, directory, vault, entryId, key);
+    return entry ? std::optional<bool>(entry->attachments()->hasKey(AttachmentName)) : std::nullopt;
+}
+
+std::optional<SharedVaultReference> stageSharedPassword(const QDir& directory,
+                                                        const SharedVaultReference& vault,
+                                                        const QUuid& entryId,
+                                                        const QSharedPointer<const CompositeKey>& key,
+                                                        const QString& value,
+                                                        bool replace)
+{
+    return stageShared(directory, vault, entryId, key, key, SharedChange::Text, value, {}, replace);
+}
+
+std::optional<SharedVaultReference> stageSharedFile(const QDir& directory,
+                                                    const SharedVaultReference& vault,
+                                                    const QUuid& entryId,
+                                                    const QSharedPointer<const CompositeKey>& key,
+                                                    const QByteArray& bytes,
+                                                    bool replace)
+{
+    return stageShared(directory, vault, entryId, key, key, SharedChange::File, {}, bytes, replace);
+}
+
+std::optional<SharedVaultReference> stageSharedRemoval(const QDir& directory,
+                                                       const SharedVaultReference& vault,
+                                                       const QUuid& entryId,
+                                                       const QSharedPointer<const CompositeKey>& key)
+{
+    return stageShared(directory, vault, entryId, key, key, SharedChange::Remove, {}, {}, true);
+}
+
+std::optional<SharedVaultReference> rekeySharedVault(const QDir& directory,
+                                                     const SharedVaultReference& vault,
+                                                     const QSharedPointer<const CompositeKey>& oldKey,
+                                                     const QSharedPointer<const CompositeKey>& newKey)
+{
+    return stageShared(directory, vault, {}, oldKey, newKey, SharedChange::Rekey, {}, {}, true);
+}
+
+void discardSharedVault(const QDir& directory, const QUuid& generation)
+{
+    if (!generation.isNull()) {
+        QFile::remove(sharedVaultPath(directory, generation));
+    }
+}
+
+void removeStaleSharedVaults(const QDir& directory, const QUuid& live)
+{
+    const auto keep = QFileInfo(sharedVaultPath(directory, live)).fileName();
+    const auto names = directory.entryList({QStringLiteral("standard-*.kdbx")}, QDir::Files | QDir::Hidden | QDir::System);
+    for (const auto& name : names) {
+        if (name != keep && validSharedVaultName(name)) {
+            QFile::remove(directory.filePath(name));
+        }
+    }
+}
 } // namespace ProjectVault

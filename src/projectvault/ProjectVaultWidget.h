@@ -6,6 +6,7 @@
 #define PROJECTVAULT_PROJECTVAULTWIDGET_H
 
 #include "AccessController.h"
+#include "Authenticator.h"
 #include "CatalogStore.h"
 #include "ProtectedClipboard.h"
 
@@ -15,6 +16,7 @@
 #include <QVector>
 
 #include <memory>
+#include <optional>
 
 class QButtonGroup;
 class QComboBox;
@@ -74,6 +76,10 @@ private:
     void revealPayload();
     void copyPayload();
     void storePayload(bool importFile);
+    void storeSharedPayload(bool importFile);
+    std::optional<QString> readTextValue(const CatalogRecord& record, const QSharedPointer<CompositeKey>& key) const;
+    void refreshOtpCode();
+    QStringList environmentChoices() const;
     void exportPayload();
     void deleteCredential();
     void backupSettings();
@@ -115,7 +121,7 @@ private:
                        bool* accepted,
                        int minWidth = 460) const;
 
-    const QStringList m_projects{QStringLiteral("Project Brain"), QStringLiteral("VISION OS"), QStringLiteral("BizOS")};
+    const QStringList m_projects{QStringLiteral("Website"), QStringLiteral("Mobile app"), QStringLiteral("Internal tools")};
     const QStringList m_services{QStringLiteral("Anthropic"), QStringLiteral("ElevenLabs"), QStringLiteral("Hostinger")};
     const QStringList m_environments{
         QStringLiteral("Production"), QStringLiteral("Development"), QStringLiteral("Staging")};
@@ -133,6 +139,7 @@ private:
     AccessController m_access;
     ProtectedClipboard m_clipboard;
     QVector<CatalogRecord> m_records;
+    QVector<OtpCode> m_otpCodes;
     View m_view = View::Vault;
     QString m_project;
     bool m_revealed = false;
@@ -189,6 +196,7 @@ private:
     QLabel* m_protectionBadge = nullptr;
     QLabel* m_metadata = nullptr;
     QLabel* m_secret = nullptr;
+    QLabel* m_otpCode = nullptr;
     QWidget* m_secretPanel = nullptr;
     QProgressBar* m_countdownBar = nullptr;
     QVariantAnimation* m_countdownAnim = nullptr;
@@ -204,6 +212,7 @@ private:
     QTimer* m_expiry = nullptr;
     QTimer* m_idle = nullptr;
     QTimer* m_clipExpiry = nullptr;
+    QTimer* m_otpTimer = nullptr;
     QTimer* m_backupSchedule = nullptr;
 };
 } // namespace ProjectVault

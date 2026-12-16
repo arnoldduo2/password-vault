@@ -12,6 +12,7 @@
 #include "keys/PasswordKey.h"
 
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QTemporaryDir>
@@ -204,5 +205,212 @@ int main(int argc, char** argv)
                                               120,
                                               error),
             "separate recovery code allows fresh enrollment");
+    // Shared Standard-tier vault keyed by the catalog password.
+    {
+        QTemporaryDir sharedRoot;
+        require(sharedRoot.isValid(), "shared fixture directory");
+        const auto sharedPath = QDir(sharedRoot.path()).filePath(QStringLiteral("catalog.kdbx"));
+        const auto catalogPassword = QStringLiteral("dummy-shared-catalog-password");
+        const auto catalogKey = QSharedPointer<CompositeKey>::create();
+        catalogKey->addKey(QSharedPointer<PasswordKey>::create(catalogPassword));
+        const auto wrongKey = QSharedPointer<CompositeKey>::create();
+        wrongKey->addKey(QSharedPointer<PasswordKey>::create(QStringLiteral("dummy-wrong-shared-password")));
+        ProjectVault::CatalogStore catalog(sharedPath);
+        require(catalog.open(catalogPassword, true, error), "create shared-tier catalog");
+        require(catalog.usesKey(*catalogKey) && !catalog.usesKey(*wrongKey), "catalog key check");
+        const auto vaultDir = catalog.payloadDirectory();
+
+        ProjectVault::CatalogRecord standard;
+        standard.name = QStringLiteral("Synthetic standard key");
+        standard.project = QStringLiteral("Website");
+        standard.service = QStringLiteral("Example service");
+        standard.environment = QStringLiteral("QA sandbox");
+        standard.type = QStringLiteral("API key");
+        standard.protection = QStringLiteral("Standard");
+        standard.username = QStringLiteral("synthetic-login@example.test");
+        standard.notes = QStringLiteral("Line one\nLine two");
+        standard.rotated = QStringLiteral("2026-11-01");
+        standard.due = QStringLiteral("2027-02-01");
+        require(catalog.saveRecord(standard, error), "save standard metadata");
+        const auto entry = ProjectVault::payloadForRecord(standard).entryId;
+        const auto firstValue = QStringLiteral("dummy-shared-value");
+        require(!ProjectVault::stageSharedPassword(vaultDir, catalog.sharedVault(), entry, catalogKey, firstValue, true),
+                "first shared write cannot replace");
+        auto staged = ProjectVault::stageSharedPassword(vaultDir, catalog.sharedVault(), entry, catalogKey, firstValue, false);
+        require(staged.has_value(), "stage first shared vault generation");
+        standard.hasPayload = true;
+        standard.payloadShared = true;
+        require(catalog.saveRecord(standard, error, &*staged), "publish shared generation with catalog");
+        require(catalog.sharedVault().generation == staged->generation, "catalog references staged generation");
+        require(ProjectVault::readSharedPassword(vaultDir, catalog.sharedVault(), entry, catalogKey) == firstValue,
+                "read shared value with catalog key");
+        require(!ProjectVault::readSharedPassword(vaultDir, catalog.sharedVault(), entry, wrongKey), "wrong password rejected");
+        require(!ProjectVault::readSharedPassword(vaultDir, catalog.sharedVault(), QUuid::createUuid(), catalogKey),
+                "unknown entry rejected");
+
+        ProjectVault::CatalogRecord second = standard;
+        second.id = {};
+        second.hasPayload = false;
+        second.payloadShared = false;
+        second.name = QStringLiteral("Synthetic standard file");
+        require(catalog.saveRecord(second, error), "save second standard record");
+        const auto secondEntry = ProjectVault::payloadForRecord(second).entryId;
+        const QByteArray binary = QByteArray::fromHex("00ff0d0a8042");
+        const auto previousGeneration = catalog.sharedVault().generation;
+        staged = ProjectVault::stageSharedFile(vaultDir, catalog.sharedVault(), secondEntry, catalogKey, binary, false);
+        require(staged.has_value(), "stage shared file entry");
+        second.hasPayload = true;
+        second.payloadShared = true;
+        second.payloadFile = true;
+        require(catalog.saveRecord(second, error, &*staged), "publish shared file entry");
+        require(!QFile::exists(ProjectVault::sharedVaultPath(vaultDir, previousGeneration)), "superseded generation removed");
+        require(ProjectVault::readSharedFile(vaultDir, catalog.sharedVault(), secondEntry, catalogKey) == binary,
+                "shared file entry byte-exact");
+        require(ProjectVault::readSharedPassword(vaultDir, catalog.sharedVault(), entry, catalogKey) == firstValue,
+                "earlier entry carried into new generation");
+        require(!ProjectVault::readSharedPassword(vaultDir, catalog.sharedVault(), secondEntry, catalogKey),
+                "file entry cannot be revealed as text");
+        require(!ProjectVault::stageSharedPassword(vaultDir, catalog.sharedVault(), secondEntry, catalogKey, firstValue, true),
+                "text replacement cannot discard a shared file");
+
+        // Interrupted write: a staged generation that never reaches the catalog leaves the live one intact.
+        const auto liveBefore = catalog.sharedVault();
+        auto orphan = ProjectVault::stageSharedPassword(
+            vaultDir, catalog.sharedVault(), entry, catalogKey, QStringLiteral("dummy-unpublished"), true);
+        require(orphan.has_value(), "stage unpublished replacement");
+        auto missing = standard;
+        missing.id = QUuid::createUuid();
+        require(!catalog.saveRecord(missing, error, &*orphan), "catalog rejects unknown record");
+        require(!QFile::exists(ProjectVault::sharedVaultPath(vaultDir, orphan->generation)), "failed commit discards staged generation");
+        require(catalog.sharedVault().generation == liveBefore.generation
+                    && ProjectVault::readSharedPassword(vaultDir, catalog.sharedVault(), entry, catalogKey) == firstValue,
+                "previous shared value retained after failed commit");
+        auto crashed = ProjectVault::stageSharedPassword(
+            vaultDir, catalog.sharedVault(), entry, catalogKey, QStringLiteral("dummy-crashed"), true);
+        require(crashed.has_value(), "simulate crash after shared write");
+        catalog.close();
+        require(catalog.open(catalogPassword, false, error), "reopen after simulated crash");
+        require(catalog.sharedVault().generation == liveBefore.generation
+                    && ProjectVault::readSharedPassword(vaultDir, catalog.sharedVault(), entry, catalogKey) == firstValue,
+                "crash before catalog commit keeps previous shared vault");
+
+        // Replace and verify; the orphan from the simulated crash is cleaned up on the next commit.
+        const auto replaced = QStringLiteral("dummy-shared-replacement");
+        staged = ProjectVault::stageSharedPassword(vaultDir, catalog.sharedVault(), entry, catalogKey, replaced, true);
+        auto reloaded = catalog.records().first();
+        require(staged && catalog.saveRecord(reloaded, error, &*staged), "replace shared value");
+        require(!QFile::exists(ProjectVault::sharedVaultPath(vaultDir, crashed->generation)), "orphaned generation cleaned");
+        require(ProjectVault::readSharedPassword(vaultDir, catalog.sharedVault(), entry, catalogKey) == replaced,
+                "read replaced shared value");
+
+        // Metadata persistence: username, notes, dates, custom environment, shared marker.
+        catalog.close();
+        require(catalog.open(catalogPassword, false, error) && catalog.records().size() == 2, "reopen shared catalog");
+        const auto& persisted = catalog.records().first();
+        require(persisted.username == standard.username && persisted.notes == standard.notes
+                    && persisted.rotated == standard.rotated && persisted.due == standard.due
+                    && persisted.environment == QStringLiteral("QA sandbox") && persisted.payloadShared
+                    && persisted.payloadDigest.isEmpty(),
+                "username, notes, dates, environment and shared marker persist");
+        require(ProjectVault::searchCatalog(catalog.records(), QStringLiteral("synthetic-login@"), {}).size() == 2,
+                "username search");
+        require(ProjectVault::searchCatalog(catalog.records(), QString(), {QString(), QString(), QStringLiteral("qa SANDBOX"), QString()})
+                        .size()
+                    == 2,
+                "custom environment filter");
+        require(ProjectVault::searchCatalog(catalog.records(), QString(), {QString(), QString(), QStringLiteral("Production"), QString()})
+                    .isEmpty(),
+                "custom environment excluded from Production filter");
+        require(ProjectVault::isProductionEnvironment(QStringLiteral("prod"))
+                    && ProjectVault::isProductionEnvironment(QStringLiteral("PRODUCTION"))
+                    && !ProjectVault::isProductionEnvironment(QStringLiteral("Preproduction")),
+                "production badge rule");
+
+        // Backup includes the shared vault; restore with a new catalog password re-keys it.
+        const auto sharedBackup = QDir(sharedRoot.path()).filePath(QStringLiteral("shared.vwbak"));
+        const auto recoveryPassword = QStringLiteral("dummy-shared-backup-recovery");
+        require(ProjectVault::BackupService::save(sharedBackup, recoveryPassword, catalog, vaultDir, error),
+                "back up catalog with shared vault");
+
+        // Catalog password change re-keys the shared vault as a new generation.
+        const auto generationBeforeRekey = catalog.sharedVault().generation;
+        const auto changedPassword = QStringLiteral("dummy-changed-catalog-password");
+        const auto changedKey = QSharedPointer<CompositeKey>::create();
+        changedKey->addKey(QSharedPointer<PasswordKey>::create(changedPassword));
+        require(catalog.changePassword(changedPassword, error), "change catalog password");
+        require(catalog.sharedVault().generation != generationBeforeRekey
+                    && !QFile::exists(ProjectVault::sharedVaultPath(vaultDir, generationBeforeRekey)),
+                "re-key publishes a new generation");
+        require(!ProjectVault::readSharedPassword(vaultDir, catalog.sharedVault(), entry, catalogKey)
+                    && ProjectVault::readSharedPassword(vaultDir, catalog.sharedVault(), entry, changedKey) == replaced,
+                "shared vault follows new catalog password");
+        catalog.close();
+        require(!catalog.open(catalogPassword, false, error) && catalog.open(changedPassword, false, error),
+                "catalog re-keyed");
+        catalog.close();
+
+        // Tampered shared vault is rejected on read and by backup.
+        {
+            ProjectVault::CatalogStore tampered(sharedPath);
+            require(tampered.open(changedPassword, false, error), "open for tamper check");
+            QFile vaultFile(ProjectVault::sharedVaultPath(vaultDir, tampered.sharedVault().generation));
+            require(vaultFile.open(QIODevice::Append) && vaultFile.write("x") == 1, "tamper shared vault");
+            vaultFile.close();
+            require(!ProjectVault::readSharedPassword(vaultDir, tampered.sharedVault(), entry, changedKey),
+                    "digest mismatch rejected");
+            require(!ProjectVault::BackupService::save(QDir(sharedRoot.path()).filePath(QStringLiteral("tampered.vwbak")),
+                                                       recoveryPassword, tampered, vaultDir, error),
+                    "backup rejects tampered shared vault");
+        }
+
+        const QDir sharedRestoreRoot(QDir(sharedRoot.path()).filePath(QStringLiteral("restore-profile")));
+        const auto restoredPassword = QStringLiteral("dummy-restored-catalog-password");
+        const auto restoredKey = QSharedPointer<CompositeKey>::create();
+        restoredKey->addKey(QSharedPointer<PasswordKey>::create(restoredPassword));
+        auto sharedRestore = ProjectVault::BackupService::prepare(
+            sharedRestoreRoot, sharedBackup, recoveryPassword, catalogPassword, restoredPassword, error);
+        require(sharedRestore && sharedRestore->activate(sharedRestoreRoot, error), "restore backup with shared vault");
+        ProjectVault::CatalogStore restoredShared(ProjectVault::BackupService::activeCatalog(sharedRestoreRoot, error));
+        require(restoredShared.open(restoredPassword, false, error), "open restored shared catalog");
+        const auto restoredDir = restoredShared.payloadDirectory();
+        require(ProjectVault::readSharedPassword(restoredDir, restoredShared.sharedVault(), entry, restoredKey) == replaced
+                    && ProjectVault::readSharedFile(restoredDir, restoredShared.sharedVault(), secondEntry, restoredKey) == binary,
+                "restored shared vault re-keyed to new catalog password");
+        require(!ProjectVault::readSharedPassword(restoredDir, restoredShared.sharedVault(), entry, catalogKey),
+                "restored shared vault rejects old catalog password");
+        const auto restoredFiles = restoredDir.entryList({QStringLiteral("standard-*.kdbx")}, QDir::Files);
+        require(restoredFiles.size() == 1, "restore leaves one shared generation");
+
+        // Removal stages a generation without the entry.
+        auto removal = ProjectVault::stageSharedRemoval(restoredDir, restoredShared.sharedVault(), secondEntry, restoredKey);
+        const auto secondId = restoredShared.records().last().id;
+        require(removal && restoredShared.removeRecord(secondId, error, &*removal), "delete shared entry");
+        require(!ProjectVault::readSharedFile(restoredDir, restoredShared.sharedVault(), secondEntry, restoredKey)
+                    && ProjectVault::readSharedPassword(restoredDir, restoredShared.sharedVault(), entry, restoredKey) == replaced,
+                "removal keeps other shared entries");
+        restoredShared.close();
+
+        // Old-format backup (made above without a shared vault) still restores.
+        auto legacy = ProjectVault::BackupService::prepare(
+            QDir(sharedRoot.path()).filePath(QStringLiteral("legacy-profile")), portablePath, portablePassword, password, {}, error);
+        require(legacy != nullptr, "backup without shared vault still restores");
+
+        // Website TOTP codes from a raw base32 seed and an otpauth URI (RFC 6238 SHA-1 vector).
+        const auto rfcSeed = QStringLiteral("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+        const auto raw = ProjectVault::Authenticator::websiteCodes(rfcSeed, 59);
+        require(raw.size() == 1 && raw.first().code == QStringLiteral("287082") && raw.first().validUntil == 60,
+                "TOTP code from raw base32 seed");
+        const auto spaced = ProjectVault::Authenticator::websiteCodes(QStringLiteral("gezd gnbv gy3t qojq gezd gnbv gy3t qojq"), 59);
+        require(spaced.size() == 1 && spaced.first().code == QStringLiteral("287082"), "TOTP code from formatted seed");
+        const auto uri = ProjectVault::Authenticator::websiteCodes(
+            QStringLiteral("otpauth://totp/Example:user?secret=%1&issuer=Example&digits=8").arg(rfcSeed), 59);
+        require(uri.size() == 1 && uri.first().code == QStringLiteral("94287082"), "TOTP code from otpauth URI");
+        const auto window = ProjectVault::Authenticator::websiteCodes(rfcSeed, 55, 15);
+        require(window.size() == 2 && window[1].validFrom == 60, "codes cover the reveal window");
+        require(ProjectVault::Authenticator::websiteCodes(QStringLiteral("otpauth://hotp/x?secret=%1").arg(rfcSeed), 59).isEmpty()
+                    && ProjectVault::Authenticator::websiteCodes(QStringLiteral("ABC"), 59).isEmpty()
+                    && ProjectVault::Authenticator::websiteCodes(QString(), 59).isEmpty(),
+                "unusable seeds yield no code");
+    }
     return 0;
 }

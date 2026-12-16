@@ -12,6 +12,7 @@
 #include "keys/PasswordKey.h"
 
 #include <QDir>
+#include <QFile>
 #include <QTemporaryDir>
 #include <QTest>
 
@@ -22,6 +23,7 @@ class TestPayloadStore : public QObject
 private slots:
     void initTestCase();
     void readsOnlyTheExpectedVaultAndEntry();
+    void sharedVaultChecksDigestAndGeneration();
 };
 
 void TestPayloadStore::initTestCase()
@@ -64,6 +66,44 @@ void TestPayloadStore::readsOnlyTheExpectedVaultAndEntry()
     fixture.rootGroup()->setUuid(QUuid::createUuid());
     QVERIFY(writer.writeDatabase(path, &fixture));
     QVERIFY(!ProjectVault::readPayloadPassword(directory, target, key));
+}
+
+void TestPayloadStore::sharedVaultChecksDigestAndGeneration()
+{
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const QDir directory(temporary.path());
+    auto key = QSharedPointer<CompositeKey>::create();
+    key->addKey(QSharedPointer<PasswordKey>::create(QStringLiteral("synthetic-catalog-passphrase")));
+    auto wrongKey = QSharedPointer<CompositeKey>::create();
+    wrongKey->addKey(QSharedPointer<PasswordKey>::create(QStringLiteral("another-synthetic-passphrase")));
+    const auto entry = ProjectVault::payloadForRecord(QUuid::createUuid()).entryId;
+
+    const auto staged = ProjectVault::stageSharedPassword(
+        directory, {}, entry, key, QStringLiteral("synthetic-shared-placeholder"), false);
+    QVERIFY(staged.has_value());
+    QCOMPARE(staged->digest.size(), 32);
+    QVERIFY(ProjectVault::validSharedVaultName(QFileInfo(ProjectVault::sharedVaultPath(directory, staged->generation)).fileName()));
+    QVERIFY(!ProjectVault::validSharedVaultName(QStringLiteral("standard-not-a-uuid.kdbx")));
+    QCOMPARE(ProjectVault::readSharedPassword(directory, *staged, entry, key), QStringLiteral("synthetic-shared-placeholder"));
+    QVERIFY(ProjectVault::verifySharedEntry(directory, *staged, entry, key));
+    QVERIFY(!ProjectVault::readSharedPassword(directory, *staged, entry, wrongKey));
+    QVERIFY(!ProjectVault::stageSharedRemoval(directory, *staged, entry, wrongKey));
+
+    // A copied generation file fails the generation identity check even with the right digest.
+    const ProjectVault::SharedVaultReference swapped{QUuid::createUuid(), staged->digest};
+    QVERIFY(QFile::copy(ProjectVault::sharedVaultPath(directory, staged->generation),
+                        ProjectVault::sharedVaultPath(directory, swapped.generation)));
+    QVERIFY(!ProjectVault::readSharedPassword(directory, swapped, entry, key));
+
+    // A digest that does not match the catalog fails closed.
+    auto wrongDigest = *staged;
+    wrongDigest.digest[0] = static_cast<char>(wrongDigest.digest[0] ^ 0x01);
+    QVERIFY(!ProjectVault::readSharedPassword(directory, wrongDigest, entry, key));
+
+    ProjectVault::removeStaleSharedVaults(directory, staged->generation);
+    QVERIFY(!QFile::exists(ProjectVault::sharedVaultPath(directory, swapped.generation)));
+    QVERIFY(QFile::exists(ProjectVault::sharedVaultPath(directory, staged->generation)));
 }
 
 QTEST_GUILESS_MAIN(TestPayloadStore)
