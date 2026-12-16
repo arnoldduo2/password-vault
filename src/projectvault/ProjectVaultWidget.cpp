@@ -8,11 +8,13 @@
 #include "CloudBackup.h"
 #include "DeviceProtection.h"
 #include "PayloadStore.h"
+#include "VaultIcons.h"
 #include "gui/osutils/ScreenLockListener.h"
 #include "core/PasswordGenerator.h"
 #include "keys/CompositeKey.h"
 #include "keys/PasswordKey.h"
 
+#include <QAbstractItemView>
 #include <QApplication>
 #include <QComboBox>
 #include <QCheckBox>
@@ -25,6 +27,7 @@
 #include <QEasingCurve>
 #include <QFontMetrics>
 #include <QFormLayout>
+#include <QFrame>
 #include <QFileInfo>
 #include <QFileDialog>
 #include <QGraphicsOpacityEffect>
@@ -35,13 +38,16 @@
 #include <QInputDialog>
 #include <QLineEdit>
 #include <QLocale>
-#include <QListWidget>
+#include <QMenu>
 #include <QMessageBox>
 #include <QMenuBar>
+#include <QParallelAnimationGroup>
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPropertyAnimation>
 #include <QPushButton>
+#include <QRadioButton>
+#include <QRegularExpression>
 #include <QScreen>
 #include <QSequentialAnimationGroup>
 #include <QShortcut>
@@ -58,6 +64,7 @@
 #include <QTabWidget>
 #include <QTimer>
 #include <QUrl>
+#include <QUrlQuery>
 #include <QVariantAnimation>
 #include <QVBoxLayout>
 
@@ -125,6 +132,13 @@ QComboBox* combo(const QString& heading, const QStringList& entries)
     auto* widget = new QComboBox();
     widget->setAccessibleName(heading);
     widget->addItems(entries);
+    if (auto* view = widget->view()) {
+        view->setFrameShape(QFrame::NoFrame);
+        if (auto* popup = view->window()) {
+            popup->setWindowFlags(Qt::Popup | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint);
+            popup->setAttribute(Qt::WA_TranslucentBackground, true);
+        }
+    }
     return widget;
 }
 
@@ -181,6 +195,11 @@ ProjectVaultWidget::ProjectVaultWidget(const QString& catalogPath, const QString
     , m_payloadDirectory(QFileInfo(catalogPath).dir().filePath(QStringLiteral("payloads")))
 {
     Q_INIT_RESOURCE(vaultwerk_theme);
+    const QIcon appIcon(QStringLiteral(":/vaultwerk/vaultwerk-logo.png"));
+    if (!appIcon.isNull()) {
+        setWindowIcon(appIcon);
+        qApp->setWindowIcon(appIcon);
+    }
     setWindowTitle(tr("Vaultwerk"));
     setMinimumSize(980, 640);
     resize(1220, 760);
@@ -215,7 +234,7 @@ ProjectVaultWidget::ProjectVaultWidget(const QString& catalogPath, const QString
     settings->addSeparator();
     auto* themeAction = settings->addAction(tr("Toggle light / dark theme"), this, &ProjectVaultWidget::toggleTheme);
     themeAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+T")));
-    m_navigation->setCurrentRow(0);
+    navigateView(View::Vault);
     updateUnlockPage();
     QSettings uiSettings(QStringLiteral("Vaultwerk"), QStringLiteral("UI"));
     const bool systemDark = QGuiApplication::styleHints()
@@ -255,9 +274,11 @@ void ProjectVaultWidget::applyTheme(bool dark, bool persist)
         m_unlockThemeToggle->setAccessibleName(nextAccessible);
     }
     if (m_railThemeToggle) {
-        m_railThemeToggle->setText(nextLabel);
+        m_railThemeToggle->setText(m_sidebarCollapsed ? QString() : nextLabel);
         m_railThemeToggle->setAccessibleName(nextAccessible);
+        m_railThemeToggle->setToolTip(nextAccessible);
     }
+    refreshSidebarIcons();
     applyTitleBarTheme(this, dark);
     if (persist) {
         QSettings uiSettings(QStringLiteral("Vaultwerk"), QStringLiteral("UI"));
@@ -457,6 +478,7 @@ QWidget* ProjectVaultWidget::createUnlockPage()
     auto* layout = new QVBoxLayout(page);
     auto* card = new QWidget();
     card->setObjectName(QStringLiteral("unlockCard"));
+    card->setAttribute(Qt::WA_StyledBackground, true);
     card->setFixedWidth(420);
     m_unlockCard = card;
     auto* fields = new QVBoxLayout(card);
@@ -464,6 +486,13 @@ QWidget* ProjectVaultWidget::createUnlockPage()
     fields->setSpacing(14);
     auto* headerRow = new QHBoxLayout();
     headerRow->setContentsMargins(0, 0, 0, 0);
+    headerRow->setSpacing(10);
+    auto* logoLabel = new QLabel();
+    const QPixmap logoPix(QStringLiteral(":/vaultwerk/vaultwerk-logo.png"));
+    logoLabel->setPixmap(logoPix.isNull() ? renderVaultLogo(32, m_darkMode)
+                                          : logoPix.scaled(32, 32, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    logoLabel->setFixedSize(32, 32);
+    headerRow->addWidget(logoLabel);
     headerRow->addWidget(label(tr("VAULTWERK"), QStringLiteral("brand")));
     headerRow->addStretch(1);
     m_unlockThemeToggle = new QPushButton(tr("Dark mode"));
@@ -819,14 +848,103 @@ void ProjectVaultWidget::configureAuthenticator()
     auto seed = Authenticator::newSeed();
     auto recoveryCode = Authenticator::newRecoveryCode();
     auto* form = new QFormLayout(&dialog);
-    form->addRow(label(tr("In Google Authenticator, choose Enter a setup key and add this time-based key.")));
+    form->addRow(label(tr("Scan this QR code with Google Authenticator (or enter the setup key manually).")));
+    const auto otpUri = QStringLiteral("otpauth://totp/Vaultwerk?secret=%1&issuer=Vaultwerk&algorithm=SHA1&digits=6&period=30")
+                            .arg(seed);
+    const auto qrPixmap = renderQrCode(otpUri, 192);
+    if (!qrPixmap.isNull()) {
+        auto* qrCard = new QFrame();
+        qrCard->setObjectName(QStringLiteral("qrCard"));
+        auto* qrLayout = new QHBoxLayout(qrCard);
+        qrLayout->setContentsMargins(12, 12, 12, 12);
+        auto* qrLabel = new QLabel();
+        qrLabel->setPixmap(qrPixmap);
+        qrLabel->setAlignment(Qt::AlignCenter);
+        qrLabel->setAccessibleName(tr("Authenticator setup QR code"));
+        qrLayout->addWidget(qrLabel, 0, Qt::AlignCenter);
+        form->addRow(qrCard);
+    }
     auto* seedLabel = label(seed, QStringLiteral("mono"));
     seedLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
     auto* recoveryLabel = label(recoveryCode, QStringLiteral("mono"));
     recoveryLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
     form->addRow(tr("Setup key"), seedLabel);
-    form->addRow(tr("New recovery code"), recoveryLabel);
-    form->addRow(label(tr("Save the recovery code separately. You will need it to re-enroll after restoring a backup.")));
+    form->addRow(tr("Recovery code"), recoveryLabel);
+
+    auto* keepSelf = new QRadioButton(tr("Keep recovery code myself (offline file or printout)"));
+    auto* sendEmail = new QRadioButton(tr("Send recovery code to my email address"));
+    keepSelf->setChecked(true);
+    form->addRow(tr("Backup delivery"), keepSelf);
+    form->addRow(QString(), sendEmail);
+
+    auto* saveLocalBtn = new QPushButton(tr("Save recovery code to file..."));
+    form->addRow(QString(), saveLocalBtn);
+
+    auto* emailRow = new QWidget();
+    auto* emailLayout = new QHBoxLayout(emailRow);
+    emailLayout->setContentsMargins(0, 0, 0, 0);
+    emailLayout->setSpacing(8);
+    auto* emailInput = new QLineEdit();
+    emailInput->setPlaceholderText(tr("you@example.com"));
+    emailInput->setAccessibleName(tr("Recovery email address"));
+    auto* sendEmailBtn = new QPushButton(tr("Open email draft"));
+    emailLayout->addWidget(emailInput, 1);
+    emailLayout->addWidget(sendEmailBtn);
+    emailRow->hide();
+    form->addRow(QString(), emailRow);
+
+    auto* deliveryHint = label(tr("Store your recovery code outside this vault. You will need it to re-enroll after restoring a backup."),
+                               QStringLiteral("muted"));
+    form->addRow(deliveryHint);
+
+    connect(keepSelf, &QRadioButton::toggled, &dialog, [saveLocalBtn, emailRow, deliveryHint, &dialog](bool checked) {
+        saveLocalBtn->setVisible(checked);
+        emailRow->setVisible(!checked);
+        deliveryHint->setText(checked
+                                  ? tr("Store your recovery code outside this vault. You will need it to re-enroll after restoring a backup.")
+                                  : tr("Opens a pre-filled draft in your email client so you can review and send it yourself."));
+        dialog.adjustSize();
+    });
+    connect(saveLocalBtn, &QPushButton::clicked, &dialog, [&dialog, &recoveryCode, deliveryHint] {
+        const auto dest = QFileDialog::getSaveFileName(
+            &dialog, tr("Save Authenticator recovery code"), QStringLiteral("Vaultwerk-Recovery-Code.txt"),
+            tr("Text files (*.txt)"));
+        if (dest.isEmpty()) {
+            return;
+        }
+        QSaveFile out(dest);
+        out.setDirectWriteFallback(false);
+        const QByteArray body = "Vaultwerk Authenticator Recovery Code\r\n"
+                                "Keep this file offline and separate from your vault.\r\n\r\n"
+                                + recoveryCode.toUtf8() + "\r\n";
+        if (out.open(QIODevice::WriteOnly) && out.write(body) == body.size() && out.commit()) {
+            deliveryHint->setText(tr("Recovery code saved to %1.").arg(dest));
+        } else {
+            deliveryHint->setText(tr("Could not write the recovery code file."));
+        }
+    });
+    connect(sendEmailBtn, &QPushButton::clicked, &dialog, [emailInput, &recoveryCode, deliveryHint] {
+        const auto addr = emailInput->text().trimmed();
+        static const QRegularExpression emailRe(QStringLiteral("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$"));
+        if (!emailRe.match(addr).hasMatch()) {
+            deliveryHint->setText(tr("Enter a valid email address first."));
+            return;
+        }
+        QUrl mailto;
+        mailto.setScheme(QStringLiteral("mailto"));
+        mailto.setPath(addr);
+        QUrlQuery query;
+        query.addQueryItem(QStringLiteral("subject"), tr("Vaultwerk Authenticator Recovery Code"));
+        query.addQueryItem(QStringLiteral("body"),
+                           tr("Vaultwerk Authenticator Recovery Code:\n\n%1\n\nKeep this code safe. You will need it to re-enroll Authenticator after restoring a backup.")
+                               .arg(recoveryCode));
+        mailto.setQuery(query);
+        if (QDesktopServices::openUrl(mailto)) {
+            deliveryHint->setText(tr("Opened recovery email draft for %1.").arg(addr));
+        } else {
+            deliveryHint->setText(tr("Could not open your email client. Save the recovery code to a file instead."));
+        }
+    });
     auto* catalogPassword = new QLineEdit();
     catalogPassword->setEchoMode(QLineEdit::Password);
     form->addRow(tr("Catalog password"), catalogPassword);
@@ -1063,30 +1181,59 @@ void ProjectVaultWidget::enterWorkspace(bool sample)
         m_backupSchedule->start();
         QTimer::singleShot(0, this, &ProjectVaultWidget::runAutomaticBackup);
     }
-    m_navigation->setCurrentRow(0);
-    navigate(0);
+    navigateView(View::Vault);
     m_search->setFocus();
 }
 
 void ProjectVaultWidget::refreshChoices()
 {
-    QStringList projects;
+    QMap<QString, int> projectCounts;
     QStringList services;
     for (const auto& record : m_records) {
-        projects.append(record.project);
+        if (!record.project.isEmpty()) {
+            projectCounts[record.project] += 1;
+        }
         services.append(record.service);
     }
-    projects.removeDuplicates();
+    QStringList projects = projectCounts.keys();
     services.removeDuplicates();
     projects.sort(Qt::CaseInsensitive);
     services.sort(Qt::CaseInsensitive);
-    const QSignalBlocker navigationBlocker(m_navigation);
-    const QSignalBlocker serviceBlocker(m_service);
-    m_navigation->setCurrentRow(0);
-    while (m_navigation->count() > 4) {
-        delete m_navigation->takeItem(4);
+
+    if (m_projectsLayout) {
+        for (auto* btn : m_projectButtons) {
+            m_projectsLayout->removeWidget(btn);
+            btn->deleteLater();
+        }
+        m_projectButtons.clear();
+        const QColor iconColor(m_darkMode ? QStringLiteral("#80D5CB") : QStringLiteral("#005C55"));
+        for (const auto& proj : projects) {
+            const int count = projectCounts.value(proj);
+            auto* btn = new QPushButton(tr("%1  (%2)").arg(proj).arg(count));
+            btn->setObjectName(QStringLiteral("navSubItem"));
+            btn->setCheckable(true);
+            btn->setProperty("projectName", proj);
+            btn->setToolTip(tr("%1 (%2)").arg(proj).arg(count));
+            btn->setIcon(renderNavIcon(NavIcon::ProjectItem, iconColor, 14));
+            btn->setIconSize(QSize(14, 14));
+            connect(btn, &QPushButton::clicked, this, [this, proj] {
+                navigateView(View::Project, proj);
+            });
+            m_projectsLayout->addWidget(btn);
+            m_projectButtons.append(btn);
+        }
+        if (m_projectsHeader) {
+            const auto headerLabel = tr("Projects  (%1)").arg(projects.size());
+            m_projectsHeader->setToolTip(headerLabel);
+            m_projectsHeader->setText(m_sidebarCollapsed ? QString() : headerLabel);
+            m_projectsHeader->setVisible(!projects.isEmpty());
+        }
+        if (m_projectsContainer) {
+            m_projectsContainer->setVisible(!m_sidebarCollapsed && m_projectsExpanded && !projects.isEmpty());
+        }
     }
-    m_navigation->addItems(projects);
+
+    const QSignalBlocker serviceBlocker(m_service);
     m_service->clear();
     m_service->addItem(tr("All services"));
     m_service->addItems(services);
@@ -1101,28 +1248,112 @@ QWidget* ProjectVaultWidget::createWorkspace()
 
     auto* rail = new QWidget();
     rail->setObjectName(QStringLiteral("rail"));
-    rail->setFixedWidth(224);
+    rail->setAttribute(Qt::WA_StyledBackground, true);
+    rail->setMinimumWidth(240);
+    rail->setMaximumWidth(240);
+    m_rail = rail;
     auto* navigation = new QVBoxLayout(rail);
-    navigation->setContentsMargins(16, 22, 16, 16);
-    navigation->setSpacing(10);
-    navigation->addWidget(label(tr("VAULTWERK"), QStringLiteral("brand")));
+    navigation->setContentsMargins(12, 18, 12, 14);
+    navigation->setSpacing(6);
+
+    auto* brandRow = new QHBoxLayout();
+    brandRow->setContentsMargins(2, 0, 2, 4);
+    brandRow->setSpacing(8);
+    m_railLogo = new QLabel();
+    const QPixmap logoPix(QStringLiteral(":/vaultwerk/vaultwerk-logo.png"));
+    m_railLogo->setPixmap(logoPix.isNull() ? renderVaultLogo(26, m_darkMode)
+                                           : logoPix.scaled(26, 26, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    m_railLogo->setFixedSize(26, 26);
+    m_railBrand = label(tr("VAULTWERK"), QStringLiteral("brand"));
+    m_railBrand->setWordWrap(false);
+    m_sidebarToggle = new QPushButton();
+    m_sidebarToggle->setObjectName(QStringLiteral("sidebarToggle"));
+    m_sidebarToggle->setFixedSize(28, 28);
+    m_sidebarToggle->setToolTip(tr("Collapse sidebar"));
+    m_sidebarToggle->setAccessibleName(tr("Collapse sidebar"));
+    brandRow->addWidget(m_railLogo);
+    brandRow->addWidget(m_railBrand, 1);
+    brandRow->addWidget(m_sidebarToggle);
+    navigation->addLayout(brandRow);
+
     m_workspaceStatus = label({}, QStringLiteral("muted"));
+    m_workspaceStatus->setContentsMargins(4, 0, 4, 6);
     navigation->addWidget(m_workspaceStatus);
-    m_navigation = new QListWidget();
-    m_navigation->setAccessibleName(tr("Vault and projects"));
-    m_navigation->addItems({tr("Vault"), tr("Services"), tr("Security audit")});
-    auto* projects = new QListWidgetItem(tr("PROJECTS"), m_navigation);
-    projects->setFlags(Qt::NoItemFlags);
-    m_navigation->addItems(m_projects);
-    navigation->addWidget(m_navigation, 1);
+
+    auto makeNavBtn = [](const QString& text, const QString& role = QStringLiteral("navItem")) {
+        auto* btn = new QPushButton(text);
+        btn->setObjectName(role);
+        btn->setCheckable(true);
+        btn->setToolTip(text);
+        btn->setAccessibleName(text);
+        btn->setIconSize(QSize(18, 18));
+        return btn;
+    };
+    m_navVault = makeNavBtn(tr("Vault"));
+    m_navServices = makeNavBtn(tr("Services"));
+    m_navAudit = makeNavBtn(tr("Security audit"));
+    navigation->addWidget(m_navVault);
+    navigation->addWidget(m_navServices);
+    navigation->addWidget(m_navAudit);
+
+    m_projectsHeader = new QPushButton(tr("Projects  (0)"));
+    m_projectsHeader->setObjectName(QStringLiteral("navSection"));
+    m_projectsHeader->setToolTip(tr("Projects"));
+    m_projectsHeader->setAccessibleName(tr("Toggle projects list"));
+    m_projectsHeader->setIconSize(QSize(16, 16));
+    navigation->addWidget(m_projectsHeader);
+
+    auto* projectsScroll = new QScrollArea();
+    projectsScroll->setWidgetResizable(true);
+    projectsScroll->setFrameShape(QFrame::NoFrame);
+    projectsScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_projectsContainer = new QWidget();
+    m_projectsContainer->setStyleSheet(QStringLiteral("background: transparent;"));
+    m_projectsLayout = new QVBoxLayout(m_projectsContainer);
+    m_projectsLayout->setContentsMargins(16, 2, 0, 4);
+    m_projectsLayout->setSpacing(3);
+    m_projectsLayout->setAlignment(Qt::AlignTop);
+    projectsScroll->setWidget(m_projectsContainer);
+    navigation->addWidget(projectsScroll, 1);
+
     m_railThemeToggle = new QPushButton(tr("Dark mode"));
-    m_railThemeToggle->setObjectName(QStringLiteral("themeToggle"));
+    m_railThemeToggle->setObjectName(QStringLiteral("navFooter"));
+    m_railThemeToggle->setIconSize(QSize(18, 18));
+    m_railThemeToggle->setToolTip(tr("Toggle light or dark theme"));
     m_railThemeToggle->setAccessibleName(tr("Toggle light or dark theme"));
     navigation->addWidget(m_railThemeToggle);
+
+    m_settingsButton = new QPushButton(tr("Settings"));
+    m_settingsButton->setObjectName(QStringLiteral("navFooter"));
+    m_settingsButton->setIconSize(QSize(18, 18));
+    m_settingsButton->setToolTip(tr("Settings"));
+    m_settingsButton->setAccessibleName(tr("Settings"));
+    navigation->addWidget(m_settingsButton);
+
+    m_lockButton = new QPushButton(tr("Lock vault"));
+    m_lockButton->setObjectName(QStringLiteral("navFooter"));
+    m_lockButton->setIconSize(QSize(18, 18));
+    m_lockButton->setToolTip(tr("Lock vault"));
+    m_lockButton->setAccessibleName(tr("Lock vault"));
+    navigation->addWidget(m_lockButton);
+
+    connect(m_sidebarToggle, &QPushButton::clicked, this, [this] {
+        setSidebarCollapsed(!m_sidebarCollapsed, true);
+    });
+    connect(m_navVault, &QPushButton::clicked, this, [this] { navigateView(View::Vault); });
+    connect(m_navServices, &QPushButton::clicked, this, [this] { navigateView(View::Services); });
+    connect(m_navAudit, &QPushButton::clicked, this, [this] { navigateView(View::Audit); });
+    connect(m_projectsHeader, &QPushButton::clicked, this, [this] {
+        if (m_sidebarCollapsed) {
+            setSidebarCollapsed(false, true);
+            setProjectsExpanded(true);
+        } else {
+            setProjectsExpanded(!m_projectsExpanded);
+        }
+    });
     connect(m_railThemeToggle, &QPushButton::clicked, this, &ProjectVaultWidget::toggleTheme);
-    auto* lockButton = new QPushButton(tr("Lock vault"));
-    navigation->addWidget(lockButton);
-    connect(lockButton, &QPushButton::clicked, this, &ProjectVaultWidget::lock);
+    connect(m_settingsButton, &QPushButton::clicked, this, &ProjectVaultWidget::openSettingsMenu);
+    connect(m_lockButton, &QPushButton::clicked, this, &ProjectVaultWidget::lock);
     layout->addWidget(rail);
 
     auto* body = new QVBoxLayout();
@@ -1141,6 +1372,7 @@ QWidget* ProjectVaultWidget::createWorkspace()
     m_filters = new QWidget();
     auto* filters = new QHBoxLayout(m_filters);
     filters->setContentsMargins(0, 0, 0, 0);
+    filters->setSpacing(8);
     m_search = new QLineEdit();
     m_search->setAccessibleName(tr("Search catalog metadata"));
     m_search->setPlaceholderText(tr("Search names or variables    Ctrl+K"));
@@ -1163,8 +1395,14 @@ QWidget* ProjectVaultWidget::createWorkspace()
     auto* results = new QWidget();
     auto* resultsLayout = new QVBoxLayout(results);
     resultsLayout->setContentsMargins(0, 0, 0, 0);
+    resultsLayout->setSpacing(8);
+    auto* tableCard = new QFrame();
+    tableCard->setObjectName(QStringLiteral("tableCard"));
+    auto* tableCardLayout = new QVBoxLayout(tableCard);
+    tableCardLayout->setContentsMargins(1, 1, 1, 1);
     m_catalog = table(tr("Credentials"), {tr("Credential"), tr("Project"), tr("Environment"), tr("Service")});
-    resultsLayout->addWidget(m_catalog);
+    tableCardLayout->addWidget(m_catalog);
+    resultsLayout->addWidget(tableCard, 1);
     m_count = label({}, QStringLiteral("muted"));
     resultsLayout->addWidget(m_count);
     m_splitter->addWidget(results);
@@ -1179,15 +1417,140 @@ QWidget* ProjectVaultWidget::createWorkspace()
     connect(views, &QComboBox::currentIndexChanged, this, [this](int index) { setWideCatalog(index == 1); });
     connect(m_search, &QLineEdit::textChanged, this, &ProjectVaultWidget::refreshCatalog);
     connect(m_catalog, &QTableWidget::currentCellChanged, this, [this] { showSelected(); });
-    connect(m_navigation, &QListWidget::currentRowChanged, this, &ProjectVaultWidget::navigate);
     connect(m_add, &QPushButton::clicked, this, [this] { editMetadata(true); });
     return workspace;
+}
+
+void ProjectVaultWidget::setSidebarCollapsed(bool collapsed, bool animate)
+{
+    m_sidebarCollapsed = collapsed;
+    const int targetW = collapsed ? 68 : 240;
+    if (m_rail) {
+        if (animate && animationsEnabled()) {
+            auto* group = new QParallelAnimationGroup(m_rail);
+            auto* minAnim = new QPropertyAnimation(m_rail, "minimumWidth", group);
+            minAnim->setDuration(180);
+            minAnim->setEndValue(targetW);
+            minAnim->setEasingCurve(QEasingCurve::OutCubic);
+            auto* maxAnim = new QPropertyAnimation(m_rail, "maximumWidth", group);
+            maxAnim->setDuration(180);
+            maxAnim->setEndValue(targetW);
+            maxAnim->setEasingCurve(QEasingCurve::OutCubic);
+            group->addAnimation(minAnim);
+            group->addAnimation(maxAnim);
+            group->start(QAbstractAnimation::DeleteWhenStopped);
+        } else {
+            m_rail->setMinimumWidth(targetW);
+            m_rail->setMaximumWidth(targetW);
+        }
+    }
+    if (m_railBrand) {
+        m_railBrand->setVisible(!collapsed);
+    }
+    if (m_workspaceStatus) {
+        m_workspaceStatus->setVisible(!collapsed);
+    }
+    if (m_projectsContainer) {
+        m_projectsContainer->setVisible(!collapsed && m_projectsExpanded && !m_projectButtons.isEmpty());
+    }
+    if (m_navVault) {
+        m_navVault->setText(collapsed ? QString() : tr("Vault"));
+    }
+    if (m_navServices) {
+        m_navServices->setText(collapsed ? QString() : tr("Services"));
+    }
+    if (m_navAudit) {
+        m_navAudit->setText(collapsed ? QString() : tr("Security audit"));
+    }
+    if (m_projectsHeader) {
+        m_projectsHeader->setText(collapsed ? QString() : tr("Projects  (%1)").arg(m_projectButtons.size()));
+    }
+    if (m_railThemeToggle) {
+        m_railThemeToggle->setText(collapsed ? QString() : (m_darkMode ? tr("Light mode") : tr("Dark mode")));
+    }
+    if (m_settingsButton) {
+        m_settingsButton->setText(collapsed ? QString() : tr("Settings"));
+    }
+    if (m_lockButton) {
+        m_lockButton->setText(collapsed ? QString() : tr("Lock vault"));
+    }
+    if (m_sidebarToggle) {
+        const auto tip = collapsed ? tr("Expand sidebar") : tr("Collapse sidebar");
+        m_sidebarToggle->setToolTip(tip);
+        m_sidebarToggle->setAccessibleName(tip);
+    }
+    refreshSidebarIcons();
+}
+
+void ProjectVaultWidget::setProjectsExpanded(bool expanded)
+{
+    m_projectsExpanded = expanded;
+    if (m_projectsContainer) {
+        m_projectsContainer->setVisible(!m_sidebarCollapsed && m_projectsExpanded && !m_projectButtons.isEmpty());
+        if (m_projectsContainer->isVisible()) {
+            animateReveal(m_projectsContainer, 120);
+        }
+    }
+    refreshSidebarIcons();
+}
+
+void ProjectVaultWidget::refreshSidebarIcons()
+{
+    const QColor muted(m_darkMode ? QStringLiteral("#BDC9C6") : QStringLiteral("#3E4947"));
+    const QColor accent(m_darkMode ? QStringLiteral("#80D5CB") : QStringLiteral("#005C55"));
+    if (m_navVault) {
+        m_navVault->setIcon(renderNavIcon(NavIcon::Vault, m_view == View::Vault ? accent : muted));
+    }
+    if (m_navServices) {
+        m_navServices->setIcon(renderNavIcon(NavIcon::Services, m_view == View::Services ? accent : muted));
+    }
+    if (m_navAudit) {
+        m_navAudit->setIcon(renderNavIcon(NavIcon::Audit, m_view == View::Audit ? accent : muted));
+    }
+    if (m_projectsHeader) {
+        const auto kind = m_sidebarCollapsed ? NavIcon::Projects
+                                             : (m_projectsExpanded ? NavIcon::ChevronDown : NavIcon::ChevronRight);
+        m_projectsHeader->setIcon(renderNavIcon(kind, muted, 16));
+    }
+    for (auto* btn : m_projectButtons) {
+        const bool active = m_view == View::Project && btn->property("projectName").toString() == m_project;
+        btn->setIcon(renderNavIcon(NavIcon::ProjectItem, active ? accent : muted, 14));
+    }
+    if (m_railThemeToggle) {
+        m_railThemeToggle->setIcon(renderNavIcon(m_darkMode ? NavIcon::ThemeSun : NavIcon::ThemeMoon, muted));
+    }
+    if (m_settingsButton) {
+        m_settingsButton->setIcon(renderNavIcon(NavIcon::Settings, muted));
+    }
+    if (m_lockButton) {
+        m_lockButton->setIcon(renderNavIcon(NavIcon::Lock, muted));
+    }
+    if (m_sidebarToggle) {
+        m_sidebarToggle->setIcon(renderNavIcon(m_sidebarCollapsed ? NavIcon::ExpandRight : NavIcon::CollapseLeft, muted, 16));
+    }
+}
+
+void ProjectVaultWidget::openSettingsMenu()
+{
+    QMenu menu(this);
+    menu.addAction(tr("Backup && Restore"), this, &ProjectVaultWidget::backupSettings);
+    menu.addAction(tr("Authenticator (QR & recovery)"), this, &ProjectVaultWidget::configureAuthenticator);
+    menu.addSeparator();
+    menu.addAction(m_darkMode ? tr("Switch to light mode") : tr("Switch to dark mode"),
+                   this,
+                   &ProjectVaultWidget::toggleTheme);
+    if (m_settingsButton) {
+        menu.exec(m_settingsButton->mapToGlobal(QPoint(m_settingsButton->width() + 4, 0)));
+    } else {
+        menu.exec(QCursor::pos());
+    }
 }
 
 QWidget* ProjectVaultWidget::createInspector()
 {
     auto* inspector = new QWidget();
     inspector->setObjectName(QStringLiteral("inspector"));
+    inspector->setAttribute(Qt::WA_StyledBackground, true);
     inspector->setMinimumWidth(340);
     m_inspector = inspector;
     auto* layout = new QVBoxLayout(inspector);
@@ -1343,14 +1706,25 @@ void ProjectVaultWidget::setWideCatalog(bool wide)
     m_splitter->setSizes(wide ? QList<int>{275, 290} : QList<int>{560, 330});
 }
 
-void ProjectVaultWidget::navigate(int row)
+void ProjectVaultWidget::navigateView(View view, const QString& project)
 {
-    if (row < 0 || row == 3) {
-        return;
-    }
     maskSecret();
-    m_project = row > 3 ? m_navigation->item(row)->text() : QString();
-    m_view = row == 2 ? View::Audit : row == 1 ? View::Services : row > 3 ? View::Project : View::Vault;
+    m_view = view;
+    m_project = view == View::Project ? project : QString();
+    if (m_navVault) {
+        m_navVault->setChecked(view == View::Vault);
+    }
+    if (m_navServices) {
+        m_navServices->setChecked(view == View::Services);
+    }
+    if (m_navAudit) {
+        m_navAudit->setChecked(view == View::Audit);
+    }
+    for (auto* btn : m_projectButtons) {
+        btn->setChecked(view == View::Project && btn->property("projectName").toString() == m_project);
+    }
+    refreshSidebarIcons();
+
     const bool audit = m_view == View::Audit;
     m_add->setVisible(!audit);
     m_filters->setVisible(!audit);
@@ -1719,7 +2093,7 @@ void ProjectVaultWidget::deleteCredential()
     const bool removed = !record.hasPayload || QFile::remove(payloadPath(m_payloadDirectory, payloadForRecord(record)));
     m_records = m_store->records();
     refreshChoices();
-    navigate(0);
+    navigateView(View::Vault);
     if (!removed) {
         QMessageBox::warning(this, tr("Credential deleted"), tr("The encrypted file could not be removed from local storage."));
     }
@@ -2033,7 +2407,7 @@ void ProjectVaultWidget::editMetadata(bool add)
         m_records[index] = record;
     }
     refreshChoices();
-    navigate(0);
+    navigateView(View::Vault);
     m_catalog->setCurrentCell(add ? m_catalog->rowCount() - 1 : index, 0);
     m_catalog->setFocus();
 }
@@ -2045,7 +2419,7 @@ void ProjectVaultWidget::openAuditRecord()
         return;
     }
     const int index = finding->data(Qt::UserRole).toInt();
-    m_navigation->setCurrentRow(0);
+    navigateView(View::Vault);
     m_catalog->setCurrentCell(index, 0);
     m_tabs->setCurrentIndex(1);
     m_tabs->setFocus();
@@ -2069,7 +2443,7 @@ void ProjectVaultWidget::lock()
     m_records.clear();
     refreshChoices();
     refreshAudit();
-    navigate(0);
+    navigateView(View::Vault);
     m_sample = false;
     m_password->setText({});
     m_confirm->setText({});

@@ -11,16 +11,19 @@ add_library(vaultwerk_ui STATIC
     PayloadStore.cpp
     ProjectVaultWidget.cpp
     ProtectedClipboard.cpp
+    VaultIcons.cpp
     ../gui/osutils/ScreenLockListener.cpp
     ../gui/osutils/ScreenLockListenerPrivate.cpp
     ../gui/osutils/winutils/ScreenLockListenerWin.cpp)
-target_link_libraries(vaultwerk_ui PUBLIC keepassxc_core Qt6::Widgets PRIVATE Qt6::Network Wtsapi32 User32 Crypt32 Dwmapi)
+find_package(QREncode REQUIRED)
+target_include_directories(vaultwerk_ui PRIVATE ${QRENCODE_INCLUDE_DIR})
+target_link_libraries(vaultwerk_ui PUBLIC keepassxc_core Qt6::Widgets PRIVATE Qt6::Network ${QRENCODE_LIBRARY} Wtsapi32 User32 Crypt32 Dwmapi)
 option(VAULTWERK_ENABLE_PROTECTED_CLIPBOARD "Enable after verifying clipboard history and sync on Windows" OFF)
 if(VAULTWERK_ENABLE_PROTECTED_CLIPBOARD)
     target_compile_definitions(vaultwerk_ui PRIVATE VAULTWERK_ENABLE_PROTECTED_CLIPBOARD)
 endif()
 
-qt_add_executable(vaultwerk WIN32 main.cpp)
+qt_add_executable(vaultwerk WIN32 main.cpp vaultwerk.rc)
 target_compile_features(vaultwerk PRIVATE cxx_std_20)
 target_link_libraries(vaultwerk PRIVATE vaultwerk_ui)
-qt_add_resources(vaultwerk_ui "vaultwerk_theme" PREFIX "/vaultwerk" FILES vaultwerk-light.qss vaultwerk-dark.qss vaultwerk.qss)
+qt_add_resources(vaultwerk_ui "vaultwerk_theme" PREFIX "/vaultwerk" FILES vaultwerk-light.qss vaultwerk-dark.qss vaultwerk.qss vaultwerk-logo.png)

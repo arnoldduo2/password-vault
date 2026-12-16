@@ -16,12 +16,12 @@
 
 #include <memory>
 
+class QButtonGroup;
 class QComboBox;
 class QCloseEvent;
 class QDialog;
 class QLabel;
 class QLineEdit;
-class QListWidget;
 class QProgressBar;
 class QPushButton;
 class QSplitter;
@@ -30,6 +30,7 @@ class QTableWidget;
 class QTabWidget;
 class QTimer;
 class QVariantAnimation;
+class QVBoxLayout;
 
 namespace ProjectVault
 {
@@ -60,7 +61,11 @@ private:
     void enterWorkspace(bool sample);
     void refreshChoices();
     void refreshAudit();
-    void navigate(int row);
+    void navigateView(View view, const QString& project = {});
+    void setSidebarCollapsed(bool collapsed, bool animate = true);
+    void setProjectsExpanded(bool expanded);
+    void refreshSidebarIcons();
+    void openSettingsMenu();
     void refreshCatalog();
     void showSelected();
     void maskSecret(bool clearClipboard = true);
@@ -134,14 +139,28 @@ private:
     bool m_createCatalog = false;
     bool m_runningBackup = false;
     bool m_darkMode = false;
+    bool m_sidebarCollapsed = false;
+    bool m_projectsExpanded = true;
     QStackedWidget* m_pages = nullptr;
     QStackedWidget* m_views = nullptr;
     QWidget* m_unlockCard = nullptr;
     QWidget* m_workspace = nullptr;
+    QWidget* m_rail = nullptr;
+    QLabel* m_railBrand = nullptr;
+    QLabel* m_railLogo = nullptr;
+    QPushButton* m_sidebarToggle = nullptr;
+    QPushButton* m_navVault = nullptr;
+    QPushButton* m_navServices = nullptr;
+    QPushButton* m_navAudit = nullptr;
+    QPushButton* m_projectsHeader = nullptr;
+    QWidget* m_projectsContainer = nullptr;
+    QVBoxLayout* m_projectsLayout = nullptr;
+    QVector<QPushButton*> m_projectButtons;
+    QPushButton* m_settingsButton = nullptr;
+    QPushButton* m_lockButton = nullptr;
     QWidget* m_inspector = nullptr;
     QWidget* m_auditPage = nullptr;
     QWidget* m_filters = nullptr;
-    QListWidget* m_navigation = nullptr;
     QLabel* m_title = nullptr;
     QLabel* m_unlockTitle = nullptr;
     QLabel* m_unlockStatus = nullptr;

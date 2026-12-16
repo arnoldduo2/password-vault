@@ -30,8 +30,14 @@ try {
     $env:Path = $previousPath
 }
 
-foreach ($library in @('botan-3.dll', 'z.dll')) {
-    Copy-Item -LiteralPath (Join-Path $program $library) -Destination $app.FullName
+foreach ($library in @('botan-3.dll', 'z.dll', 'qrencode.dll')) {
+    $srcLib = Join-Path $program $library
+    if (!(Test-Path -LiteralPath $srcLib -PathType Leaf)) {
+        $srcLib = Join-Path $source "vcpkg_installed/x64-windows-release/bin/$library"
+    }
+    if (Test-Path -LiteralPath $srcLib -PathType Leaf) {
+        Copy-Item -LiteralPath $srcLib -Destination $app.FullName
+    }
 }
 foreach ($name in @('COPYING', 'LICENSE.GPL-2', 'LICENSE.GPL-3', 'LICENSE.LGPL-3', 'LICENSE.BSD', 'LICENSE.MIT')) {
     $path = Join-Path $repository $name
