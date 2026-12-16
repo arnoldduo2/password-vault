@@ -84,6 +84,7 @@ private:
     QString backupSettingsPath() const;
     void restoreBackup();
     void restoreBackupFrom(const QString& source);
+    bool confirmCatalogPassword(QWidget* parent, const QString& title);
     void configureAuthenticator();
     bool approveAuthenticator(const CatalogRecord& record, SecretAction action);
     QSharedPointer<CompositeKey> approvePayload(const CatalogRecord& record, SecretAction action, const QString& title);

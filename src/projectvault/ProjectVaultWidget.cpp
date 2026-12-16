@@ -46,13 +46,12 @@
 #include <QProgressBar>
 #include <QPropertyAnimation>
 #include <QPushButton>
-#include <QRadioButton>
-#include <QRegularExpression>
 #include <QScreen>
 #include <QSequentialAnimationGroup>
 #include <QShortcut>
 #include <QScrollArea>
 #include <QScopedValueRollback>
+#include <QScopeGuard>
 #include <QSaveFile>
 #include <QSettings>
 #include <QSignalBlocker>
@@ -64,7 +63,6 @@
 #include <QTabWidget>
 #include <QTimer>
 #include <QUrl>
-#include <QUrlQuery>
 #include <QVariantAnimation>
 #include <QVBoxLayout>
 
@@ -117,6 +115,49 @@ QSharedPointer<CompositeKey> payloadKey(QString& password)
     password.clear();
     return key;
 }
+
+// Releases the widget's reference to a sensitive string, then overwrites that buffer in place:
+// once the widget has dropped it, the local copy is the only owner, so fill() does not detach.
+// Copies Qt makes internally (paint layout caches, the text document of selectable labels,
+// accessibility caches) are not reachable from here and are only released, not overwritten.
+void wipeText(QLabel* widget, const QString& replacement = {})
+{
+    if (!widget) {
+        return;
+    }
+    auto shown = widget->text();
+    widget->setText(replacement);
+    shown.fill(QChar());
+}
+
+void wipeText(QLineEdit* widget)
+{
+    if (!widget) {
+        return;
+    }
+    auto typed = widget->text();
+    widget->setText({});
+    typed.fill(QChar());
+}
+
+// Overwrites a local secret on every return path of the enclosing scope.
+class ScopedWipe
+{
+public:
+    explicit ScopedWipe(QString& value)
+        : m_value(value)
+    {
+    }
+    ~ScopedWipe()
+    {
+        m_value.fill(QChar());
+        m_value.clear();
+    }
+    Q_DISABLE_COPY_MOVE(ScopedWipe)
+
+private:
+    QString& m_value;
+};
 
 QLabel* label(const QString& text, const QString& role = {})
 {
@@ -579,12 +620,18 @@ void ProjectVaultWidget::cloudBackupSettings()
     auto* connectAccount = new QPushButton(tr("Connect account"));
     auto* upload = new QPushButton(tr("Upload encrypted backup"));
     auto* download = new QPushButton(tr("Restore a cloud backup"));
+    connectAccount->setEnabled(m_store->isOpen());
     upload->setEnabled(m_store->isOpen());
     fields->addRow(connectAccount);
     fields->addRow(upload);
     fields->addRow(download);
     const auto selectedProvider = [provider] { return static_cast<BackupProvider>(provider->currentIndex()); };
     connect(connectAccount, &QPushButton::clicked, &dialog, [&] {
+        // A provider connection decides where full-vault backups go, so it needs the open
+        // catalog and a fresh catalog password, not just access to an unlocked window.
+        if (!confirmCatalogPassword(&dialog, tr("Connect backup provider"))) {
+            return;
+        }
         const auto choice = selectedProvider();
         const auto gateway = choice == BackupProvider::MyStorage;
         bool accepted = false;
@@ -600,6 +647,7 @@ void ProjectVaultWidget::cloudBackupSettings()
             return;
         }
         QString secret;
+        const ScopedWipe wipeSecret(secret);
         if (gateway || choice == BackupProvider::GoogleDrive) {
             secret = promptText(&dialog,
                                 tr("Connect backup provider"),
@@ -609,14 +657,12 @@ void ProjectVaultWidget::cloudBackupSettings()
                                 &accepted,
                                 500);
         }
-        if (!accepted) {
-            secret.fill(QChar());
+        if (!accepted || !m_store->isOpen()) {
             return;
         }
         CloudBackup account(choice, m_storageRoot, &dialog);
         QString error;
         const auto connected = account.connectAccount(identifier, secret, error);
-        secret.fill(QChar());
         if (connected) {
             QMessageBox::information(&dialog, tr("Connection saved"), tr("Backup account connected."));
         } else {
@@ -624,6 +670,9 @@ void ProjectVaultWidget::cloudBackupSettings()
         }
     });
     connect(upload, &QPushButton::clicked, &dialog, [&] {
+        if (!confirmCatalogPassword(&dialog, tr("Upload encrypted backup"))) {
+            return;
+        }
         bool accepted = false;
         auto password = promptText(&dialog, tr("Backup recovery password"), tr("Recovery password"),
                                    QLineEdit::Password, {}, &accepted, 440);
@@ -686,6 +735,10 @@ void ProjectVaultWidget::cloudBackupSettings()
 
 void ProjectVaultWidget::automaticBackupSettings()
 {
+    if (!m_store->isOpen()) {
+        QMessageBox::information(this, tr("Automatic backups"), tr("Unlock your real vault to change automatic backups."));
+        return;
+    }
     QSettings settings(backupSettingsPath(), QSettings::IniFormat);
     QDialog dialog(this);
     dialog.setWindowTitle(tr("Automatic backups"));
@@ -714,12 +767,28 @@ void ProjectVaultWidget::automaticBackupSettings()
     confirmation->setEchoMode(QLineEdit::Password);
     fields->addRow(tr("Set or update recovery password"), recovery);
     fields->addRow(tr("Confirm recovery password"), confirmation);
+    auto* catalogPassword = new QLineEdit();
+    catalogPassword->setEchoMode(QLineEdit::Password);
+    catalogPassword->setAccessibleName(tr("Catalog password"));
+    fields->addRow(tr("Catalog password"), catalogPassword);
     auto* status = label(settings.value(QStringLiteral("status")).toString(), QStringLiteral("muted"));
     fields->addRow(status);
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
     fields->addRow(buttons);
+    const auto wipeFields = qScopeGuard([recovery, confirmation, catalogPassword] {
+        wipeText(recovery);
+        wipeText(confirmation);
+        wipeText(catalogPassword);
+    });
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+        auto password = catalogPassword->text();
+        wipeText(catalogPassword);
+        if (password.isEmpty() || !m_store->isOpen() || !m_store->usesKey(*payloadKey(password))) {
+            password.fill(QChar());
+            status->setText(tr("Enter the current catalog password to change automatic backups."));
+            return;
+        }
         auto protectedPassword = settings.value(QStringLiteral("password")).toByteArray();
         if (enabled->isChecked()) {
             if (!QFileInfo(folder->text().trimmed()).isDir() || recovery->text() != confirmation->text()) {
@@ -835,6 +904,25 @@ void ProjectVaultWidget::runAutomaticBackup()
     settings.sync();
 }
 
+bool ProjectVaultWidget::confirmCatalogPassword(QWidget* parent, const QString& title)
+{
+    if (!m_store->isOpen()) {
+        QMessageBox::information(parent, title, tr("Unlock your real vault first."));
+        return false;
+    }
+    bool accepted = false;
+    auto password = promptText(parent, title, tr("Catalog password"), QLineEdit::Password, {}, &accepted, 440);
+    const ScopedWipe wipePassword(password);
+    if (!accepted) {
+        return false;
+    }
+    if (password.isEmpty() || !m_store->isOpen() || !m_store->usesKey(*payloadKey(password))) {
+        QMessageBox::warning(parent, title, tr("Enter the current catalog password."));
+        return false;
+    }
+    return true;
+}
+
 void ProjectVaultWidget::configureAuthenticator()
 {
     maskSecret();
@@ -849,7 +937,7 @@ void ProjectVaultWidget::configureAuthenticator()
     auto recoveryCode = Authenticator::newRecoveryCode();
     auto* form = new QFormLayout(&dialog);
     form->addRow(label(tr("Scan this QR code with Google Authenticator (or enter the setup key manually).")));
-    const auto otpUri = QStringLiteral("otpauth://totp/Vaultwerk?secret=%1&issuer=Vaultwerk&algorithm=SHA1&digits=6&period=30")
+    auto otpUri = QStringLiteral("otpauth://totp/Vaultwerk?secret=%1&issuer=Vaultwerk&algorithm=SHA1&digits=6&period=30")
                             .arg(seed);
     const auto qrPixmap = renderQrCode(otpUri, 192);
     if (!qrPixmap.isNull()) {
@@ -871,79 +959,41 @@ void ProjectVaultWidget::configureAuthenticator()
     form->addRow(tr("Setup key"), seedLabel);
     form->addRow(tr("Recovery code"), recoveryLabel);
 
-    auto* keepSelf = new QRadioButton(tr("Keep recovery code myself (offline file or printout)"));
-    auto* sendEmail = new QRadioButton(tr("Send recovery code to my email address"));
-    keepSelf->setChecked(true);
-    form->addRow(tr("Backup delivery"), keepSelf);
-    form->addRow(QString(), sendEmail);
-
+    // The recovery code stays on this device: write it down from the dialog or save it to a file
+    // you keep offline. It is never handed to another application (such as an email client).
     auto* saveLocalBtn = new QPushButton(tr("Save recovery code to file..."));
     form->addRow(QString(), saveLocalBtn);
 
-    auto* emailRow = new QWidget();
-    auto* emailLayout = new QHBoxLayout(emailRow);
-    emailLayout->setContentsMargins(0, 0, 0, 0);
-    emailLayout->setSpacing(8);
-    auto* emailInput = new QLineEdit();
-    emailInput->setPlaceholderText(tr("you@example.com"));
-    emailInput->setAccessibleName(tr("Recovery email address"));
-    auto* sendEmailBtn = new QPushButton(tr("Open email draft"));
-    emailLayout->addWidget(emailInput, 1);
-    emailLayout->addWidget(sendEmailBtn);
-    emailRow->hide();
-    form->addRow(QString(), emailRow);
-
-    auto* deliveryHint = label(tr("Store your recovery code outside this vault. You will need it to re-enroll after restoring a backup."),
+    auto* deliveryHint = label(tr("Write down the recovery code or save it to a file you keep offline, outside this vault. "
+                                  "You will need it to re-enroll after restoring a backup."),
                                QStringLiteral("muted"));
     form->addRow(deliveryHint);
 
-    connect(keepSelf, &QRadioButton::toggled, &dialog, [saveLocalBtn, emailRow, deliveryHint, &dialog](bool checked) {
-        saveLocalBtn->setVisible(checked);
-        emailRow->setVisible(!checked);
-        deliveryHint->setText(checked
-                                  ? tr("Store your recovery code outside this vault. You will need it to re-enroll after restoring a backup.")
-                                  : tr("Opens a pre-filled draft in your email client so you can review and send it yourself."));
-        dialog.adjustSize();
-    });
     connect(saveLocalBtn, &QPushButton::clicked, &dialog, [&dialog, &recoveryCode, deliveryHint] {
-        const auto dest = QFileDialog::getSaveFileName(
-            &dialog, tr("Save Authenticator recovery code"), QStringLiteral("Vaultwerk-Recovery-Code.txt"),
-            tr("Text files (*.txt)"));
+        const auto dest = QFileDialog::getSaveFileName(&dialog,
+                                                       tr("Save Authenticator recovery code"),
+                                                       QStringLiteral("Vaultwerk-Recovery-Code.txt"),
+                                                       tr("Text files (*.txt)"),
+                                                       nullptr,
+                                                       QFileDialog::DontConfirmOverwrite);
         if (dest.isEmpty()) {
+            return;
+        }
+        const QFileInfo target(dest);
+        if (target.exists() || target.isSymLink()) {
+            deliveryHint->setText(tr("Choose a new filename. Existing files and links are not overwritten."));
             return;
         }
         QSaveFile out(dest);
         out.setDirectWriteFallback(false);
-        const QByteArray body = "Vaultwerk Authenticator Recovery Code\r\n"
-                                "Keep this file offline and separate from your vault.\r\n\r\n"
-                                + recoveryCode.toUtf8() + "\r\n";
-        if (out.open(QIODevice::WriteOnly) && out.write(body) == body.size() && out.commit()) {
-            deliveryHint->setText(tr("Recovery code saved to %1.").arg(dest));
-        } else {
-            deliveryHint->setText(tr("Could not write the recovery code file."));
-        }
-    });
-    connect(sendEmailBtn, &QPushButton::clicked, &dialog, [emailInput, &recoveryCode, deliveryHint] {
-        const auto addr = emailInput->text().trimmed();
-        static const QRegularExpression emailRe(QStringLiteral("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$"));
-        if (!emailRe.match(addr).hasMatch()) {
-            deliveryHint->setText(tr("Enter a valid email address first."));
-            return;
-        }
-        QUrl mailto;
-        mailto.setScheme(QStringLiteral("mailto"));
-        mailto.setPath(addr);
-        QUrlQuery query;
-        query.addQueryItem(QStringLiteral("subject"), tr("Vaultwerk Authenticator Recovery Code"));
-        query.addQueryItem(QStringLiteral("body"),
-                           tr("Vaultwerk Authenticator Recovery Code:\n\n%1\n\nKeep this code safe. You will need it to re-enroll Authenticator after restoring a backup.")
-                               .arg(recoveryCode));
-        mailto.setQuery(query);
-        if (QDesktopServices::openUrl(mailto)) {
-            deliveryHint->setText(tr("Opened recovery email draft for %1.").arg(addr));
-        } else {
-            deliveryHint->setText(tr("Could not open your email client. Save the recovery code to a file instead."));
-        }
+        QByteArray body = "Vaultwerk Authenticator Recovery Code\r\n"
+                          "Keep this file offline and separate from your vault.\r\n\r\n"
+                          + recoveryCode.toUtf8() + "\r\n";
+        const auto written = out.open(QIODevice::WriteOnly) && out.write(body) == body.size()
+                             && !QFileInfo::exists(dest) && !QFileInfo(dest).isSymLink() && out.commit();
+        body.fill(0);
+        deliveryHint->setText(written ? tr("Recovery code saved to %1.").arg(dest)
+                                      : tr("Could not write the recovery code file."));
     });
     auto* catalogPassword = new QLineEdit();
     catalogPassword->setEchoMode(QLineEdit::Password);
@@ -985,11 +1035,17 @@ void ProjectVaultWidget::configureAuthenticator()
     });
     prepareDialog(dialog, 560, 700);
     dialog.exec();
+    // Release the labels' references first so the fills below overwrite the shared buffers in
+    // place. The QR pixmap and the selectable labels' internal text documents still held the
+    // seed; they are released with the dialog but cannot be overwritten through Qt's API.
+    wipeText(seedLabel);
+    wipeText(recoveryLabel);
+    otpUri.fill(QChar());
     seed.fill(QChar());
     recoveryCode.fill(QChar());
-    catalogPassword->setText({});
-    previous->setText({});
-    code->setText({});
+    wipeText(catalogPassword);
+    wipeText(previous);
+    wipeText(code);
 }
 
 bool ProjectVaultWidget::approveAuthenticator(const CatalogRecord& record, SecretAction action)
@@ -1043,7 +1099,7 @@ void ProjectVaultWidget::saveBackup()
         tr("Save encrypted backup"),
         QStringLiteral("Vaultwerk-%1.vwbak").arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd-HHmmss"))),
         tr("Vaultwerk backup (*.vwbak)"));
-    if (path.isEmpty()) {
+    if (path.isEmpty() || !confirmCatalogPassword(this, tr("Save encrypted backup"))) {
         return;
     }
     bool accepted = false;
@@ -1081,6 +1137,11 @@ void ProjectVaultWidget::restoreBackup()
 
 void ProjectVaultWidget::restoreBackupFrom(const QString& source)
 {
+    // Replacing an unlocked vault needs its catalog password. With no catalog open (fresh install
+    // or locked vault) restore stays available, guarded by the backup's own passwords.
+    if (m_store->isOpen() && !confirmCatalogPassword(this, tr("Restore from file"))) {
+        return;
+    }
     bool accepted = false;
     auto recovery = promptText(this, tr("Unlock backup"), tr("Backup recovery password"),
                                QLineEdit::Password, {}, &accepted, 440);
@@ -1871,7 +1932,9 @@ void ProjectVaultWidget::maskSecret(bool clearClipboard)
         revokeClipboard();
     }
     m_revealed = false;
-    m_secret->setText(QString(8, QChar(0x2022)));
+    // The label holds the only reference to a revealed value (see revealPayload), so this
+    // overwrites that buffer in place rather than just releasing it.
+    wipeText(m_secret, QString(8, QChar(0x2022)));
     m_reveal->setText(tr("Reveal"));
     const auto index = selectedRecord();
     m_status->setText(m_sample ? tr("Reveal and copy each require sample approval.")
@@ -1936,8 +1999,11 @@ void ProjectVaultWidget::revealPayload()
         return;
     }
     m_revealed = true;
+    // Hand the buffer to the label and drop our reference without detaching: fill() here would
+    // copy the plaintext and wipe only the copy. maskSecret() wipes the label's buffer in place.
+    // Residual: Qt's text layout makes transient copies while painting that are freed unwiped.
     m_secret->setText(*value);
-    value->fill(QChar());
+    value.reset();
     m_reveal->setText(tr("Hide"));
     m_status->setText(tr("Value visible for 15 seconds."));
     m_expiry->start(15000);
@@ -1958,26 +2024,28 @@ ProjectVaultWidget::approvePayload(const CatalogRecord& record, SecretAction act
                                {},
                                &approved,
                                440);
+    const ScopedWipe wipePassword(password);
     const auto current = selectedRecord();
     if (!approved || password.isEmpty() || current < 0 || m_records[current].id != record.id
         || !m_store->isOpen() || !m_access.consume(request, id, action)) {
-        password.fill(QChar());
         m_access.invalidate();
         return {};
     }
+    // Hash the password into the key now so the plaintext is not held during the second prompt,
+    // but approve the second factor before the credential's KDBX is decrypted.
     auto key = payloadKey(password);
-    QByteArray checksum;
-    if (!verifyPayload(m_payloadDirectory, payloadForRecord(record), key, &checksum)
-        || (!record.payloadDigest.isEmpty() && record.payloadDigest != checksum)) {
-        m_status->setText(tr("Could not unlock the credential file or verify its saved identity."));
-        return {};
-    }
     if (!approveAuthenticator(record, action)) {
         return {};
     }
     const auto afterAuth = selectedRecord();
     if (afterAuth != current || afterAuth < 0 || afterAuth >= m_records.size()
         || m_records[afterAuth].id != record.id || !m_store->isOpen()) {
+        return {};
+    }
+    QByteArray checksum;
+    if (!verifyPayload(m_payloadDirectory, payloadForRecord(record), key, &checksum)
+        || (!record.payloadDigest.isEmpty() && record.payloadDigest != checksum)) {
+        m_status->setText(tr("Could not unlock the credential file or verify its saved identity."));
         return {};
     }
     if (record.payloadDigest.isEmpty()) {
@@ -2073,12 +2141,19 @@ void ProjectVaultWidget::deleteCredential()
             return;
         }
     } else {
+        const auto id = record.id.toString().toStdString();
+        const auto request = m_access.begin(id, SecretAction::Delete);
         bool accepted = false;
         auto password = promptText(this, tr("Approve credential deletion"), tr("Catalog password"),
                                    QLineEdit::Password, {}, &accepted, 440);
-        if (!accepted || password.isEmpty() || !m_store->usesKey(*payloadKey(password))
-            || !approveAuthenticator(record, SecretAction::Delete)) {
-            password.fill(QChar());
+        const ScopedWipe wipePassword(password);
+        const auto current = selectedRecord();
+        if (!accepted || password.isEmpty() || current != index || m_records[current].id != record.id
+            || !m_store->isOpen() || !m_access.consume(request, id, SecretAction::Delete)) {
+            m_access.invalidate();
+            return;
+        }
+        if (!m_store->usesKey(*payloadKey(password)) || !approveAuthenticator(record, SecretAction::Delete)) {
             return;
         }
     }
@@ -2136,10 +2211,11 @@ void ProjectVaultWidget::storePayload(bool importFile)
     form->addRow(tr("Credential password"), password);
     auto* confirm = new QLineEdit(&dialog);
     confirm->setEchoMode(QLineEdit::Password);
+    QLabel* generatedPassword = nullptr;
     if (!record.hasPayload && !recover) {
         form->addRow(tr("Confirm password"), confirm);
         form->addRow(label(tr("Choose a separate password for this credential."), QStringLiteral("muted")));
-        auto* generatedPassword = label({}, QStringLiteral("mono"));
+        generatedPassword = label({}, QStringLiteral("mono"));
         generatedPassword->setTextInteractionFlags(Qt::TextSelectableByMouse);
         generatedPassword->hide();
         form->addRow(generatedPassword);
@@ -2151,7 +2227,7 @@ void ProjectVaultWidget::storePayload(bool importFile)
             const auto generated = generator.generatePassword();
             password->setText(generated);
             confirm->setText(generated);
-            generatedPassword->setText(tr("Save independently: %1").arg(generated));
+            wipeText(generatedPassword, tr("Save independently: %1").arg(generated));
             generatedPassword->show();
             dialog.adjustSize();
         });
@@ -2164,6 +2240,14 @@ void ProjectVaultWidget::storePayload(bool importFile)
     auto* value = new QPlainTextEdit(&dialog);
     value->setUndoRedoEnabled(false);
     value->setMinimumHeight(120);
+    // Runs before the dialog is destroyed, on every return path including cancel. The text
+    // document's own buffers are released by clear(); Qt offers no way to overwrite them.
+    const auto wipeDialog = qScopeGuard([password, confirm, generatedPassword, value] {
+        wipeText(password);
+        wipeText(confirm);
+        wipeText(generatedPassword);
+        value->clear();
+    });
     if (!recover && !importFile) {
         form->addRow(record.hasPayload ? tr("New value") : tr("Value"), value);
         if (record.type == m_types[1]) {
@@ -2197,18 +2281,23 @@ void ProjectVaultWidget::storePayload(bool importFile)
     prepareDialog(dialog, 520, 680);
     const auto accepted = dialog.exec() == QDialog::Accepted;
     auto text = password->text();
-    password->setText({});
-    confirm->setText({});
+    const ScopedWipe wipeTyped(text);
+    wipeText(password);
+    wipeText(confirm);
+    wipeText(generatedPassword);
     const auto current = selectedRecord();
     if (!accepted || current < 0 || m_records[current].id != record.id || !m_store->isOpen()
         || !m_access.consume(request, id, SecretAction::Edit)) {
-        text.fill(QChar());
         m_access.invalidate();
         return;
     }
     const auto key = payloadKey(text);
     if (!record.hasPayload && !recover && m_store->usesKey(*key)) {
         m_status->setText(tr("Use a credential password different from the catalog password."));
+        return;
+    }
+    // Approve the second factor before the current credential KDBX is decrypted.
+    if (!approveAuthenticator(record, SecretAction::Edit)) {
         return;
     }
     if (record.hasPayload) {
@@ -2218,9 +2307,6 @@ void ProjectVaultWidget::storePayload(bool importFile)
             m_status->setText(tr("Could not unlock or verify the current credential file."));
             return;
         }
-    }
-    if (!approveAuthenticator(record, SecretAction::Edit)) {
-        return;
     }
     bool saved = false;
     if (recover) {

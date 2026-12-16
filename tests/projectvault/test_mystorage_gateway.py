@@ -4,11 +4,13 @@
 import runpy
 import json
 import os
+import socket
 import ssl
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import contextmanager
 from http.client import HTTPConnection, IncompleteRead
@@ -62,8 +64,17 @@ class FakeStorage(BaseHTTPRequestHandler):
         if self.path.startswith("/v1/list?"):
             name = getattr(self.server, "uploaded_path", path).rsplit("/", 1)[-1]
             self.reply(200, json.dumps({"items": [{"key": name}]}).encode(), "application/json")
+        elif not self.server.backup:
+            self.reply(404, b"")
         else:
             self.reply(200, self.server.backup)
+
+
+def closed_by_peer(connection):
+    try:
+        return connection.recv(1) == b""
+    except (ConnectionResetError, ConnectionAbortedError):
+        return True
 
 
 class BackupGatewayTests(unittest.TestCase):
@@ -95,6 +106,7 @@ class BackupGatewayTests(unittest.TestCase):
                 self.assertEqual(storage.backup, blob)
                 self.assertEqual(storage.last_headers["Authorization"], storage_key)
                 self.assertEqual(storage.last_headers["X-Visibility"], "private")
+                self.assertEqual(storage.last_headers["If-None-Match"], "*")
                 client.request("GET", "/v1/list?bucket=vaultwerk-backups&limit=1", headers={"Authorization": desktop_key})
                 response = client.getresponse()
                 self.assertEqual(response.status, 200)
@@ -103,6 +115,48 @@ class BackupGatewayTests(unittest.TestCase):
                 response = client.getresponse()
                 self.assertEqual(response.status, 200)
                 self.assertEqual(response.read(), blob)
+
+    def test_upload_never_replaces_an_existing_backup(self):
+        original = gateway["KDBX_SIGNATURE"] + b"original-backup"
+        with serve(FakeStorage, backup=original, missing_bytes=0) as storage:
+            with self.connect_gateway(storage) as client:
+                client.request("PUT", path, body=gateway["KDBX_SIGNATURE"] + b"replacement",
+                               headers={"Authorization": desktop_key})
+                response = client.getresponse()
+                self.assertEqual(response.status, 409)
+                response.read()
+            self.assertEqual(storage.backup, original)
+            self.assertFalse(hasattr(storage, "uploaded_path"))
+
+    def test_slow_clients_cannot_hold_every_slot(self):
+        bounded = gateway["BoundedGatewayServer"]
+        with bounded(("127.0.0.1", 0), gateway["BackupGateway"], max_concurrency=1) as bridge:
+            bridge.header_deadline = 0.5
+            bridge.desktop_key = desktop_key.encode("ascii")
+            worker = threading.Thread(target=bridge.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            worker.start()
+            try:
+                address = ("127.0.0.1", bridge.server_port)
+                with socket.create_connection(address, timeout=5) as slow:
+                    slow.sendall(b"GET /v1/status HTTP/1.1\r\n")
+                    time.sleep(0.2)
+                    with socket.create_connection(address, timeout=5) as excess:
+                        self.assertTrue(closed_by_peer(excess), "a full gateway must refuse instead of queueing")
+                    started = time.monotonic()
+                    self.assertTrue(closed_by_peer(slow), "the header deadline must cut a trickling client")
+                    self.assertLess(time.monotonic() - started, 4)
+                time.sleep(0.1)
+                client = HTTPConnection(*address, timeout=4)
+                try:
+                    client.request("GET", "/v1/status")
+                    response = client.getresponse()
+                    self.assertEqual(response.status, 401)
+                    response.read()
+                finally:
+                    client.close()
+            finally:
+                bridge.shutdown()
+                worker.join(timeout=3)
 
     def test_truncated_upstream_download_is_not_reported_as_complete(self):
         with serve(FakeStorage, backup=gateway["KDBX_SIGNATURE"] + b"synthetic", missing_bytes=12) as storage:

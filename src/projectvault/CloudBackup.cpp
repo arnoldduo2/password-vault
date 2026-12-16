@@ -24,6 +24,7 @@
 #include <QProgressDialog>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QScopeGuard>
 #include <QSettings>
 #include <QTcpServer>
 #include <QTcpSocket>
@@ -158,7 +159,7 @@ QUrl tokenEndpoint(BackupProvider provider)
         : QStringLiteral("https://login.microsoftonline.com/common/oauth2/v2.0/token"));
 }
 
-QString receiveCode(QWidget* parent, QTcpServer& server, QUrl authorization, const QString& state)
+QString receiveCode(QWidget* parent, QTcpServer& server, QUrl authorization, const QString& state, QString& error)
 {
     QEventLoop loop;
     QTimer timeout;
@@ -193,6 +194,17 @@ QString receiveCode(QWidget* parent, QTcpServer& server, QUrl authorization, con
                               && parameters.queryItemValue(QStringLiteral("state"), QUrl::FullyDecoded) == state;
             if (ours) {
                 code = parameters.queryItemValue(QStringLiteral("code"), QUrl::FullyDecoded);
+                // RFC 6749 4.1.2.1: a declined or failed sign-in returns error= instead of code=.
+                // Never accept a code alongside it, and report it instead of a generic failure.
+                // Only a short token-shaped value is shown, never the provider's free text.
+                const auto denial = parameters.queryItemValue(QStringLiteral("error"), QUrl::FullyDecoded);
+                static const QRegularExpression errorCode(QStringLiteral("^[a-z_]{1,64}$"));
+                if (parameters.hasQueryItem(QStringLiteral("error"))) {
+                    code.clear();
+                    error = errorCode.match(denial).hasMatch()
+                                ? message("The provider declined the sign-in (%1).").arg(denial)
+                                : message("The provider declined the sign-in.");
+                }
             }
             const auto text = ours && !code.isEmpty() ? QByteArrayLiteral("Return to Vaultwerk to finish signing in.")
                                                        : QByteArrayLiteral("Sign-in could not be completed.");
@@ -278,9 +290,10 @@ bool CloudBackup::connectAccount(const QString& identifier, const QString& secre
             fields.insert(QStringLiteral("access_type"), QStringLiteral("offline"));
             fields.insert(QStringLiteral("prompt"), QStringLiteral("consent"));
         }
-        const auto code = receiveCode(m_parent, server, withParameters(QUrl(oauthBase(m_provider)), fields), state);
+        QString declined;
+        const auto code = receiveCode(m_parent, server, withParameters(QUrl(oauthBase(m_provider)), fields), state, declined);
         if (code.isEmpty()) {
-            error = message("The provider sign-in was cancelled or did not complete.");
+            error = declined.isEmpty() ? message("The provider sign-in was cancelled or did not complete.") : declined;
             return false;
         }
         fields = {{QStringLiteral("client_id"), identifier},
@@ -311,22 +324,36 @@ bool CloudBackup::connectAccount(const QString& identifier, const QString& secre
 QString CloudBackup::accessToken(QString& error)
 {
     auto config = loadConnection(m_configuration, m_provider);
-    const auto refresh = config.value(QStringLiteral("refresh")).toString();
+    QString refresh = config.value(QStringLiteral("refresh")).toString();
+    QString secret;
+    QString rotated;
+    QByteArray body;
+    QMap<QString, QString> fields;
+    // Clear the map first so the strings below are sole owners and fill() overwrites in place.
+    // The QJsonObject copies cannot be overwritten through Qt's API and are only released.
+    const auto wipe = qScopeGuard([&] {
+        fields.clear();
+        refresh.fill(QChar());
+        secret.fill(QChar());
+        rotated.fill(QChar());
+        body.fill(0);
+    });
     if (refresh.isEmpty()) {
         error = message("Connect your backup account first.");
         return {};
     }
     if (m_provider == BackupProvider::MyStorage) {
-        return refresh;
+        return QString(refresh.constData(), refresh.size());
     }
-    QMap<QString, QString> fields{{QStringLiteral("grant_type"), QStringLiteral("refresh_token")},
-                                 {QStringLiteral("client_id"), config.value(QStringLiteral("client")).toString()},
-                                 {QStringLiteral("refresh_token"), refresh}};
-    const auto secret = config.value(QStringLiteral("secret")).toString();
+    fields = {{QStringLiteral("grant_type"), QStringLiteral("refresh_token")},
+              {QStringLiteral("client_id"), config.value(QStringLiteral("client")).toString()},
+              {QStringLiteral("refresh_token"), refresh}};
+    secret = config.value(QStringLiteral("secret")).toString();
     if (!secret.isEmpty() && m_provider == BackupProvider::GoogleDrive) {
         fields.insert(QStringLiteral("client_secret"), secret);
     }
-    auto response = request(m_parent, tokenEndpoint(m_provider), "POST", {}, "application/x-www-form-urlencoded", form(fields));
+    body = form(fields);
+    auto response = request(m_parent, tokenEndpoint(m_provider), "POST", {}, "application/x-www-form-urlencoded", body);
     const auto tokens = QJsonDocument::fromJson(response.body).object();
     response.body.fill(0);
     const auto access = tokens.value(QStringLiteral("access_token")).toString();
@@ -334,7 +361,7 @@ QString CloudBackup::accessToken(QString& error)
         error = message("The provider session expired or could not be refreshed. Sign in again.");
         return {};
     }
-    const auto rotated = tokens.value(QStringLiteral("refresh_token")).toString();
+    rotated = tokens.value(QStringLiteral("refresh_token")).toString();
     if (!rotated.isEmpty()) {
         config.insert(QStringLiteral("refresh"), rotated);
         if (!saveConnection(m_configuration, m_provider, config)) {
@@ -430,6 +457,16 @@ bool CloudBackup::upload(const QString& localPath, QString& error, const QByteAr
                              : gatewayUrl(loadConnection(m_configuration, m_provider).value(QStringLiteral("endpoint")).toString())
                                    .resolved(QUrl(QStringLiteral("/v1/o/vaultwerk-backups/") + name));
         response = request(m_parent, url, "PUT", token, "application/octet-stream", bytes);
+        // The MyStorage gateway is write-once. A retried upload whose earlier confirmation was lost
+        // gets 409; accept it only when the stored object is byte-identical to this backup.
+        if (m_provider == BackupProvider::MyStorage && response.complete && response.status == 409) {
+            const auto stored = request(m_parent, url, "GET", token, {}, {}, MaxTransfer);
+            if (stored.complete && stored.status == 200 && stored.body == bytes) {
+                return true;
+            }
+            error = message("A different backup with this name already exists on MyStorage.");
+            return false;
+        }
     }
     if (!response.complete || response.status < 200 || response.status >= 300) {
         error = message("The provider did not confirm the backup upload.");

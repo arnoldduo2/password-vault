@@ -4,6 +4,7 @@
 
 #include "ProjectVaultWidget.h"
 #include "BackupService.h"
+#include "core/Bootstrap.h"
 #include "crypto/Crypto.h"
 
 #include <QApplication>
@@ -17,6 +18,14 @@
 
 int main(int argc, char* argv[])
 {
+    // Harden the process before any window or plugin exists: restrict the process DACL so other
+    // non-elevated processes cannot read vault memory, disable crash dumps, and stop DLL loading
+    // from the current directory. Bootstrap::bootstrap() is not used because it installs
+    // KeePassXC translators.
+#ifdef QT_NO_DEBUG
+    Bootstrap::disableCoreDumps();
+#endif
+    Bootstrap::setupSearchPaths();
     QApplication app(argc, argv);
     QApplication::setApplicationName(QStringLiteral("Vaultwerk"));
     QApplication::setStyle(QStringLiteral("Fusion"));

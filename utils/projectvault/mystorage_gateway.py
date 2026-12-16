@@ -10,6 +10,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 import hmac
 import os
 import re
+import socket
 import threading
 
 
@@ -18,6 +19,11 @@ MAX_BACKUP = 528 * 1024 * 1024
 CHUNK_BYTES = 65536
 KDBX_SIGNATURE = bytes.fromhex("03d9a29a67fb4bb5")
 BACKUP_NAME = re.compile(r"Vaultwerk-[A-Za-z0-9-]{1,100}\.vwbak")
+# Total time a client may take to send its request line and headers, and then to finish the
+# whole authenticated transfer. Per-operation socket timeouts alone let a client that trickles
+# one byte at a time hold a concurrency slot forever.
+HEADER_DEADLINE = 30
+REQUEST_DEADLINE = 30 * 60
 
 
 def backup_route(method, raw_target):
@@ -62,7 +68,31 @@ class BackupGateway(BaseHTTPRequestHandler):
 
     def setup(self):
         self.request.settimeout(45)
+        self._deadline = None
+        self.arm_deadline(getattr(self.server, "header_deadline", HEADER_DEADLINE))
         super().setup()
+
+    def finish(self):
+        try:
+            super().finish()
+        finally:
+            self.arm_deadline(None)
+
+    def arm_deadline(self, seconds):
+        """Cut the connection once the deadline passes, interrupting any blocked read or write."""
+        if self._deadline is not None:
+            self._deadline.cancel()
+            self._deadline = None
+        if seconds is not None:
+            self._deadline = threading.Timer(seconds, self.expire)
+            self._deadline.daemon = True
+            self._deadline.start()
+
+    def expire(self):
+        try:
+            self.request.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
     def transfer(self):
         headers = self.headers.get_all("Authorization", [])
@@ -70,6 +100,7 @@ class BackupGateway(BaseHTTPRequestHandler):
         if not hmac.compare_digest(authorization, self.server.desktop_key):
             self.send_error(401)
             return
+        self.arm_deadline(getattr(self.server, "request_deadline", REQUEST_DEADLINE))
 
         try:
             route = backup_route(self.command, self.path)
@@ -103,6 +134,18 @@ class BackupGateway(BaseHTTPRequestHandler):
             if prefix != KDBX_SIGNATURE:
                 self.send_error(415)
                 return
+            # Backups are write-once: never replace an existing name. Check first, and also send
+            # If-None-Match: * so a store that supports conditional writes rejects a racing upload.
+            try:
+                exists = self.backup_exists(route)
+            except (HTTPException, OSError, ValueError):
+                exists = None
+            if exists is None:
+                self.send_error(502)
+                return
+            if exists:
+                self.send_error(409)
+                return
 
         sent_response = False
         try:
@@ -112,6 +155,7 @@ class BackupGateway(BaseHTTPRequestHandler):
                 if self.command == "PUT":
                     upstream.putheader("Content-Type", "application/octet-stream")
                     upstream.putheader("X-Visibility", "private")
+                    upstream.putheader("If-None-Match", "*")
                     upstream.putheader("Content-Length", str(count))
                 upstream.endheaders()
                 if prefix:
@@ -124,6 +168,9 @@ class BackupGateway(BaseHTTPRequestHandler):
                         upstream.send(block)
                         remaining -= len(block)
                 result = upstream.getresponse()
+                if self.command == "PUT" and result.status in (409, 412):
+                    self.send_error(409)
+                    return
                 if result.status < 200 or result.status >= 300:
                     self.send_error(502 if result.status < 400 or result.status >= 500 else result.status)
                     return
@@ -166,17 +213,46 @@ class BackupGateway(BaseHTTPRequestHandler):
             if not sent_response:
                 self.send_error(502)
 
+    def backup_exists(self, route):
+        """Return True or False for an upstream object, or None when the store cannot say."""
+        with closing(HTTPSConnection(self.server.upstream_host, self.server.upstream_port, timeout=45)) as upstream:
+            upstream.putrequest("GET", route, skip_accept_encoding=True)
+            upstream.putheader("Authorization", self.server.upstream_key)
+            upstream.endheaders()
+            status = upstream.getresponse().status
+        if status == 404:
+            return False
+        if 200 <= status < 300:
+            return True
+        return None
+
 
 class BoundedGatewayServer(ThreadingHTTPServer):
     daemon_threads = True
+    header_deadline = HEADER_DEADLINE
+    request_deadline = REQUEST_DEADLINE
 
     def __init__(self, server_address, handler_class, max_concurrency=16):
         super().__init__(server_address, handler_class)
-        self._slots = threading.Semaphore(max_concurrency)
+        self._slots = threading.BoundedSemaphore(max_concurrency)
+
+    def process_request(self, request, client_address):
+        # Take a slot before a handler thread exists, so excess connections cost no thread and
+        # are closed at once instead of queueing behind slow clients.
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
 
     def process_request_thread(self, request, client_address):
-        with self._slots:
+        try:
             super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
 
 def main():

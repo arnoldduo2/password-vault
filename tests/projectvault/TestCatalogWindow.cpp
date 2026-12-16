@@ -5,17 +5,24 @@
 #include "projectvault/ProjectVaultWidget.h"
 #include "crypto/Crypto.h"
 
+#include <QAction>
 #include <QApplication>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QDir>
+#include <QFileInfo>
 #include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QSettings>
 #include <QTableWidget>
 #include <QTemporaryDir>
 #include <QTimer>
+
+#include <functional>
 
 namespace
 {
@@ -51,6 +58,56 @@ QTableWidget* credentials(QWidget& parent)
     qFatal("Credential table missing");
     return nullptr;
 }
+
+// Polls from inside nested event loops (menus, dialogs) and runs action on the first match.
+void whenShown(const std::function<QWidget*()>& find, const std::function<void(QWidget*)>& action)
+{
+    auto* poll = new QTimer();
+    poll->setInterval(5);
+    QObject::connect(poll, &QTimer::timeout, [poll, find, action] {
+        if (auto* widget = find()) {
+            poll->stop();
+            poll->deleteLater();
+            action(widget);
+        }
+    });
+    poll->start();
+}
+
+std::function<QWidget*()> modal(const QString& title)
+{
+    return [title]() -> QWidget* {
+        auto* widget = QApplication::activeModalWidget();
+        return widget && widget->isVisible() && widget->windowTitle() == title ? widget : nullptr;
+    };
+}
+
+// Opens Settings > Backup & Restore > Automatic backups, then hands the resulting window to action.
+void openAutomaticBackups(QWidget& window, const std::function<void(QWidget*)>& action)
+{
+    whenShown(
+        [] { return QApplication::activePopupWidget(); },
+        [](QWidget* menu) {
+            for (auto* entry : menu->actions()) {
+                if (entry->text() == QStringLiteral("Backup && Restore")) {
+                    menu->hide();
+                    entry->trigger();
+                    return;
+                }
+            }
+            qFatal("Settings menu has no Backup & Restore entry");
+        });
+    whenShown(modal(QStringLiteral("Backup & Restore")),
+              [](QWidget* dialog) { button(*dialog, QStringLiteral("Automatic backups"))->click(); });
+    whenShown(modal(QStringLiteral("Automatic backups")), action);
+    for (auto* candidate : window.findChildren<QPushButton*>()) {
+        if (candidate->isVisible() && candidate->accessibleName() == QStringLiteral("Settings")) {
+            candidate->click();
+            return;
+        }
+    }
+    qFatal("Settings button missing");
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -67,6 +124,26 @@ int main(int argc, char** argv)
     const auto password = QStringLiteral("dummy-window-regression-password");
     const auto credentialPassword = QStringLiteral("dummy-payload-regression-password");
     const auto testValue = QStringLiteral("first dummy line\nsecond dummy line");
+    const auto backupSettings = directory.filePath(QStringLiteral("backup-settings.ini"));
+    {
+        // Backup settings are not reachable from a vault that is not unlocked (sample mode).
+        ProjectVault::ProjectVaultWidget sample(directory.filePath(QStringLiteral("unused-catalog.kdbx")));
+        sample.show();
+        application.processEvents();
+        button(sample, QStringLiteral("Open sample vault"))->click();
+        bool refused = false;
+        openAutomaticBackups(sample, [&refused](QWidget* shown) {
+            auto* notice = qobject_cast<QMessageBox*>(shown);
+            if (!notice) {
+                qFatal("Automatic backup settings opened without an unlocked catalog");
+            }
+            refused = true;
+            notice->accept();
+        });
+        if (!refused || QFileInfo::exists(backupSettings)) {
+            qFatal("Locked vault changed automatic backup settings");
+        }
+    }
     {
         ProjectVault::ProjectVaultWidget window(path);
         window.show();
@@ -141,6 +218,35 @@ int main(int argc, char** argv)
     if (!rows->isVisible() || rows->rowCount() != 1
         || rows->item(0, 0)->text() != QStringLiteral("Synthetic catalog record")) {
         qFatal("Saved metadata did not survive closing and reopening Vaultwerk");
+    }
+    bool settingsSaved = false;
+    openAutomaticBackups(reopened, [&](QWidget* shown) {
+        if (qobject_cast<QMessageBox*>(shown)) {
+            qFatal("Unlocked catalog could not open automatic backup settings");
+        }
+        QLineEdit* catalogPassword = nullptr;
+        for (auto* candidate : shown->findChildren<QLineEdit*>()) {
+            if (candidate->accessibleName() == QStringLiteral("Catalog password")) {
+                catalogPassword = candidate;
+            }
+        }
+        if (!catalogPassword) {
+            qFatal("Automatic backup settings do not ask for the catalog password");
+        }
+        auto* save = shown->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save);
+        save->click();
+        catalogPassword->setText(QStringLiteral("wrong-dummy-password"));
+        save->click();
+        if (!shown->isVisible() || QFileInfo::exists(backupSettings)) {
+            qFatal("Automatic backup settings saved without the catalog password");
+        }
+        catalogPassword->setText(password);
+        save->click();
+        settingsSaved = !shown->isVisible();
+    });
+    if (!settingsSaved || !QFileInfo::exists(backupSettings)
+        || QSettings(backupSettings, QSettings::IniFormat).value(QStringLiteral("enabled"), true).toBool()) {
+        qFatal("Catalog password did not authorize the automatic backup settings change");
     }
     const auto reveal = [&](const QString& enteredPassword) {
         QTimer::singleShot(0, [&] {
