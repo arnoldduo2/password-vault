@@ -1216,6 +1216,7 @@ void ProjectVaultWidget::revealPayload()
     }
     m_revealed = true;
     m_secret->setText(*value);
+    value->fill(QChar());
     m_reveal->setText(tr("Hide"));
     m_status->setText(tr("Value visible for 15 seconds."));
     m_expiry->start(15000);
@@ -1251,6 +1252,11 @@ ProjectVaultWidget::approvePayload(const CatalogRecord& record, SecretAction act
         return {};
     }
     if (!approveAuthenticator(record, action)) {
+        return {};
+    }
+    const auto afterAuth = selectedRecord();
+    if (afterAuth != current || afterAuth < 0 || afterAuth >= m_records.size()
+        || m_records[afterAuth].id != record.id || !m_store->isOpen()) {
         return {};
     }
     if (record.payloadDigest.isEmpty()) {
@@ -1353,6 +1359,9 @@ void ProjectVaultWidget::deleteCredential()
             password.fill(QChar());
             return;
         }
+    }
+    if (selectedRecord() != index || index >= m_records.size() || m_records[index].id != record.id || !m_store->isOpen()) {
+        return;
     }
     QString error;
     if (!m_store->removeRecord(record.id, error)) {

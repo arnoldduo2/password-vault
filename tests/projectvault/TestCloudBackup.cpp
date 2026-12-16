@@ -65,7 +65,12 @@ int main(int argc, char* argv[])
     const auto items = account.list(error);
     require(items.size() == 1, QStringLiteral("List the uploaded backup"), error);
     const auto downloaded = profile.filePath(QStringLiteral("downloaded.vwbak"));
+    const ProjectVault::CloudBackupFile traversal{QStringLiteral(".."), QStringLiteral(".."), {}};
+    require(!account.download(traversal, downloaded, error) && !QFile::exists(downloaded),
+            QStringLiteral("Reject traversal remote ID before download"));
     require(account.download(items.first(), downloaded, error), QStringLiteral("Download encrypted backup"), error);
+    require(!account.download(items.first(), downloaded, error),
+            QStringLiteral("Refuse overwriting an existing download destination"));
     QFile originalFile(backup);
     QFile downloadedFile(downloaded);
     require(originalFile.open(QIODevice::ReadOnly) && downloadedFile.open(QIODevice::ReadOnly)

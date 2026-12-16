@@ -5,11 +5,12 @@
 
 from contextlib import closing
 from http.client import HTTPException, HTTPSConnection
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qsl, urlencode, urlsplit
 import hmac
 import os
 import re
+import threading
 
 
 BUCKET = "vaultwerk-backups"
@@ -77,13 +78,18 @@ class BackupGateway(BaseHTTPRequestHandler):
         if route is None:
             self.send_error(404)
             return
-        if self.headers.get("Transfer-Encoding"):
+        if self.headers.get_all("Transfer-Encoding"):
             self.send_error(400)
             return
 
         count = 0
         prefix = b""
-        if self.command == "PUT":
+        if self.command == "GET":
+            lengths = self.headers.get_all("Content-Length", [])
+            if len(lengths) > 1 or (len(lengths) == 1 and lengths[0].strip() != "0"):
+                self.send_error(400)
+                return
+        elif self.command == "PUT":
             lengths = self.headers.get_all("Content-Length", [])
             size = lengths[0] if len(lengths) == 1 else ""
             if not re.fullmatch(r"[0-9]{1,10}", size):
@@ -140,7 +146,7 @@ class BackupGateway(BaseHTTPRequestHandler):
                         return
                     length = len(buffered)
                 self.send_response(result.status)
-                self.send_header("Content-Type", result.getheader("Content-Type", "application/octet-stream"))
+                self.send_header("Content-Type", "application/octet-stream" if download else "application/json")
                 self.send_header("Content-Length", str(length))
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Connection", "close")
@@ -161,6 +167,18 @@ class BackupGateway(BaseHTTPRequestHandler):
                 self.send_error(502)
 
 
+class BoundedGatewayServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, server_address, handler_class, max_concurrency=16):
+        super().__init__(server_address, handler_class)
+        self._slots = threading.Semaphore(max_concurrency)
+
+    def process_request_thread(self, request, client_address):
+        with self._slots:
+            super().process_request_thread(request, client_address)
+
+
 def main():
     url = urlsplit(os.environ.get("MYSTORAGE_URL", ""))
     upstream = os.environ.get("MYSTORAGE_TOKEN", "")
@@ -173,7 +191,7 @@ def main():
     ):
         raise SystemExit("Configure the MyStorage HTTPS origin and two separate gateway credentials.")
     port = int(os.environ.get("VAULTWERK_GATEWAY_PORT", "8793"))
-    with HTTPServer(("127.0.0.1", port), BackupGateway) as server:
+    with BoundedGatewayServer(("127.0.0.1", port), BackupGateway) as server:
         server.upstream_host = url.hostname
         server.upstream_port = url.port
         server.upstream_key = "Bearer " + upstream

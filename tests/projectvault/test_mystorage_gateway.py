@@ -122,6 +122,40 @@ class BackupGatewayTests(unittest.TestCase):
                 response.read()
                 self.assertFalse(hasattr(storage, "last_headers"))
 
+    def test_rejects_empty_transfer_encoding_and_get_body(self):
+        with serve(FakeStorage, backup=b"", missing_bytes=0) as storage:
+            with self.connect_gateway(storage) as client:
+                client.putrequest("GET", path)
+                client.putheader("Authorization", desktop_key)
+                client.putheader("Transfer-Encoding", "")
+                client.putheader("Transfer-Encoding", "chunked")
+                client.endheaders()
+                response = client.getresponse()
+                self.assertEqual(response.status, 400)
+                response.read()
+            with self.connect_gateway(storage) as client:
+                client.request("GET", path, headers={"Authorization": desktop_key, "Content-Length": "5"})
+                response = client.getresponse()
+                self.assertEqual(response.status, 400)
+                response.read()
+            self.assertFalse(hasattr(storage, "last_headers"))
+
+    def test_emits_fixed_content_type_for_routes(self):
+        blob = gateway["KDBX_SIGNATURE"] + b"synthetic-backup"
+        with serve(FakeStorage, backup=blob, missing_bytes=0) as storage:
+            with self.connect_gateway(storage) as client:
+                client.request("GET", "/v1/list?bucket=vaultwerk-backups&limit=1", headers={"Authorization": desktop_key})
+                response = client.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.getheader("Content-Type"), "application/json")
+                response.read()
+            with self.connect_gateway(storage) as client:
+                client.request("GET", path, headers={"Authorization": desktop_key})
+                response = client.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.getheader("Content-Type"), "application/octet-stream")
+                self.assertEqual(response.read(), blob)
+
     @contextmanager
     def connect_gateway(self, storage):
         handler = gateway["BackupGateway"]

@@ -345,10 +345,39 @@ QString CloudBackup::accessToken(QString& error)
     return access;
 }
 
+const auto KdbxSignature = QByteArray::fromHex("03d9a29a67fb4bb5");
+
+bool validBackupName(const QString& name)
+{
+    static const QRegularExpression pattern(QStringLiteral("^Vaultwerk-[A-Za-z0-9-]{1,100}\\.vwbak$"));
+    return pattern.match(name).hasMatch();
+}
+
+bool validRemoteId(BackupProvider provider, const QString& id)
+{
+    if (provider == BackupProvider::MyStorage) {
+        return validBackupName(id);
+    }
+    static const QRegularExpression pattern(QStringLiteral("^[A-Za-z0-9._!:-]{1,256}$"));
+    return id != QStringLiteral(".") && id != QStringLiteral("..") && pattern.match(id).hasMatch();
+}
+
+bool trustedDownloadRedirect(const QUrl& url)
+{
+    if (!url.isValid() || url.scheme() != QStringLiteral("https") || url.port(443) != 443
+        || url.authority().contains(QLatin1Char('@')) || url.hasFragment()) {
+        return false;
+    }
+    const auto host = url.host();
+    return host.endsWith(QStringLiteral(".1drv.com")) || host.endsWith(QStringLiteral(".sharepoint.com"))
+           || host.endsWith(QStringLiteral(".storage.live.com")) || host.endsWith(QStringLiteral(".svc.ms"))
+           || host == QStringLiteral("api.onedrive.com");
+}
+
 bool CloudBackup::upload(const QString& localPath, QString& error, const QByteArray& expectedHash)
 {
     QFile file(localPath);
-    if (!file.open(QIODevice::ReadOnly) || file.size() > MaxTransfer) {
+    if (QFileInfo(localPath).isSymLink() || !file.open(QIODevice::ReadOnly) || file.size() > MaxTransfer) {
         error = message("The encrypted backup could not be read for upload.");
         return false;
     }
@@ -357,7 +386,7 @@ bool CloudBackup::upload(const QString& localPath, QString& error, const QByteAr
         return false;
     }
     const auto localName = QFileInfo(localPath).fileName();
-    const auto name = QRegularExpression(QStringLiteral("^Vaultwerk-[A-Za-z0-9-]+\\.vwbak$")).match(localName).hasMatch()
+    const auto name = validBackupName(localName)
                           ? localName
                           : QStringLiteral("Vaultwerk-%1-%2.vwbak")
                                 .arg(QDateTime::currentDateTimeUtc().toString(QStringLiteral("yyyyMMdd-HHmmss")),
@@ -368,7 +397,7 @@ bool CloudBackup::upload(const QString& localPath, QString& error, const QByteAr
         return false;
     }
     if ((!expectedHash.isEmpty() && QCryptographicHash::hash(bytes, QCryptographicHash::Sha256) != expectedHash)
-        || !bytes.startsWith(QByteArray::fromHex("03d9a29a67fb4bb5"))) {
+        || !bytes.startsWith(KdbxSignature)) {
         error = message("The encrypted local backup changed before upload.");
         return false;
     }
@@ -445,17 +474,20 @@ QVector<CloudBackupFile> CloudBackup::list(QString& error)
         for (const auto& item : entries) {
             const auto object = item.toObject();
             const auto name = object.value(oneDrive || google ? QStringLiteral("name") : QStringLiteral("key")).toString();
-            if (QRegularExpression(QStringLiteral("^Vaultwerk-[A-Za-z0-9-]+\\.vwbak$")).match(name).hasMatch()) {
-                backups.append({oneDrive || google ? object.value(QStringLiteral("id")).toString() : name,
+            const auto id = oneDrive || google ? object.value(QStringLiteral("id")).toString() : name;
+            if (validBackupName(name) && validRemoteId(m_provider, id)) {
+                backups.append({id,
                                 name,
                                 object.value(google ? QStringLiteral("createdTime")
                                                     : oneDrive ? QStringLiteral("createdDateTime") : QStringLiteral("updatedAt")).toString()});
             }
         }
         if (oneDrive) {
-            page = QUrl(data.value(QStringLiteral("@odata.nextLink")).toString());
-            if (page.scheme() != QStringLiteral("https") || page.host() != QStringLiteral("graph.microsoft.com")
-                || !page.path().startsWith(QStringLiteral("/v1.0/"))) {
+            page = QUrl(data.value(QStringLiteral("@odata.nextLink")).toString(), QUrl::StrictMode);
+            if (!page.isValid() || page.scheme() != QStringLiteral("https")
+                || page.host() != QStringLiteral("graph.microsoft.com") || page.port(443) != 443
+                || page.authority().contains(QLatin1Char('@')) || page.hasFragment()
+                || !page.adjusted(QUrl::NormalizePathSegments).path().startsWith(QStringLiteral("/v1.0/"))) {
                 page.clear();
             }
         } else {
@@ -473,6 +505,11 @@ QVector<CloudBackupFile> CloudBackup::list(QString& error)
 
 bool CloudBackup::download(const CloudBackupFile& file, const QString& destination, QString& error)
 {
+    if (!validRemoteId(m_provider, file.id) || destination.isEmpty() || QFileInfo(destination).isSymLink()
+        || QFileInfo::exists(destination)) {
+        error = message("The encrypted backup could not be downloaded.");
+        return false;
+    }
     const auto token = accessToken(error);
     if (token.isEmpty()) {
         return false;
@@ -489,12 +526,13 @@ bool CloudBackup::download(const CloudBackupFile& file, const QString& destinati
     }
     auto response = request(m_parent, endpoint, "GET", token, {}, {}, MaxTransfer);
     if (m_provider == BackupProvider::OneDrive && response.status >= 300 && response.status < 400
-        && response.redirect.scheme() == QStringLiteral("https") && response.redirect != endpoint) {
+        && response.redirect != endpoint && trustedDownloadRedirect(response.redirect)) {
         response = request(m_parent, response.redirect, "GET", {}, {}, {}, MaxTransfer);
     }
     QSaveFile output(destination);
     output.setDirectWriteFallback(false);
-    if (!response.complete || response.status != 200 || response.body.isEmpty() || !output.open(QIODevice::WriteOnly)
+    if (!response.complete || response.status != 200 || !response.body.startsWith(KdbxSignature)
+        || QFileInfo(destination).isSymLink() || QFileInfo::exists(destination) || !output.open(QIODevice::WriteOnly)
         || output.write(response.body) != response.body.size() || !output.commit()) {
         error = message("The encrypted backup could not be downloaded.");
         return false;
