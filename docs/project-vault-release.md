@@ -6,13 +6,32 @@ Build the **vaultwerk** target from the repository root with the Windows KeePass
 
 Vaultwerk runs as a standalone Windows executable. KeePassXC and its notices are documented in [the baseline](project-vault-baseline.md).
 
+## What's new in this release
+
+- **Catalog schema 2.** This build reads schema 1 and schema 2 catalogs and always writes schema 2. The first save upgrades an existing catalog; every record stays listed. Older Vaultwerk builds refuse a schema 2 catalog rather than silently dropping its new fields, so do not open an upgraded vault with an older build. Old backups still restore.
+- **Three-pane layout.** Sidebar (240 px), item list (360 px) and inspector. The sidebar lists **Overview**; the **Vaults** types (All items, Logins, API keys, SSH & certs, Env bundles, Recovery codes, Secure notes); **Projects** and **Apps & Tools**, one entry per tag with its own count; and **Security** (Security audit, Key generator). Ctrl+K searches, Ctrl+L locks the vault.
+- **Overview** opens after unlock: health score, items needing attention, 2FA coverage, items per type, items due for rotation and recently changed items. It shows names and metadata only.
+- **Accounts and developer secrets.** An account is a login (email or username, password, HTTPS website, optional 2FA seed) and always uses the Standard tier. A developer secret has a type, a value, project and app tags (at least one), and optional service, environment, variable name and console URL. A JSON configuration or .env file can be pasted or imported and is stored as one encrypted block. A key used in several places is saved once and tagged.
+- **Rotation in days.** Set **Rotate every N days** (0 means no rotation, at most 3650). Saving or replacing a value records today's date; the next due date is that date plus N days. There are no date pickers.
+- **Security audit** shows the health score, findings to act on (rotation due, no 2FA) and one action per finding, using catalog metadata only. The one exception is **Run audit**: after you approve it with the catalog password (and the Authenticator code, if enrolled) it reads every Standard account password once, compares salted hashes in memory, wipes them and shows only the names of records that share a password.
+- **Key generator** makes passwords or passphrases. Nothing it generates is saved or logged; Copy uses the protected clipboard and the value is wiped when you leave the page or lock.
+- **Unlock page** follows the new design: a show/hide toggle for the master key (a shown key cannot be copied, cut or dragged and is hidden again when the vault opens or locks or the app loses focus), **Unlock vault**, **Restore from backup** and **Open sample vault**.
+
+### Bundled fonts
+
+The interface uses Space Grotesk 2.0.0 (headings), Geist 1.10.0 (text) and Geist Mono 1.10.0 (values). They are embedded in the executable from **src/projectvault/fonts/** and are licensed under the SIL Open Font License 1.1 (**OFL-SpaceGrotesk.txt**, **OFL-Geist.txt** in that folder; see its README for sources). **Package-Vaultwerk.ps1** copies both licence files and the README into the package's **fonts** folder. If a font cannot be loaded, Vaultwerk falls back to Segoe UI and Cascadia Mono.
+
+### Later: v2.0.0
+
+Windows Hello and security key unlock, passkeys and online leak checks are not in this release. Each needs its own design, and leak checks would send data off the PC. Until then the app shows no control, badge or number for them.
+
 ## Back up and restore
 
 Use **Settings → Backup & Restore** to save a dated encrypted **.vwbak** file, configure daily backups while the catalog is unlocked, or start a restore. A backup includes the catalog and committed credential files. Windows protects saved backup passwords and cloud connection credentials for the current account. Those saved credentials stay separate from the backup file. [Windows Data Protection API](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata)
 
 A backup also includes the shared vault that holds Standard credentials. Standard credentials open with the catalog password; Independent vault credentials each keep their own password. New items default to Standard; a new production SSH private key, encryption key or recovery codes item starts as Independent vault, which you can change before saving. Accounts are always Standard. Keep the backup recovery password, the catalog password used when the backup was made, and the passwords for Independent vault credentials accessible independently. If Authenticator is enrolled, keep its recovery code as well. Restoring an enrolled vault requires enrolling a fresh Authenticator key before credential access. Create a fresh backup after re-enrollment so the snapshot contains the new recovery verifier.
 
-On a replacement PC, choose **Restore from file** at first launch or open **Cloud backups** from Settings. Enter the backup recovery password and the original catalog password. You can assign a new catalog password during restore. Vaultwerk validates the files in a separate directory and keeps the previous vault files after activation. Do a restore drill with test credentials before relying on a backup.
+On a replacement PC, choose **Restore from backup** on the unlock page or open **Cloud backups** from Settings. Enter the backup recovery password and the original catalog password. You can assign a new catalog password during restore. Vaultwerk validates the files in a separate directory and keeps the previous vault files after activation. Do a restore drill with test credentials before relying on a backup.
 
 ## Cloud connections
 
