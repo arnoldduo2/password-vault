@@ -149,7 +149,7 @@ QWidget* pane(QWidget& parent, const QString& objectName)
 
 // Fills the add-credential dialog. tier: -1 keeps the default rule, 0 Standard, 1 Independent vault.
 void fillMetadata(const QString& name, int typeIndex, const QString& environmentName, int tier,
-                  const QString& projectName = QStringLiteral("New project"))
+                  const QString& projectName = QStringLiteral("New project"), const QString& variableName = {})
 {
     auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
     if (!dialog) {
@@ -177,6 +177,9 @@ void fillMetadata(const QString& name, int typeIndex, const QString& environment
     }
     if (tier >= 0) {
         tierBox->setCurrentIndex(tier);
+    }
+    if (!variableName.isEmpty()) {
+        dialog->findChild<QLineEdit*>(QStringLiteral("recordVariable"))->setText(variableName);
     }
     username->setText(QStringLiteral("synthetic-login@example.test"));
     notes->setPlainText(QStringLiteral("Synthetic note"));
@@ -287,8 +290,9 @@ void testInspectorLayouts()
     record.variable = QStringLiteral("SYNTHETIC_API_KEY");
     record.hasPayload = true;
     record.rotationDays = 90;
-    record.history = {today.addDays(-12).toString(Qt::ISODate), today.addDays(-102).toString(Qt::ISODate)};
-    record.rotated = record.history.first();
+    // `rotated` and the newest history entry differ: the header age and Next due both follow `rotated`.
+    record.history = {today.addDays(-30).toString(Qt::ISODate), today.addDays(-102).toString(Qt::ISODate)};
+    record.rotated = today.addDays(-12).toString(Qt::ISODate);
     pane.showRecord(record, {});
     QApplication::processEvents();
 
@@ -315,8 +319,54 @@ void testInspectorLayouts()
     pane.showRotationTab();
     QApplication::processEvents();
     const auto rows = labelTexts(pane, QStringLiteral("historyRow"));
-    if (rows != QStringList{dateText(today.addDays(-12)), dateText(today.addDays(-102))}) {
+    if (rows != QStringList{dateText(today.addDays(-30)), dateText(today.addDays(-102))}) {
         qFatal("Rotation history rows are wrong: %s", qPrintable(rows.join(QLatin1Char('|'))));
+    }
+
+    // Without `rotated`, the newest history entry drives both the age and Next due.
+    ProjectVault::CatalogRecord fallback = record;
+    fallback.rotated.clear();
+    fallback.rotationDays = 1;
+    fallback.history = {today.addDays(-1).toString(Qt::ISODate)};
+    pane.showRecord(fallback, {});
+    QApplication::processEvents();
+    if (!labelWithText(pane, QStringLiteral("Rotated 1 day ago"))
+        || !labelWithText(pane, QStringLiteral("Every day \u00B7 Next due %1").arg(dateText(today)))) {
+        qFatal("History fallback or the one-day policy text is wrong");
+    }
+    // A future rotation date is "scheduled", never "Rotated today".
+    ProjectVault::CatalogRecord future = record;
+    future.rotated = today.addDays(5).toString(Qt::ISODate);
+    pane.showRecord(future, {});
+    QApplication::processEvents();
+    if (!labelWithText(pane, QStringLiteral("Rotation scheduled")) || labelWithText(pane, QStringLiteral("Rotated today"))) {
+        qFatal("A future rotation date should read Rotation scheduled");
+    }
+    // Copy as .env needs a valid variable name and a single-value type.
+    for (const auto& bad : {QStringLiteral("HAS SPACE"), QStringLiteral("A=B"), QStringLiteral("X=1\nEVIL")}) {
+        ProjectVault::CatalogRecord invalid = record;
+        invalid.variable = bad;
+        pane.showRecord(invalid, {});
+        QApplication::processEvents();
+        if (findButton(pane, QStringLiteral("Copy as .env"))) {
+            qFatal("Copy as .env shown for an invalid variable name");
+        }
+    }
+    for (const auto* type : {"Env file", "Config (JSON)", "OTP seed"}) {
+        ProjectVault::CatalogRecord multi = record;
+        multi.type = QString::fromLatin1(type);
+        pane.showRecord(multi, {});
+        QApplication::processEvents();
+        if (findButton(pane, QStringLiteral("Copy as .env"))) {
+            qFatal("Copy as .env shown for %s", type);
+        }
+    }
+    // Emptying the pane clears the spec cards too.
+    pane.showEmpty();
+    for (auto* candidate : pane.findChildren<QLabel*>()) {
+        if (candidate->objectName() == QStringLiteral("specValue") && !candidate->text().isEmpty()) {
+            qFatal("showEmpty left spec card text behind");
+        }
     }
 
     // No interval, no variable, no history.
@@ -605,7 +655,10 @@ int main(int argc, char** argv)
         auto* recordTitle = sample.findChild<QLabel*>(QStringLiteral("recordTitle"));
         bool metadataLeft = false;
         for (auto* candidate : sample.findChildren<QLabel*>()) {
-            metadataLeft = metadataLeft || (candidate->objectName() == QStringLiteral("rotatedAge") && !candidate->text().isEmpty());
+            metadataLeft = metadataLeft
+                           || ((candidate->objectName() == QStringLiteral("rotatedAge")
+                                || candidate->objectName() == QStringLiteral("specValue"))
+                               && !candidate->text().isEmpty());
         }
         if (!recordTitle || !recordTitle->text().isEmpty() || metadataLeft) {
             qFatal("Locking the sample vault left record details in the inspector");
@@ -808,6 +861,79 @@ int main(int argc, char** argv)
     button(reopened, QStringLiteral("Hide"))->click();
     if (otpCode->isVisible() || !otpCode->text().isEmpty()) {
         qFatal("Hide left the one-time code visible");
+    }
+    // Copy as .env: same approval as Copy; denied publishes nothing, approved publishes exactly NAME=value.
+    {
+        QStringList published;
+        reopened.setClipboardPublisherForTest([&published](const QString& text) {
+            published.append(text);
+            return true;
+        });
+        auto* inspectorPane = reopened.findChild<ProjectVault::InspectorPane*>();
+        const auto answerApproval = [&](const QString& entered, bool accept) {
+            QTimer::singleShot(0, [entered, accept] {
+                auto* dialog = qobject_cast<QInputDialog*>(QApplication::activeModalWidget());
+                if (!dialog) {
+                    qFatal("Copy did not require fresh approval");
+                }
+                dialog->setTextValue(entered);
+                accept ? dialog->accept() : dialog->reject();
+            });
+        };
+        // OTP seed selected: .env falls back to copying the current code.
+        answerApproval(password, true);
+        QMetaObject::invokeMethod(inspectorPane, "copyEnvRequested");
+        if (published.size() != 1 || !QRegularExpression(QStringLiteral("^\\d{6}$")).match(published.first()).hasMatch()) {
+            qFatal("OTP record did not fall back to copying its code");
+        }
+        published.clear();
+
+        QTimer::singleShot(0, [&] { fillMetadata(QStringLiteral("Synthetic env record"), 0, {}, -1,
+                                                 QStringLiteral("New project"), QStringLiteral("SYNTH_ENV_KEY")); });
+        button(reopened, QStringLiteral("New secret"))->click();
+        QTimer::singleShot(0, [&] {
+            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            dialog->findChild<QLineEdit*>()->setText(password);
+            dialog->findChild<QPlainTextEdit*>()->setPlainText(QStringLiteral("dummy env value"));
+            dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
+        });
+        button(reopened, QStringLiteral("Store value"))->click();
+        answerApproval(credentialPassword, true);
+        QMetaObject::invokeMethod(inspectorPane, "copyEnvRequested");
+        answerApproval(password, false);
+        QMetaObject::invokeMethod(inspectorPane, "copyEnvRequested");
+        if (!published.isEmpty()) {
+            qFatal("A denied Copy as .env still published to the clipboard");
+        }
+        answerApproval(password, true);
+        QMetaObject::invokeMethod(inspectorPane, "copyEnvRequested");
+        if (published != QStringList{QStringLiteral("SYNTH_ENV_KEY='dummy env value'")}) {
+            qFatal("Approved Copy as .env published %s", qPrintable(published.join(QLatin1Char('|'))));
+        }
+        published.clear();
+
+        // An invalid variable name is refused before any approval prompt.
+        QTimer::singleShot(0, [&] { fillMetadata(QStringLiteral("Synthetic bad name"), 0, {}, -1,
+                                                 QStringLiteral("New project"), QStringLiteral("X=1 EVIL")); });
+        button(reopened, QStringLiteral("New secret"))->click();
+        QTimer::singleShot(0, [&] {
+            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            dialog->findChild<QLineEdit*>()->setText(password);
+            dialog->findChild<QPlainTextEdit*>()->setPlainText(QStringLiteral("dummy bad value"));
+            dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
+        });
+        button(reopened, QStringLiteral("Store value"))->click();
+        QTimer::singleShot(100, [] {
+            if (QApplication::activeModalWidget()) {
+                qFatal("Invalid variable name still reached the approval prompt");
+            }
+        });
+        QMetaObject::invokeMethod(inspectorPane, "copyEnvRequested");
+        QApplication::processEvents();
+        if (!published.isEmpty()) {
+            qFatal("Invalid variable name still published");
+        }
+        reopened.setClipboardPublisherForTest({});
     }
     credentials(reopened)->setCurrentRow(0);
     reveal(credentialPassword);

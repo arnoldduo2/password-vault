@@ -42,6 +42,8 @@
 #include <QHeaderView>
 #include <QKeySequence>
 #include <QLabel>
+#include <QRegularExpression>
+#include <QRegularExpressionValidator>
 #include <QInputDialog>
 #include <QLineEdit>
 #include <QLocale>
@@ -1755,15 +1757,31 @@ void ProjectVaultWidget::exportPayload()
     m_inspector->setStatus(written ? tr("Credential file exported.") : tr("Could not write the exported credential file."));
 }
 
+bool ProjectVaultWidget::publishSecret(const QString& text)
+{
+    return m_publishOverride ? m_publishOverride(text) : m_clipboard.publish(winId(), text);
+}
+
+void ProjectVaultWidget::setClipboardPublisherForTest(std::function<bool(const QString&)> publisher)
+{
+    m_publishOverride = std::move(publisher);
+}
+
 void ProjectVaultWidget::copyPayload(bool asEnv)
 {
 #ifdef VAULTWERK_ENABLE_PROTECTED_CLIPBOARD
     const auto index = selectedRecord();
     if (index < 0 || !m_store->isOpen() || !m_records[index].hasPayload || m_records[index].payloadFile
-        || QApplication::platformName() != QStringLiteral("windows")) {
+        || (!m_publishOverride && QApplication::platformName() != QStringLiteral("windows"))) {
         return;
     }
     const auto record = m_records[index];
+    const bool otpRecord = record.type == m_types[5];
+    // An invalid variable name (or an Env file / JSON type) cannot be a `NAME=value` line; a seed copies its code.
+    if (asEnv && !otpRecord && !canCopyAsEnv(record.variable, record.type)) {
+        m_inspector->setStatus(tr("Copy as .env needs a variable name of letters, digits and underscores."));
+        return;
+    }
     const auto key = approvePayload(record, SecretAction::Copy, tr("Approve copying credential"));
     if (!key) {
         return;
@@ -1784,14 +1802,14 @@ void ProjectVaultWidget::copyPayload(bool asEnv)
         value.reset();
     }
     // Copy as .env places `VARIABLE=value` (see envLine) through the same approval and clipboard path.
-    const bool envLineCopy = asEnv && !otp && value && !record.variable.isEmpty();
+    const bool envLineCopy = asEnv && !otp && value;
     QString line;
     if (envLineCopy) {
         line = envLine(record.variable, *value);
     }
-    const auto copied = otp ? !code.isEmpty() && m_clipboard.publish(winId(), code)
-                        : envLineCopy ? m_clipboard.publish(winId(), line)
-                                      : value && m_clipboard.publish(winId(), *value);
+    const auto copied = otp ? !code.isEmpty() && publishSecret(code)
+                        : envLineCopy ? publishSecret(line)
+                                      : value && publishSecret(*value);
     if (value) {
         value->fill(QChar());
     }
@@ -2297,6 +2315,8 @@ void ProjectVaultWidget::editMetadata(bool add)
     }
     username->setMaxLength(200);
     variable->setMaxLength(80);
+    variable->setObjectName(QStringLiteral("recordVariable"));
+    variable->setValidator(new QRegularExpressionValidator(QRegularExpression(QStringLiteral("[A-Za-z_][A-Za-z0-9_]*")), variable));
     console->setMaxLength(2048);
     variable->setPlaceholderText(QStringLiteral("EXAMPLE_API_KEY"));
     username->setPlaceholderText(tr("Login name or email"));

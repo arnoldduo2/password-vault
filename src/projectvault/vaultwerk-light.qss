@@ -62,7 +62,8 @@ QLabel#brand {
 
 QLabel#recordTitle {
     color: #181C1C;
-    font-size: 14pt;
+    font-family: "Space Grotesk", "Segoe UI", sans-serif;
+    font-size: 16pt;
     font-weight: 600;
 }
 
@@ -735,12 +736,6 @@ QWidget#pagePlaceholder {
 }
 
 /* ---- Inspector (Stitch "Main Vault" and "Key & Credential Inspector") ---- */
-
-QLabel#recordTitle {
-    font-family: "Space Grotesk", "Segoe UI", sans-serif;
-    font-size: 16pt;
-    font-weight: 600;
-}
 
 QFrame#inspectorHeader {
     background: transparent;

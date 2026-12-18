@@ -4,6 +4,7 @@
 
 #include "InspectorPane.h"
 
+#include "EnvLine.h"
 #include "ItemListPane.h"
 
 #include <QApplication>
@@ -98,10 +99,21 @@ QString formatDate(const QDate& date)
     return QLocale::c().toString(date, QStringLiteral("MMM d, yyyy"));
 }
 
-// "Rotated N days ago" from the newest history entry, else the `rotated` date; "Never rotated" with neither.
+// The last rotation date: `rotated`, else the newest history entry. The header age and the next due date both
+// derive from it, so they can never disagree.
+CatalogRecord withRotationDate(const CatalogRecord& record)
+{
+    CatalogRecord effective = record;
+    if (effective.rotated.isEmpty() && !effective.history.isEmpty()) {
+        effective.rotated = effective.history.first();
+    }
+    return effective;
+}
+
+// "Rotated N days ago", "Rotation scheduled" for a future date, or "Never rotated".
 QString rotatedAgeText(const CatalogRecord& record, const QDate& today)
 {
-    const auto source = !record.history.isEmpty() ? record.history.first() : record.rotated;
+    const auto source = withRotationDate(record).rotated;
     if (source.isEmpty()) {
         return QObject::tr("Never rotated");
     }
@@ -110,16 +122,19 @@ QString rotatedAgeText(const CatalogRecord& record, const QDate& today)
         return QObject::tr("Rotated %1").arg(source);
     }
     const auto days = date.daysTo(today);
-    if (days <= 0) {
+    if (days < 0) {
+        return QObject::tr("Rotation scheduled");
+    }
+    if (days == 0) {
         return QObject::tr("Rotated today");
     }
     return days == 1 ? QObject::tr("Rotated 1 day ago") : QObject::tr("Rotated %1 days ago").arg(days);
 }
 
-// "Every 90 days Â· Next due Jan 29, 2027", or "No rotation" when no interval is set.
+// "Every 90 days · Next due Jan 29, 2027", or "No rotation" when no interval is set.
 QString policyText(const CatalogRecord& record)
 {
-    const auto due = nextDue(record);
+    const auto due = nextDue(withRotationDate(record));
     const QString dot(QChar(0x00B7));
     if (record.rotationDays <= 0) {
         return due.isValid() ? QObject::tr("No rotation %1 Due %2").arg(dot, formatDate(due))
@@ -557,6 +572,9 @@ void InspectorPane::showEmpty()
     m_link->setText({});
     m_policy->clear();
     m_historyPolicy->clear();
+    m_specAlgorithm->clear();
+    m_specProtection->clear();
+    m_specFile->clear();
     fillChips({});
     fillHistory(CatalogRecord{}, {});
     m_notes->clear();
@@ -600,8 +618,8 @@ void InspectorPane::showRecord(const CatalogRecord& record, const QVector<Findin
 #endif
     m_copy->setVisible(canCopy);
     m_copyIcon->setVisible(canCopy);
-    // A one-time-code seed copies its current code, which is not a variable value.
-    m_copyEnv->setVisible(canCopy && !record.variable.isEmpty() && !isType(record, "OTP seed"));
+    // Only a valid variable name and a single-value type make a `NAME=value` line.
+    m_copyEnv->setVisible(canCopy && canCopyAsEnv(record.variable, record.type));
 
     // Fields card.
     const bool block = isBlockType(record);

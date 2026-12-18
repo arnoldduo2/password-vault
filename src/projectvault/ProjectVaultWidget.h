@@ -17,6 +17,7 @@
 #include <QUuid>
 #include <QVector>
 
+#include <functional>
 #include <memory>
 #include <optional>
 
@@ -41,6 +42,8 @@ class Sidebar;
 class ProjectVaultWidget final : public QMainWindow
 {
 public:
+    // Test seam: replaces the protected clipboard (and the Windows-only check) for Copy.
+    void setClipboardPublisherForTest(std::function<bool(const QString&)> publisher);
     explicit ProjectVaultWidget(const QString& catalogPath, const QString& storageRoot = {});
 
 private:
@@ -68,6 +71,7 @@ private:
     void requestSampleAction(bool reveal);
     void revealPayload();
     void copyPayload(bool asEnv = false);
+    bool publishSecret(const QString& text);
     void storePayload(bool importFile);
     void storeSharedPayload(bool importFile);
     std::optional<QString> readTextValue(const CatalogRecord& record, const QSharedPointer<CompositeKey>& key) const;
@@ -128,6 +132,7 @@ private:
     QDir m_payloadDirectory;
     AccessController m_access;
     ProtectedClipboard m_clipboard;
+    std::function<bool(const QString&)> m_publishOverride;
     QVector<CatalogRecord> m_records;
     QVector<OtpCode> m_otpCodes;
     NavSelection m_selection;
