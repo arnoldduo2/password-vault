@@ -41,6 +41,9 @@ int main()
     // $ and a leading backtick are never bare (compose would interpolate them).
     expect(N, QStringLiteral("pa$$word"), QStringLiteral("A='pa$$word'"));
     expect(N, QStringLiteral("`cmd`"), QStringLiteral("A='`cmd`'"));
+    // Documented behaviour: a backslash or ${...} is single-quoted verbatim (compose keeps it literal).
+    expect(N, QStringLiteral("C:\\x"), QStringLiteral("A='C:\\x'"));
+    expect(N, QStringLiteral("${HOME}"), QStringLiteral("A='${HOME}'"));
     // A single quote forces double quotes with \ " $ ` newline and CR escaped.
     expect(N, QStringLiteral("it's"), QStringLiteral("A=\"it's\""));
     expect(N, QStringLiteral("it's \"x\""), QStringLiteral("A=\"it's \\\"x\\\"\""));

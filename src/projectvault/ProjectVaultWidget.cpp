@@ -1762,11 +1762,6 @@ bool ProjectVaultWidget::publishSecret(const QString& text)
     return m_publishOverride ? m_publishOverride(text) : m_clipboard.publish(winId(), text);
 }
 
-void ProjectVaultWidget::setClipboardPublisherForTest(std::function<bool(const QString&)> publisher)
-{
-    m_publishOverride = std::move(publisher);
-}
-
 void ProjectVaultWidget::copyPayload(bool asEnv)
 {
 #ifdef VAULTWERK_ENABLE_PROTECTED_CLIPBOARD

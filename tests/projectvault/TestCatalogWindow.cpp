@@ -36,6 +36,19 @@
 #include <algorithm>
 #include <functional>
 
+namespace ProjectVault
+{
+// Friend of ProjectVaultWidget: lets the test replace the protected clipboard.
+class ProjectVaultWidgetTestAccess
+{
+public:
+    static void setPublisher(ProjectVaultWidget& widget, std::function<bool(const QString&)> publisher)
+    {
+        widget.m_publishOverride = std::move(publisher);
+    }
+};
+} // namespace ProjectVault
+
 namespace
 {
 // A visible button whose text or accessible name (icon-only buttons) matches, or nullptr.
@@ -865,7 +878,7 @@ int main(int argc, char** argv)
     // Copy as .env: same approval as Copy; denied publishes nothing, approved publishes exactly NAME=value.
     {
         QStringList published;
-        reopened.setClipboardPublisherForTest([&published](const QString& text) {
+        ProjectVault::ProjectVaultWidgetTestAccess::setPublisher(reopened, [&published](const QString& text) {
             published.append(text);
             return true;
         });
@@ -923,17 +936,22 @@ int main(int argc, char** argv)
             dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
         });
         button(reopened, QStringLiteral("Store value"))->click();
-        QTimer::singleShot(100, [] {
+        // A watchdog that is stopped before it can fire during any later dialog.
+        QTimer watchdog;
+        watchdog.setSingleShot(true);
+        QObject::connect(&watchdog, &QTimer::timeout, [] {
             if (QApplication::activeModalWidget()) {
                 qFatal("Invalid variable name still reached the approval prompt");
             }
         });
+        watchdog.start(100);
         QMetaObject::invokeMethod(inspectorPane, "copyEnvRequested");
         QApplication::processEvents();
+        watchdog.stop();
         if (!published.isEmpty()) {
             qFatal("Invalid variable name still published");
         }
-        reopened.setClipboardPublisherForTest({});
+        ProjectVault::ProjectVaultWidgetTestAccess::setPublisher(reopened, {});
     }
     credentials(reopened)->setCurrentRow(0);
     reveal(credentialPassword);

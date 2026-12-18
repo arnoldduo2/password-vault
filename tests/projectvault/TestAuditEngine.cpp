@@ -85,6 +85,14 @@ int main()
         require(nextDue(secret(QStringLiteral("d"), 30, QStringLiteral("not a date"), isoDaysFromToday(7)))
                     == Today.addDays(7),
                 "invalid rotated falls back to legacy due");
+        {
+            // No `rotated`: the newest history entry is the rotation date, as in the inspector header.
+            auto record = secret(QStringLiteral("e"), 30, QString());
+            record.history = {isoDaysFromToday(-4), isoDaysFromToday(-60)};
+            require(nextDue(record) == Today.addDays(26), "history.first() used when rotated is empty");
+            record.rotated = isoDaysFromToday(-10);
+            require(nextDue(record) == Today.addDays(20), "rotated wins over history");
+        }
     }
 
     // Due today is overdue with zero days past due.

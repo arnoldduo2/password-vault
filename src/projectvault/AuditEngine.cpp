@@ -30,7 +30,11 @@ bool isOtpSeed(const CatalogRecord& record)
 QDate nextDue(const CatalogRecord& record)
 {
     if (record.rotationDays > 0) {
-        const QDate rotated = isoDate(record.rotated);
+        // Same fallback as the inspector header: `rotated`, else the newest history entry.
+        QDate rotated = isoDate(record.rotated);
+        if (!rotated.isValid() && !record.history.isEmpty()) {
+            rotated = isoDate(record.history.first());
+        }
         if (rotated.isValid()) {
             return rotated.addDays(record.rotationDays);
         }

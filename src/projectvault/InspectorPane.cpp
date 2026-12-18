@@ -131,7 +131,7 @@ QString rotatedAgeText(const CatalogRecord& record, const QDate& today)
     return days == 1 ? QObject::tr("Rotated 1 day ago") : QObject::tr("Rotated %1 days ago").arg(days);
 }
 
-// "Every 90 days · Next due Jan 29, 2027", or "No rotation" when no interval is set.
+// "Every 90 days - Next due Jan 29, 2027", or "No rotation" when no interval is set.
 QString policyText(const CatalogRecord& record)
 {
     const auto due = nextDue(withRotationDate(record));

@@ -42,11 +42,10 @@ class Sidebar;
 class ProjectVaultWidget final : public QMainWindow
 {
 public:
-    // Test seam: replaces the protected clipboard (and the Windows-only check) for Copy.
-    void setClipboardPublisherForTest(std::function<bool(const QString&)> publisher);
     explicit ProjectVaultWidget(const QString& catalogPath, const QString& storageRoot = {});
 
 private:
+    friend class ProjectVaultWidgetTestAccess; // tests replace m_publishOverride; production never sets it
     void closeEvent(QCloseEvent* event) override;
     void changeEvent(QEvent* event) override;
     bool eventFilter(QObject* object, QEvent* event) override;
