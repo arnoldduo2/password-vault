@@ -68,6 +68,13 @@ QLabel* sectionLabel(const QString& text)
     return widget;
 }
 
+// Button text treats '&' as a mnemonic marker; show it literally ("SSH & certs", "Apps & Tools").
+QString buttonText(const QString& text)
+{
+    auto escaped = text;
+    return escaped.replace(QLatin1Char('&'), QStringLiteral("&&"));
+}
+
 // A right-aligned count inside a nav button. The button keeps its own text and icon on the left.
 QLabel* attachCount(QPushButton* button, const QString& role)
 {
@@ -155,7 +162,7 @@ Sidebar::Sidebar(QWidget* parent)
     const auto addTagSection = [this, nav](const QString& title, QPushButton*& header, QLabel*& count,
                                            QWidget*& container, QVBoxLayout*& layout, bool projects) {
         nav->addSpacing(12);
-        header = new QPushButton(title);
+        header = new QPushButton(buttonText(title));
         header->setObjectName(QStringLiteral("navSection"));
         header->setToolTip(title);
         header->setAccessibleName(projects ? tr("Toggle projects list") : tr("Toggle apps and tools list"));
@@ -258,7 +265,7 @@ Sidebar::Entry Sidebar::makeEntry(const QString& text, NavIcon icon, const NavSe
     entry.text = text;
     entry.icon = icon;
     entry.selection = selection;
-    entry.button = new QPushButton(text);
+    entry.button = new QPushButton(buttonText(text));
     entry.button->setObjectName(subItem ? QStringLiteral("navSubItem") : QStringLiteral("navItem"));
     entry.button->setCheckable(true);
     entry.button->setToolTip(text);
@@ -410,7 +417,7 @@ void Sidebar::refreshTexts()
         label->setVisible(expanded);
     }
     for (auto& entry : m_entries) {
-        entry.button->setText(expanded ? entry.text : QString());
+        entry.button->setText(expanded ? buttonText(entry.text) : QString());
         const bool pageEntry = entry.selection.page != Page::List;
         if (entry.count == m_auditBadge) {
             entry.count->setVisible(expanded && m_auditBadge->property("active").toBool());
@@ -421,7 +428,7 @@ void Sidebar::refreshTexts()
     m_projectsHeader->setVisible(!m_projectEntries.isEmpty());
     m_appsHeader->setVisible(!m_appEntries.isEmpty());
     m_projectsHeader->setText(expanded ? tr("Projects") : QString());
-    m_appsHeader->setText(expanded ? tr("Apps & Tools") : QString());
+    m_appsHeader->setText(expanded ? buttonText(tr("Apps & Tools")) : QString());
     m_projectsCount->setVisible(expanded);
     m_appsCount->setVisible(expanded);
     m_projectsContainer->setVisible(expanded && m_projectsExpanded && !m_projectEntries.isEmpty());
