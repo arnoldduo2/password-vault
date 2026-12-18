@@ -25,6 +25,7 @@
 #include <QMap>
 #include <QTemporaryDir>
 
+#include <algorithm>
 #include <cstdlib>
 
 namespace
@@ -36,11 +37,18 @@ void require(bool condition, const char* context)
         std::exit(1);
     }
 }
-// Writes a schema-1 catalog (project/rotated/due as flat custom data), as older builds did.
-void writeSchema1(const QString& path, const QString& password, const QVector<QMap<QString, QString>>& entries)
+// Writes a catalog fixture with flat custom data per entry; schema 1 is what older builds wrote.
+void writeFixture(const QString& path,
+                  const QString& password,
+                  const QVector<QMap<QString, QString>>& entries,
+                  const QString& schema = QStringLiteral("1"),
+                  const QMap<QString, QString>& metadata = {})
 {
     Database db;
-    db.metadata()->customData()->set(QStringLiteral("Vaultwerk.Catalog.Schema"), QStringLiteral("1"));
+    db.metadata()->customData()->set(QStringLiteral("Vaultwerk.Catalog.Schema"), schema);
+    for (auto it = metadata.cbegin(); it != metadata.cend(); ++it) {
+        db.metadata()->customData()->set(it.key(), it.value());
+    }
     db.rootGroup()->setAutoTypeEnabled(Group::Disable);
     auto key = QSharedPointer<CompositeKey>::create();
     key->addKey(QSharedPointer<PasswordKey>::create(password));
@@ -451,7 +459,7 @@ int main(int argc, char** argv)
         require(schemaRoot.isValid(), "schema fixture directory");
         const auto schemaPath = schemaRoot.filePath(QStringLiteral("catalog.kdbx"));
         const auto schemaPassword = QStringLiteral("dummy-schema-password");
-        writeSchema1(schemaPath,
+        writeFixture(schemaPath,
                      schemaPassword,
                      {{{QStringLiteral("Title"), QStringLiteral("Legacy key")},
                        {QStringLiteral("Project"), QStringLiteral("Website")},
@@ -507,6 +515,113 @@ int main(int argc, char** argv)
                     "schema2IsWritten");
         }
 
+
+        // Schema-1 fixture with a blank project, an imported-file record and a shared-payload record.
+        {
+            const auto fileId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            const auto digest = QString::fromLatin1(QCryptographicHash::hash("x", QCryptographicHash::Sha256).toHex());
+            const auto generation = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            const auto sharedDigest = QString::fromLatin1(QCryptographicHash::hash("y", QCryptographicHash::Sha256).toHex());
+            const auto mixedPath = schemaRoot.filePath(QStringLiteral("mixed.kdbx"));
+            const QMap<QString, QString> base{{QStringLiteral("Service"), QStringLiteral("Example")},
+                                              {QStringLiteral("Environment"), QStringLiteral("Production")},
+                                              {QStringLiteral("Type"), QStringLiteral("SSH private key")},
+                                              {QStringLiteral("Project"), QStringLiteral("Website")}};
+            auto fileRecord = base;
+            fileRecord.insert(QStringLiteral("Title"), QStringLiteral("Imported file"));
+            fileRecord.insert(QStringLiteral("Vaultwerk.Payload"), QStringLiteral("file"));
+            fileRecord.insert(QStringLiteral("Vaultwerk.PayloadId"), fileId);
+            fileRecord.insert(QStringLiteral("Vaultwerk.PayloadSha256"), digest);
+            auto sharedRecord = base;
+            sharedRecord.insert(QStringLiteral("Title"), QStringLiteral("Shared value"));
+            sharedRecord.insert(QStringLiteral("Vaultwerk.Payload"), QStringLiteral("1"));
+            sharedRecord.insert(QStringLiteral("Vaultwerk.PayloadStore"), QStringLiteral("shared"));
+            auto blankProject = base;
+            blankProject.insert(QStringLiteral("Title"), QStringLiteral("Blank project"));
+            blankProject.insert(QStringLiteral("Project"), QStringLiteral("   "));
+            auto hugeInterval = base;
+            hugeInterval.insert(QStringLiteral("Title"), QStringLiteral("Huge interval"));
+            hugeInterval.insert(QStringLiteral("Rotated"), QStringLiteral("2000-01-01"));
+            hugeInterval.insert(QStringLiteral("RotationDue"), QStringLiteral("2026-01-01"));
+            writeFixture(mixedPath,
+                         schemaPassword,
+                         {fileRecord, sharedRecord, blankProject, hugeInterval},
+                         QStringLiteral("1"),
+                         {{QStringLiteral("Vaultwerk.SharedVault"), generation},
+                          {QStringLiteral("Vaultwerk.SharedVaultSha256"), sharedDigest}});
+            ProjectVault::CatalogStore mixed(mixedPath);
+            require(mixed.open(schemaPassword, false, error) && mixed.records().size() == 4, "mixed schema 1 loads");
+            const auto& file = mixed.records()[0];
+            require(file.hasPayload && file.payloadFile && !file.payloadShared && file.payloadId == QUuid(fileId)
+                        && file.payloadDigest.toHex() == digest.toLatin1(),
+                    "schema 1 imported-file record loads intact");
+            require(mixed.records()[1].hasPayload && mixed.records()[1].payloadShared, "schema 1 shared record loads intact");
+            require(mixed.records()[2].projects == QStringList{QStringLiteral("Unsorted")}, "blank schema 1 project becomes Unsorted");
+            require(mixed.records()[3].rotationDays == 0 && mixed.records()[3].due == QStringLiteral("2026-01-01"),
+                    "out-of-range derived rotation keeps the legacy due date");
+            // Save every record so the migration is persisted, then confirm payload references survived.
+            for (auto record : QVector<ProjectVault::CatalogRecord>(mixed.records())) {
+                require(mixed.saveRecord(record, error), "re-save migrated record");
+            }
+            mixed.close();
+            require(mixed.open(schemaPassword, false, error), "reopen re-saved catalog");
+            require(mixed.records()[0].payloadFile && mixed.records()[0].payloadId == QUuid(fileId)
+                        && mixed.records()[0].payloadDigest.toHex() == digest.toLatin1()
+                        && mixed.records()[1].payloadShared && mixed.sharedVault().generation == QUuid(generation),
+                    "payload references survive migration re-save");
+            mixed.close();
+        }
+
+        // (e) A schema-1 catalog can be backed up and restored.
+        {
+            const auto legacyPath = schemaRoot.filePath(QStringLiteral("legacy.kdbx"));
+            writeFixture(legacyPath,
+                         schemaPassword,
+                         {{{QStringLiteral("Title"), QStringLiteral("Old key")},
+                           {QStringLiteral("Project"), QStringLiteral("Website")},
+                           {QStringLiteral("Type"), QStringLiteral("API key")},
+                           {QStringLiteral("Service"), QStringLiteral("Example")},
+                           {QStringLiteral("Environment"), QStringLiteral("Production")}}});
+            ProjectVault::CatalogStore legacy(legacyPath);
+            require(legacy.open(schemaPassword, false, error), "open schema 1 for backup");
+            const auto legacyBackup = schemaRoot.filePath(QStringLiteral("legacy.vwbak"));
+            require(ProjectVault::BackupService::save(legacyBackup, QStringLiteral("dummy-legacy-recovery"), legacy,
+                                                      legacy.payloadDirectory(), error),
+                    "back up schema 1 catalog");
+            const QDir legacyRoot(schemaRoot.filePath(QStringLiteral("legacy-restore")));
+            auto restoredLegacy = ProjectVault::BackupService::prepare(
+                legacyRoot, legacyBackup, QStringLiteral("dummy-legacy-recovery"), schemaPassword, {}, error);
+            require(restoredLegacy && restoredLegacy->activate(legacyRoot, error), "restore schema 1 backup");
+            ProjectVault::CatalogStore restoredStore(ProjectVault::BackupService::activeCatalog(legacyRoot, error));
+            require(restoredStore.open(schemaPassword, false, error)
+                        && restoredStore.records().first().projects == QStringList{QStringLiteral("Website")},
+                    "restored schema 1 catalog migrates");
+            legacy.close();
+        }
+
+        // Schema 2 with out-of-range stored intervals: silently clamped on load.
+        {
+            const auto clampPath = schemaRoot.filePath(QStringLiteral("clamp.kdbx"));
+            const auto entryFor = [](const QString& title, const QString& days) {
+                return QMap<QString, QString>{{QStringLiteral("Title"), title},
+                                              {QStringLiteral("Type"), QStringLiteral("API key")},
+                                              {QStringLiteral("ProjectTags"), QStringLiteral("[\"Website\"]")},
+                                              {QStringLiteral("RotationDays"), days}};
+            };
+            writeFixture(clampPath,
+                         schemaPassword,
+                         {entryFor(QStringLiteral("Huge"), QStringLiteral("999999")),
+                          entryFor(QStringLiteral("Junk"), QStringLiteral("abc")),
+                          entryFor(QStringLiteral("Negative"), QStringLiteral("-5"))},
+                         QStringLiteral("2"));
+            ProjectVault::CatalogStore clamp(clampPath);
+            require(clamp.open(schemaPassword, false, error) && clamp.records().size() == 3, "open schema 2 fixture");
+            require(clamp.records()[0].rotationDays == 3650 && clamp.records()[1].rotationDays == 0
+                        && clamp.records()[2].rotationDays == 0,
+                    "stored rotation days are clamped on load");
+            clamp.close();
+        }
+
         ProjectVault::CatalogStore fresh(schemaRoot.filePath(QStringLiteral("fresh.kdbx")));
         require(fresh.open(schemaPassword, true, error), "create schema 2 catalog");
         ProjectVault::CatalogRecord untagged;
@@ -550,6 +665,37 @@ int main(int argc, char** argv)
                 "tagsAndHistoryRoundTrip");
         require(ProjectVault::searchCatalog(fresh.records(), QString(), {QStringLiteral("mobile"), {}, {}, {}}).size() == 1,
                 "tag filter matches any project tag");
+
+        // App-only secret round-trips; the same name as project and app tag stays separate; removing the last tag is refused.
+        {
+            ProjectVault::CatalogRecord appOnly;
+            appOnly.name = QStringLiteral("App only");
+            appOnly.type = QStringLiteral("API key");
+            appOnly.apps = {QStringLiteral("Stripe")};
+            require(fresh.saveRecord(appOnly, error), "app-only secret saves");
+            ProjectVault::CatalogRecord projectNamed;
+            projectNamed.name = QStringLiteral("Project named Stripe");
+            projectNamed.type = QStringLiteral("API key");
+            projectNamed.projects = {QStringLiteral("Stripe")};
+            require(fresh.saveRecord(projectNamed, error), "project tag named like an app");
+            fresh.close();
+            require(fresh.open(schemaPassword, false, error), "reopen with app-only secret");
+            QVector<ProjectVault::CatalogRecord> reread = fresh.records();
+            const auto appIt = std::find_if(reread.cbegin(), reread.cend(), [&appOnly](const ProjectVault::CatalogRecord& r) {
+                return r.id == appOnly.id;
+            });
+            require(appIt != reread.cend() && appIt->apps == appOnly.apps && appIt->projects.isEmpty(), "app-only round trip");
+            const auto byTag = ProjectVault::searchCatalog(fresh.records(), QString(), {QStringLiteral("Stripe"), {}, {}, {}});
+            require(byTag.size() == 1 && fresh.records()[byTag.first()].id == projectNamed.id,
+                    "project tag filter ignores an app tag of the same name");
+            auto stripped = fresh.records()[byTag.first()];
+            stripped.projects.clear();
+            require(!fresh.saveRecord(stripped, error), "removing the last tag is refused");
+            require(fresh.records()[byTag.first()].projects == QStringList{QStringLiteral("Stripe")},
+                    "refused edit leaves the stored record unchanged");
+            fresh.close();
+            require(fresh.open(schemaPassword, false, error) && fresh.records().size() == 4, "refused edit not persisted");
+        }
     }
     return 0;
 }

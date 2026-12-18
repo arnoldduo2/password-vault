@@ -125,7 +125,7 @@ void normalize(CatalogRecord& record)
 bool validRecord(const CatalogRecord& record)
 {
     return !record.name.trimmed().isEmpty() && !record.type.isEmpty()
-           && (record.isAccount || !record.projects.isEmpty())
+           && (record.isAccount || !record.projects.isEmpty() || !record.apps.isEmpty())
            && (record.consoleUrl.isEmpty() || validConsoleUrl(record.consoleUrl));
 }
 } // namespace
@@ -158,7 +158,14 @@ QVector<int> searchCatalog(const QVector<CatalogRecord>& records, const QString&
             continue;
         }
         const QStringList searchable{
-            record.name, record.projects.join(QLatin1Char(' ')), record.apps.join(QLatin1Char(' ')), record.service, record.environment, record.variable, record.account, record.type,
+            record.name,
+            record.projects.join(QLatin1Char(' ')),
+            record.apps.join(QLatin1Char(' ')),
+            record.service,
+            record.environment,
+            record.variable,
+            record.account,
+            record.type,
             record.username};
         if (term.isEmpty() || std::any_of(searchable.cbegin(), searchable.cend(), [&term](const QString& field) {
                 return field.contains(term, Qt::CaseInsensitive);
@@ -291,14 +298,16 @@ bool CatalogStore::open(const QString& password, bool create, QString& error)
         if (schema == LegacySchemaValue) {
             // Schema 1: one project, a rotated date plus a due date, no account concept. Persisted on the next save.
             const auto project = entry->customData()->value(LegacyProjectKey).trimmed();
-            if (!project.isEmpty()) {
-                record.projects = {project};
-            }
             record.isAccount = record.type == QStringLiteral("Password") && !record.username.isEmpty()
                                && record.variable.isEmpty();
+            if (!project.isEmpty()) {
+                record.projects = {project};
+            } else if (!record.isAccount) {
+                record.projects = {QStringLiteral("Unsorted")};
+            }
             const auto rotated = QDate::fromString(record.rotated, Qt::ISODate);
             const auto due = QDate::fromString(record.due, Qt::ISODate);
-            if (rotated.isValid() && due.isValid() && rotated.daysTo(due) > 0) {
+            if (rotated.isValid() && due.isValid() && rotated.daysTo(due) > 0 && rotated.daysTo(due) <= MaxRotationDays) {
                 record.rotationDays = static_cast<int>(rotated.daysTo(due));
                 record.due.clear();
             }
