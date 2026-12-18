@@ -3,6 +3,7 @@
  */
 
 #include "projectvault/AuditEngine.h"
+#include "projectvault/AuditPage.h"
 #include "projectvault/InspectorPane.h"
 #include "projectvault/Navigation.h"
 #include "projectvault/OverviewPage.h"
@@ -489,6 +490,252 @@ bool anyLabelContains(QWidget& page, const QString& text)
         }
     }
     return false;
+}
+
+// ---- Security audit page ----
+
+struct AuditRow
+{
+    QString kind;
+    QString name;
+    QString detail;
+    QString action;
+};
+
+QVector<AuditRow> auditRows(QWidget& page)
+{
+    QVector<QFrame*> frames;
+    for (auto* frame : page.findChildren<QFrame*>(QStringLiteral("auditRow"))) {
+        if (frame->isVisible()) {
+            frames.append(frame);
+        }
+    }
+    std::sort(frames.begin(), frames.end(), [](QFrame* a, QFrame* b) {
+        return a->mapTo(a->window(), QPoint()).y() < b->mapTo(b->window(), QPoint()).y();
+    });
+    QVector<AuditRow> rows;
+    for (auto* frame : frames) {
+        rows.append({frame->property("kind").toString(),
+                     frame->findChild<QPushButton*>(QStringLiteral("auditRowName"))->accessibleName(),
+                     frame->findChild<QLabel*>(QStringLiteral("auditRowDetail"))->accessibleName(),
+                     frame->findChild<QPushButton*>(QStringLiteral("auditAction"))->text()});
+    }
+    return rows;
+}
+
+QPushButton* auditTab(QWidget& page, const QString& name)
+{
+    for (auto* tab : page.findChildren<QPushButton*>(QStringLiteral("auditTab"))) {
+        if (tab->isVisible() && tab->accessibleName() == name) {
+            return tab;
+        }
+    }
+    qFatal("Audit tab missing: %s", qPrintable(name));
+    return nullptr;
+}
+
+// The visible row control ("auditRowName" or "auditAction") of the named record and finding kind.
+QPushButton* auditRowControl(QWidget& page, const QString& name, const QString& kind, const char* control)
+{
+    for (auto* frame : page.findChildren<QFrame*>(QStringLiteral("auditRow"))) {
+        if (frame->isVisible() && frame->property("kind").toString() == kind
+            && frame->findChild<QPushButton*>(QStringLiteral("auditRowName"))->accessibleName() == name) {
+            return frame->findChild<QPushButton*>(QString::fromLatin1(control));
+        }
+    }
+    qFatal("Audit row missing: %s (%s)", qPrintable(name), qPrintable(kind));
+    return nullptr;
+}
+
+// Every text a user or assistive technology can reach in the widget tree.
+bool widgetTreeContains(QWidget& root, const QString& text)
+{
+    for (auto* widget : root.findChildren<QWidget*>()) {
+        QStringList texts{widget->accessibleName(), widget->accessibleDescription(), widget->toolTip()};
+        if (auto* label = qobject_cast<QLabel*>(widget)) {
+            texts.append(label->text());
+        } else if (auto* pushButton = qobject_cast<QPushButton*>(widget)) {
+            texts.append(pushButton->text());
+        } else if (auto* edit = qobject_cast<QLineEdit*>(widget)) {
+            texts.append(edit->text());
+        } else if (auto* plain = qobject_cast<QPlainTextEdit*>(widget)) {
+            texts.append(plain->toPlainText());
+        }
+        for (const auto& candidate : texts) {
+            if (candidate.contains(text)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void testAuditPage()
+{
+    using ProjectVault::AuditPage;
+    using ProjectVault::CatalogRecord;
+    using ProjectVault::FindingKind;
+    const auto today = QDate::currentDate();
+    const auto secret = [&today](const QString& name, int interval, int rotatedAgo) {
+        CatalogRecord record;
+        record.id = QUuid::createUuid();
+        record.name = name;
+        record.type = QStringLiteral("API key");
+        record.projects = {QStringLiteral("Audit project")};
+        record.rotationDays = interval;
+        record.rotated = today.addDays(-rotatedAgo).toString(Qt::ISODate);
+        return record;
+    };
+    const auto account = [](const QString& name) {
+        CatalogRecord record;
+        record.id = QUuid::createUuid();
+        record.name = name;
+        record.type = QStringLiteral("Password");
+        record.isAccount = true;
+        record.hasPayload = true;
+        record.payloadShared = true;
+        return record;
+    };
+    const auto overdue = secret(QStringLiteral("Overdue key"), 30, 40);
+    const auto soon = secret(QStringLiteral("Soon key"), 30, 25);
+    const auto clean = secret(QStringLiteral("Clean key"), 0, 1);
+    const auto alpha = account(QStringLiteral("Account alpha"));
+    const auto beta = account(QStringLiteral("Account beta"));
+    const QVector<CatalogRecord> records{overdue, soon, clean, alpha, beta};
+    const auto unchecked = ProjectVault::auditRecords(records, today);
+    const auto checked = ProjectVault::auditRecords(records, today, {{alpha.id, beta.id}});
+
+    AuditPage page;
+    page.resize(1100, 900);
+    page.show();
+    QApplication::processEvents();
+    if (!page.findChildren<QDateEdit*>().isEmpty()) {
+        qFatal("The audit page contains a date picker");
+    }
+
+    // Before a run: "Run audit to check", no Reused count, and the Reused tab explains why it is empty.
+    page.refresh(records, unchecked, false);
+    QApplication::processEvents();
+    if (overviewCardValue(page, QStringLiteral("Reused passwords")) != QStringLiteral("Run audit to check")
+        || auditTab(page, QStringLiteral("Reused passwords"))->property("count").toInt() != -1
+        || overviewCardValue(page, QStringLiteral("Health score"))
+               != QStringLiteral("%1%").arg(ProjectVault::healthScore(records, unchecked))) {
+        qFatal("Audit page before a run: wrong cards or tab count");
+    }
+    auditTab(page, QStringLiteral("Reused passwords"))->click();
+    QApplication::processEvents();
+    if (!auditRows(page).isEmpty() || !anyLabelContains(page, QStringLiteral("Run audit to compare"))) {
+        qFatal("Unchecked Reused tab should be empty and say Run audit");
+    }
+
+    // After a run: tab counts match the engine; each tab lists only its kinds.
+    page.setTab(AuditPage::Tab::All);
+    page.refresh(records, checked, true);
+    QApplication::processEvents();
+    const auto count = [&checked](std::initializer_list<FindingKind> kinds) {
+        return static_cast<int>(std::count_if(checked.cbegin(), checked.cend(), [kinds](const ProjectVault::Finding& f) {
+            return std::find(kinds.begin(), kinds.end(), f.kind) != kinds.end();
+        }));
+    };
+    const QVector<std::pair<QString, int>> expectedTabs{
+        {QStringLiteral("All"), static_cast<int>(checked.size())},
+        {QStringLiteral("Rotation"), count({FindingKind::RotationOverdue, FindingKind::RotationSoon})},
+        {QStringLiteral("Reused passwords"), count({FindingKind::Reused})},
+        {QStringLiteral("No 2FA"), count({FindingKind::NoTwoFactor})}};
+    for (const auto& [name, expected] : expectedTabs) {
+        auto* tab = auditTab(page, name);
+        if (tab->property("count").toInt() != expected || tab->text() != QStringLiteral("%1 (%2)").arg(name).arg(expected)) {
+            qFatal("Tab %s shows %s, engine says %d", qPrintable(name), qPrintable(tab->text()), expected);
+        }
+        tab->click();
+        QApplication::processEvents();
+        const auto rows = auditRows(page);
+        if (rows.size() != expected) {
+            qFatal("Tab %s lists %d rows, expected %d", qPrintable(name), int(rows.size()), expected);
+        }
+        for (const auto& row : rows) {
+            const bool fits = name == QStringLiteral("All")
+                              || (name == QStringLiteral("Rotation") && (row.kind == QStringLiteral("overdue") || row.kind == QStringLiteral("soon")))
+                              || (name == QStringLiteral("Reused passwords") && row.kind == QStringLiteral("reused"))
+                              || (name == QStringLiteral("No 2FA") && row.kind == QStringLiteral("noTwoFactor"));
+            if (!fits) {
+                qFatal("Tab %s lists a %s finding", qPrintable(name), qPrintable(row.kind));
+            }
+        }
+    }
+    if (expectedTabs[0].second != 6 || overviewCardValue(page, QStringLiteral("Reused passwords")) != QStringLiteral("2")
+        || overviewCardDetail(page, QStringLiteral("Reused passwords")) != QStringLiteral("2 accounts share a password")
+        || overviewCardValue(page, QStringLiteral("Needs attention")) != QStringLiteral("4")
+        || overviewCardDetail(page, QStringLiteral("Needs attention")) != QStringLiteral("Findings across 4 items")
+        || overviewCardValue(page, QStringLiteral("Health score")) != QStringLiteral("20%")) {
+        qFatal("Audit cards after a run do not match the engine");
+    }
+
+    // Rows: what is wrong, and one action per kind; most urgent first.
+    auditTab(page, QStringLiteral("All"))->click();
+    QApplication::processEvents();
+    const auto rows = auditRows(page);
+    const QVector<AuditRow> expectedRows{
+        {QStringLiteral("overdue"), overdue.name, QStringLiteral("Overdue by 10 days"), QStringLiteral("Rotate key")},
+        {QStringLiteral("reused"), alpha.name, QStringLiteral("Same password as Account beta"), QStringLiteral("Generate unique")},
+        {QStringLiteral("reused"), beta.name, QStringLiteral("Same password as Account alpha"), QStringLiteral("Generate unique")},
+        {QStringLiteral("noTwoFactor"), alpha.name, QStringLiteral("No 2FA"), QStringLiteral("Add 2FA")},
+        {QStringLiteral("noTwoFactor"), beta.name, QStringLiteral("No 2FA"), QStringLiteral("Add 2FA")},
+        {QStringLiteral("soon"), soon.name, QStringLiteral("Due in 5 days"), QStringLiteral("Rotate key")}};
+    for (int i = 0; i < expectedRows.size(); ++i) {
+        const auto& got = rows.value(i);
+        const auto& want = expectedRows[i];
+        if (got.kind != want.kind || got.name != want.name || got.detail != want.detail || got.action != want.action) {
+            qFatal("Audit row %d: %s|%s|%s|%s", i, qPrintable(got.kind), qPrintable(got.name), qPrintable(got.detail),
+                   qPrintable(got.action));
+        }
+    }
+
+    // Each button emits its own signal with the record id; the name opens the record.
+    QVector<std::pair<QString, QUuid>> emitted;
+    QObject::connect(&page, &AuditPage::rotate, [&emitted](const QUuid& id) { emitted.append({QStringLiteral("rotate"), id}); });
+    QObject::connect(&page, &AuditPage::generateUnique,
+                     [&emitted](const QUuid& id) { emitted.append({QStringLiteral("generate"), id}); });
+    QObject::connect(&page, &AuditPage::addTwoFactor, [&emitted](const QUuid& id) { emitted.append({QStringLiteral("2fa"), id}); });
+    QObject::connect(&page, &AuditPage::openRecord, [&emitted](const QUuid& id) { emitted.append({QStringLiteral("open"), id}); });
+    bool runEmitted = false;
+    QObject::connect(&page, &AuditPage::runRequested, [&runEmitted] { runEmitted = true; });
+    auditRowControl(page, overdue.name, QStringLiteral("overdue"), "auditAction")->click();
+    auditRowControl(page, soon.name, QStringLiteral("soon"), "auditAction")->click();
+    auditRowControl(page, alpha.name, QStringLiteral("reused"), "auditAction")->click();
+    auditRowControl(page, beta.name, QStringLiteral("noTwoFactor"), "auditAction")->click();
+    auditRowControl(page, alpha.name, QStringLiteral("noTwoFactor"), "auditRowName")->click();
+    button(page, QStringLiteral("Run audit"))->click();
+    const QVector<std::pair<QString, QUuid>> expectedSignals{{QStringLiteral("rotate"), overdue.id},
+                                                             {QStringLiteral("rotate"), soon.id},
+                                                             {QStringLiteral("generate"), alpha.id},
+                                                             {QStringLiteral("2fa"), beta.id},
+                                                             {QStringLiteral("open"), alpha.id}};
+    if (emitted != expectedSignals || !runEmitted) {
+        qFatal("Audit buttons emitted the wrong signals (%d)", int(emitted.size()));
+    }
+
+    // A long name elides; the accessible name keeps it.
+    auto longAccount = account(QStringLiteral("L").repeated(300));
+    page.refresh({longAccount}, ProjectVault::auditRecords({longAccount}, today), true);
+    QApplication::processEvents();
+    auto* longName = page.findChild<QLabel*>(QStringLiteral("auditRowNameText"));
+    if (!longName || longName->text() == longName->accessibleName() || page.width() > 1100) {
+        qFatal("A long record name did not elide on the audit page");
+    }
+
+    // Clear (lock) drops every name.
+    page.refresh(records, checked, true);
+    page.clear();
+    QApplication::processEvents();
+    for (const auto& record : records) {
+        if (anyLabelContains(page, record.name)) {
+            qFatal("Clearing the audit page left a record name: %s", qPrintable(record.name));
+        }
+    }
+    if (overviewCardValue(page, QStringLiteral("Reused passwords")) != QStringLiteral("Run audit to check")) {
+        qFatal("Clearing the audit page kept reuse results");
+    }
 }
 
 void testOverviewPage()
@@ -1160,6 +1407,248 @@ void testRecordDialog()
 }
 } // namespace
 
+// Run audit on a real catalog: wrong password reads nothing, the right one finds two Standard accounts that share a
+// password (names only), Independent records stay unopened, and lock or a value change forgets the result.
+void testAuditRun()
+{
+    using Access = ProjectVault::ProjectVaultWidgetTestAccess;
+    QTemporaryDir directory;
+    if (!directory.isValid()) {
+        qFatal("Audit test directory creation failed");
+    }
+    const auto password = QStringLiteral("dummy-audit-catalog-password");
+    const auto ownPassword = QStringLiteral("dummy-audit-independent-password");
+    const auto shared = QStringLiteral("dummy shared audit value 7Q");
+    ProjectVault::ProjectVaultWidget window(directory.filePath(QStringLiteral("catalog.kdbx")));
+    window.resize(1220, 820);
+    window.show();
+    QApplication::processEvents();
+    passwordField(window, QStringLiteral("Catalog master password"))->setText(password);
+    passwordField(window, QStringLiteral("Confirm master password"))->setText(password);
+    button(window, QStringLiteral("Create encrypted catalog"))->click();
+
+    const auto addAccount = [&](const QString& name, const QString& value) {
+        navEntry(window, QStringLiteral("Logins"))->click();
+        answerStore({password});
+        QTimer::singleShot(0, [name, value] {
+            auto* dialog = recordDialog();
+            field<QLineEdit>(dialog, "recordName")->setText(name);
+            field<QLineEdit>(dialog, "recordUsername")->setText(QStringLiteral("audit@example.test"));
+            field<QPlainTextEdit>(dialog, "recordValue")->setPlainText(value);
+            saveDialog(dialog);
+        });
+        button(window, QStringLiteral("New secret"))->click();
+    };
+    const auto byName = [&](const QString& name) {
+        for (const auto& record : Access::records(window)) {
+            if (record.name == name) {
+                return record;
+            }
+        }
+        qFatal("Audit record missing: %s", qPrintable(name));
+        return ProjectVault::CatalogRecord{};
+    };
+    addAccount(QStringLiteral("Audit alpha"), shared);
+    addAccount(QStringLiteral("Audit beta"), shared);
+    addAccount(QStringLiteral("Audit gamma"), QStringLiteral("dummy different audit value"));
+    // An Independent-tier account with the same password: stored in its own vault, then marked as an account.
+    navEntry(window, QStringLiteral("All items"))->click();
+    answerStore({ownPassword, ownPassword});
+    QTimer::singleShot(0, [&] {
+        fillMetadata(QStringLiteral("Audit independent"), QStringLiteral("Password"), {}, 1, QStringLiteral("Audit project"), {},
+                     shared);
+    });
+    button(window, QStringLiteral("New secret"))->click();
+    {
+        auto independent = byName(QStringLiteral("Audit independent"));
+        if (!independent.hasPayload || independent.payloadShared) {
+            qFatal("Independent audit record was not stored in its own vault");
+        }
+        independent.isAccount = true;
+        Access::saveRecord(window, independent);
+    }
+    // A Standard developer secret overdue for rotation.
+    answerStore({password});
+    QTimer::singleShot(0, [&] {
+        fillMetadata(QStringLiteral("Audit rotating key"), QStringLiteral("API key"), {}, -1, QStringLiteral("Audit project"), {},
+                     QStringLiteral("dummy rotating audit value"));
+    });
+    button(window, QStringLiteral("New secret"))->click();
+    {
+        auto rotating = byName(QStringLiteral("Audit rotating key"));
+        rotating.rotationDays = 30;
+        rotating.rotated = QDate::currentDate().addDays(-40).toString(Qt::ISODate);
+        Access::saveRecord(window, rotating);
+    }
+
+    navEntry(window, QStringLiteral("Security audit"))->click();
+    QApplication::processEvents();
+    auto* page = window.findChild<ProjectVault::AuditPage*>();
+    if (!page || !page->isVisible() || !window.findChildren<QDateEdit*>().isEmpty()) {
+        qFatal("Security audit page not shown, or it has a date picker");
+    }
+    if (overviewCardValue(*page, QStringLiteral("Reused passwords")) != QStringLiteral("Run audit to check")) {
+        qFatal("Reused passwords should say Run audit to check before a run");
+    }
+    const auto answerAudit = [](const QString& entered, bool accept) {
+        QTimer::singleShot(0, [entered, accept] {
+            auto* dialog = qobject_cast<QInputDialog*>(QApplication::activeModalWidget());
+            if (!dialog || dialog->windowTitle() != QStringLiteral("Run security audit")) {
+                qFatal("Run audit did not ask for the catalog password");
+            }
+            dialog->setTextValue(entered);
+            accept ? dialog->accept() : dialog->reject();
+        });
+    };
+    // A watchdog: no Authenticator is enrolled here, so the catalog password must be the only audit prompt.
+    int extraPrompts = 0;
+    QTimer watchdog;
+    watchdog.setInterval(5);
+    QObject::connect(&watchdog, &QTimer::timeout, [&extraPrompts] {
+        if (auto* modal = QApplication::activeModalWidget(); modal && modal->windowTitle() == QStringLiteral("Authenticator approval")) {
+            ++extraPrompts;
+            qobject_cast<QDialog*>(modal)->reject();
+        }
+    });
+    watchdog.start();
+
+    // Cancelled, then wrong catalog password: still unchecked, nothing found.
+    answerAudit(password, false);
+    button(window, QStringLiteral("Run audit"))->click();
+    answerAudit(ownPassword, true);
+    button(window, QStringLiteral("Run audit"))->click();
+    QApplication::processEvents();
+    if (overviewCardValue(*page, QStringLiteral("Reused passwords")) != QStringLiteral("Run audit to check")
+        || auditTab(*page, QStringLiteral("Reused passwords"))->property("count").toInt() != -1
+        || !anyLabelContains(*page, QStringLiteral("Wrong catalog password"))) {
+        qFatal("A cancelled or wrong-password audit changed the reuse result");
+    }
+
+    // Correct password: the two Standard accounts sharing a password are named; values never appear.
+    answerAudit(password, true);
+    button(window, QStringLiteral("Run audit"))->click();
+    QApplication::processEvents();
+    auditTab(*page, QStringLiteral("Reused passwords"))->click();
+    QApplication::processEvents();
+    const auto rows = auditRows(*page);
+    if (overviewCardValue(*page, QStringLiteral("Reused passwords")) != QStringLiteral("2") || rows.size() != 2
+        || rows[0].name != QStringLiteral("Audit alpha") || rows[0].detail != QStringLiteral("Same password as Audit beta")
+        || rows[1].name != QStringLiteral("Audit beta") || rows[1].detail != QStringLiteral("Same password as Audit alpha")) {
+        qFatal("Run audit did not report the two accounts that share a password");
+    }
+    if (!labelWithText(window, QStringLiteral("1 Independent record not checked"))) {
+        qFatal("The Independent record note is missing");
+    }
+    for (const auto& value : {shared, QStringLiteral("dummy different audit value"), password}) {
+        if (widgetTreeContains(window, value)) {
+            qFatal("A secret value reached the widget tree");
+        }
+    }
+    // The sidebar badge and the Overview follow the same findings.
+    const auto withReuse = ProjectVault::auditRecords(Access::records(window), QDate::currentDate(),
+                                                      {{byName(QStringLiteral("Audit alpha")).id, byName(QStringLiteral("Audit beta")).id}});
+    if (window.findChild<QLabel*>(QStringLiteral("navBadge"))->text().toInt() != withReuse.size()) {
+        qFatal("The audit badge does not count reused findings");
+    }
+
+    // Actions open the edit dialog on the record: Add 2FA at the seed field, Rotate key and Generate unique at the value.
+    const auto expectDialogFocus = [&](const QString& name, const QString& kind, const QString& focus) {
+        navEntry(window, QStringLiteral("Security audit"))->click();
+        auditTab(*page, QStringLiteral("All"))->click();
+        QApplication::processEvents();
+        QString focused;
+        QString title;
+        QTimer::singleShot(0, [&focused, &title] {
+            auto* dialog = recordDialog();
+            focused = dialog->focusWidget() ? dialog->focusWidget()->objectName() : QString();
+            title = field<QLineEdit>(dialog, "recordName")->text();
+            dialog->reject();
+        });
+        auditRowControl(*page, name, kind, "auditAction")->click();
+        if (focused != focus || title != name) {
+            qFatal("%s on %s opened %s with focus on %s", qPrintable(kind), qPrintable(name), qPrintable(title),
+                   qPrintable(focused));
+        }
+    };
+    expectDialogFocus(QStringLiteral("Audit gamma"), QStringLiteral("noTwoFactor"), QStringLiteral("recordOtpSeed"));
+    expectDialogFocus(QStringLiteral("Audit rotating key"), QStringLiteral("overdue"), QStringLiteral("recordValue"));
+    expectDialogFocus(QStringLiteral("Audit alpha"), QStringLiteral("reused"), QStringLiteral("recordValue"));
+    // A metadata-only cancel leaves the result in place.
+    navEntry(window, QStringLiteral("Security audit"))->click();
+    if (overviewCardValue(*page, QStringLiteral("Reused passwords")) != QStringLiteral("2")) {
+        qFatal("Cancelling an edit cleared the audit result");
+    }
+
+    // Clicking a name opens the record; replacing its value makes the result stale.
+    auditTab(*page, QStringLiteral("Reused passwords"))->click();
+    QApplication::processEvents();
+    auditRowControl(*page, QStringLiteral("Audit beta"), QStringLiteral("reused"), "auditRowName")->click();
+    if (!navEntry(window, QStringLiteral("All items"))->isChecked()
+        || window.findChild<QLabel*>(QStringLiteral("recordTitle"))->text() != QStringLiteral("Audit beta")) {
+        qFatal("Clicking a finding name did not open its record");
+    }
+    answerStore({password});
+    QTimer::singleShot(0, [] {
+        auto* dialog = recordDialog();
+        field<QPlainTextEdit>(dialog, "recordValue")->setPlainText(QStringLiteral("dummy unique audit value"));
+        saveDialog(dialog);
+    });
+    button(window, QStringLiteral("Edit"))->click();
+    navEntry(window, QStringLiteral("Security audit"))->click();
+    QApplication::processEvents();
+    if (overviewCardValue(*page, QStringLiteral("Reused passwords")) != QStringLiteral("Run audit to check")) {
+        qFatal("Editing a value did not invalidate the audit result");
+    }
+    // A new run no longer finds reuse among Standard accounts (the Independent one is never opened).
+    answerAudit(password, true);
+    button(window, QStringLiteral("Run audit"))->click();
+    QApplication::processEvents();
+    if (overviewCardValue(*page, QStringLiteral("Reused passwords")) != QStringLiteral("0")) {
+        qFatal("After making the value unique the audit still reports reuse");
+    }
+
+    // Lock forgets the result and every name; unlocking starts unchecked.
+    answerStore({password});
+    QTimer::singleShot(0, [] {
+        auto* dialog = recordDialog();
+        field<QPlainTextEdit>(dialog, "recordValue")->setPlainText(QStringLiteral("dummy shared audit value 7Q"));
+        saveDialog(dialog);
+    });
+    navEntry(window, QStringLiteral("All items"))->click();
+    {
+        auto* list = credentials(window);
+        for (int row = 0; row < list->count(); ++row) {
+            if (rowName(list, row) == QStringLiteral("Audit beta")) {
+                list->setCurrentRow(row);
+            }
+        }
+    }
+    button(window, QStringLiteral("Edit"))->click();
+    navEntry(window, QStringLiteral("Security audit"))->click();
+    answerAudit(password, true);
+    button(window, QStringLiteral("Run audit"))->click();
+    QApplication::processEvents();
+    if (overviewCardValue(*page, QStringLiteral("Reused passwords")) != QStringLiteral("2")) {
+        qFatal("Restoring the shared value did not bring the reuse back");
+    }
+    button(window, QStringLiteral("Lock vault"))->click();
+    QApplication::processEvents();
+    if (anyLabelContains(*page, QStringLiteral("Audit alpha")) || anyLabelContains(*page, QStringLiteral("Audit beta"))) {
+        qFatal("Lock left audit names on the page");
+    }
+    passwordField(window, QStringLiteral("Catalog master password"))->setText(password);
+    button(window, QStringLiteral("Unlock catalog"))->click();
+    navEntry(window, QStringLiteral("Security audit"))->click();
+    QApplication::processEvents();
+    if (overviewCardValue(*page, QStringLiteral("Reused passwords")) != QStringLiteral("Run audit to check")) {
+        qFatal("Lock did not clear the audit result");
+    }
+    watchdog.stop();
+    if (extraPrompts != 0) {
+        qFatal("Run audit showed %d unexpected prompts", extraPrompts);
+    }
+}
+
 int main(int argc, char** argv)
 {
     QApplication application(argc, argv);
@@ -1168,7 +1657,9 @@ int main(int argc, char** argv)
     }
     testInspectorLayouts();
     testOverviewPage();
+    testAuditPage();
     testRecordDialog();
+    testAuditRun();
     QTemporaryDir directory;
     if (!directory.isValid()) {
         qFatal("Test directory creation failed");

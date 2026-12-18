@@ -3,6 +3,7 @@
 add_library(vaultwerk_ui STATIC
     AccessController.cpp
     AuditEngine.cpp
+    AuditPage.cpp
     Authenticator.cpp
     BackupService.cpp
     CatalogStore.cpp

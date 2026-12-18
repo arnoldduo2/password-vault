@@ -842,6 +842,119 @@ QLabel#overviewRowDetail[overdue="true"] {
     color: #BA1A1A;
 }
 
+/* ---- Security audit (Stitch "Security Health & Audit") ---- */
+
+QWidget#auditBody,
+QWidget#auditContent,
+QScrollArea#auditScroll {
+    background-color: #F7FAF8;
+    border: none;
+}
+
+QFrame#auditList {
+    background-color: #F1F4F3;
+    border: 1px solid #BDC9C6;
+    border-radius: 8px;
+}
+
+QPushButton#auditTab {
+    background-color: #EBEFED;
+    color: #3E4947;
+    border: none;
+    border-radius: 12px;
+    padding: 4px 12px;
+    min-height: 16px;
+    font-size: 9pt;
+    font-weight: 500;
+}
+
+QPushButton#auditTab:hover {
+    background-color: #E5E9E7;
+    color: #181C1C;
+}
+
+QPushButton#auditTab:checked {
+    background-color: #005C55;
+    color: #FFFFFF;
+}
+
+QPushButton#auditTab:focus {
+    border: 1px solid #005C55;
+}
+
+QFrame#auditRow {
+    background-color: transparent;
+    border: none;
+    border-top: 1px solid #BDC9C6;
+    min-height: 36px;
+}
+
+QFrame#auditRow[first="true"] {
+    border-top: none;
+}
+
+QPushButton#auditRowName {
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    text-align: left;
+    min-height: 28px;
+}
+
+QPushButton#auditRowName:hover {
+    background-color: #E5E9E7;
+}
+
+QPushButton#auditRowName:focus {
+    border-color: #005C55;
+}
+
+QLabel#auditRowNameText {
+    color: #181C1C;
+    font-size: 10.5pt;
+    font-weight: 500;
+}
+
+QLabel#auditRowDetail {
+    color: #3E4947;
+    font-size: 9.5pt;
+}
+
+QLabel#auditRowDetail[severity="high"] {
+    color: #BA1A1A;
+}
+
+QLabel#auditRowDetail[severity="medium"] {
+    color: #78350F;
+}
+
+QPushButton#auditAction {
+    background-color: #FFFFFF;
+    color: #005C55;
+    border: 1px solid #BDC9C6;
+    border-radius: 6px;
+    padding: 4px 12px;
+    font-size: 9pt;
+    font-weight: 600;
+}
+
+QPushButton#auditAction:hover {
+    background-color: #E5E9E7;
+    border-color: #005C55;
+}
+
+QLabel#auditStatus,
+QLabel#auditNote,
+QLabel#auditEmpty {
+    color: #3E4947;
+    font-size: 9pt;
+    font-weight: 500;
+}
+
+QLabel#auditEmpty {
+    padding: 16px;
+}
+
 /* ---- Inspector (Stitch "Main Vault" and "Key & Credential Inspector") ---- */
 
 QFrame#inspectorHeader {

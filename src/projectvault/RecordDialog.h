@@ -62,14 +62,16 @@ void markRotated(CatalogRecord& record, const QDate& today);
 // `knownProjects` and `knownApps` fill the tag pickers; new names may be typed. `environments` fills the
 // environment choices. In sample mode the value section is hidden. Returns nothing when cancelled.
 // The value editor keeps no undo history and is cleared when the dialog closes; only the returned draft
-// holds the secret.
+// holds the secret. `focusField` (an object name such as "recordValue" or "recordOtpSeed") picks the field that
+// has focus when the dialog opens; the name field otherwise.
 std::optional<RecordDraft> editRecord(QWidget* parent,
                                       const CatalogRecord* existing,
                                       const NavSelection& context,
                                       const QStringList& knownProjects,
                                       const QStringList& knownApps,
                                       const QStringList& environments = {},
-                                      bool sample = false);
+                                      bool sample = false,
+                                      const QString& focusField = {});
 } // namespace ProjectVault
 
 #endif

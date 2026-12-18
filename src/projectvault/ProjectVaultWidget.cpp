@@ -7,6 +7,7 @@
 #include "BackupService.h"
 #include "CloudBackup.h"
 #include "AuditEngine.h"
+#include "AuditPage.h"
 #include "DeviceProtection.h"
 #include "EnvLine.h"
 #include "InspectorPane.h"
@@ -40,7 +41,6 @@
 #include <QFileDialog>
 #include <QGraphicsOpacityEffect>
 #include <QGuiApplication>
-#include <QHeaderView>
 #include <QKeySequence>
 #include <QLabel>
 #include <QInputDialog>
@@ -63,7 +63,6 @@
 #include <QStackedWidget>
 #include <QStyle>
 #include <QStyleHints>
-#include <QTableWidget>
 #include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -198,34 +197,6 @@ QComboBox* combo(const QString& heading, const QStringList& entries)
     return widget;
 }
 
-QTableWidget* table(const QString& name, const QStringList& headings)
-{
-    auto* widget = new QTableWidget(0, headings.size());
-    widget->setAccessibleName(name);
-    widget->setHorizontalHeaderLabels(headings);
-    widget->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
-    widget->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
-    widget->verticalHeader()->hide();
-    widget->verticalHeader()->setDefaultSectionSize(42);
-    widget->setSelectionBehavior(QAbstractItemView::SelectRows);
-    widget->setSelectionMode(QAbstractItemView::SingleSelection);
-    widget->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    widget->setAlternatingRowColors(true);
-    widget->setShowGrid(false);
-    return widget;
-}
-
-void appendRow(QTableWidget* widget, int record, const QStringList& fields)
-{
-    const auto row = widget->rowCount();
-    widget->insertRow(row);
-    for (qsizetype column = 0; column < fields.size(); ++column) {
-        auto* cell = new QTableWidgetItem(fields[column]);
-        cell->setToolTip(QStringLiteral("<qt>%1</qt>").arg(fields[column].toHtmlEscaped()));
-        cell->setData(Qt::UserRole, record);
-        widget->setItem(row, column, cell);
-    }
-}
 } // namespace
 
 QVector<CatalogRecord> ProjectVaultWidget::sampleRecords() const
@@ -1074,20 +1045,34 @@ void ProjectVaultWidget::configureAuthenticator()
 
 bool ProjectVaultWidget::approveAuthenticator(const CatalogRecord& record, SecretAction action)
 {
+    const auto id = record.id;
+    return approveSecondFactor(
+        id.toString().toStdString(), action,
+        [this, id] {
+            const auto index = selectedRecord();
+            return index >= 0 && m_records[index].id == id;
+        },
+        [this](const QString& text) { m_inspector->setStatus(text); });
+}
+
+bool ProjectVaultWidget::approveSecondFactor(const std::string& requestId,
+                                             SecretAction action,
+                                             const std::function<bool()>& stillCurrent,
+                                             const std::function<void(const QString&)>& report)
+{
     const auto state = m_store->authenticator();
     if (state.isEmpty()) {
         if (BackupService::authenticatorRequired(m_storageRoot)) {
-            m_inspector->setStatus(tr("Complete Authenticator enrollment in Settings."));
+            report(tr("Complete Authenticator enrollment in Settings."));
             return false;
         }
         return true;
     }
     if (state.value(QStringLiteral("recoveryRequired")).toBool()) {
-        m_inspector->setStatus(tr("Re-enroll Authenticator in Settings with your recovery code."));
+        report(tr("Re-enroll Authenticator in Settings with your recovery code."));
         return false;
     }
-    const auto id = record.id.toString().toStdString();
-    const auto request = m_access.begin(id, action);
+    const auto request = m_access.begin(requestId, action);
     bool accepted = false;
     auto code = promptText(this,
                            tr("Authenticator approval"),
@@ -1097,9 +1082,7 @@ bool ProjectVaultWidget::approveAuthenticator(const CatalogRecord& record, Secre
                            &accepted,
                            380,
                            6);
-    const auto index = selectedRecord();
-    if (!accepted || index < 0 || m_records[index].id != record.id || !m_store->isOpen()
-        || !m_access.consume(request, id, action)) {
+    if (!accepted || !stillCurrent() || !m_store->isOpen() || !m_access.consume(request, requestId, action)) {
         code.fill(QChar());
         m_access.invalidate();
         return false;
@@ -1108,9 +1091,88 @@ bool ProjectVaultWidget::approveAuthenticator(const CatalogRecord& record, Secre
     const auto approved = Authenticator::approve(*m_store, code, QDateTime::currentSecsSinceEpoch(), error);
     code.fill(QChar());
     if (!approved) {
-        m_inspector->setStatus(error);
+        report(error);
     }
     return approved;
+}
+
+QVector<Finding> ProjectVaultWidget::currentFindings() const
+{
+    return auditRecords(m_records, QDate::currentDate(), m_reuseGroups);
+}
+
+void ProjectVaultWidget::clearReuse()
+{
+    const bool wasChecked = m_reuseChecked;
+    m_reuseGroups.clear();
+    m_reuseGroups.squeeze();
+    m_reuseChecked = false;
+    m_reuseGeneration = {};
+    if (wasChecked && m_auditPage) {
+        m_auditPage->setStatus(tr("Values changed since the last audit. Run audit again to check for reused passwords."));
+    }
+}
+
+void ProjectVaultWidget::runAudit()
+{
+    maskSecret();
+    if (m_sample) {
+        m_auditPage->setStatus(tr("The sample vault has no stored passwords to compare."));
+        return;
+    }
+    if (!m_store->isOpen()) {
+        return;
+    }
+    // One approval for the whole run: the catalog password, then the Authenticator code when enabled, both
+    // through the same one-shot AccessController request as a Standard reveal.
+    const std::string requestId = "security-audit";
+    const auto onAuditPage = [this] {
+        return m_store->isOpen() && m_pages->currentWidget() == m_workspace && m_views->currentWidget() == m_auditPage;
+    };
+    const auto report = [this](const QString& text) { m_auditPage->setStatus(text); };
+    const auto request = m_access.begin(requestId, SecretAction::Audit);
+    bool accepted = false;
+    auto password = promptText(this,
+                               tr("Run security audit"),
+                               tr("Catalog password (compares Standard account passwords)"),
+                               QLineEdit::Password,
+                               {},
+                               &accepted,
+                               460);
+    const ScopedWipe wipePassword(password);
+    if (!accepted || password.isEmpty() || !onAuditPage() || !m_access.consume(request, requestId, SecretAction::Audit)) {
+        m_access.invalidate();
+        return;
+    }
+    auto key = payloadKey(password);
+    if (!m_store->usesKey(*key)) {
+        report(tr("Wrong catalog password. No values were read; passwords stay unchecked."));
+        return;
+    }
+    if (!approveSecondFactor(requestId, SecretAction::Audit, onAuditPage, report) || !onAuditPage()) {
+        return;
+    }
+    // Only Standard accounts with a stored text value. Independent-tier records are never opened.
+    QVector<QUuid> standardAccounts;
+    for (const auto& record : std::as_const(m_records)) {
+        if (record.isAccount && record.hasPayload && record.payloadShared) {
+            standardAccounts.append(record.id);
+        }
+    }
+    const auto vault = m_store->sharedVault();
+    auto groups = sharedReuseGroups(m_payloadDirectory, vault, standardAccounts, key);
+    if (!groups) {
+        report(tr("Could not open the shared vault, or it does not match the catalog. Passwords stay unchecked."));
+        return;
+    }
+    // Only record ids are kept, in memory, until lock or the next value change.
+    m_reuseGroups = std::move(*groups);
+    m_reuseChecked = true;
+    m_reuseGeneration = vault.generation;
+    refreshSidebar();
+    const auto compared = static_cast<int>(standardAccounts.size());
+    report(compared == 1 ? tr("Audit complete. 1 Standard account compared.")
+                         : tr("Audit complete. %1 Standard accounts compared.").arg(compared));
 }
 
 void ProjectVaultWidget::saveBackup()
@@ -1255,6 +1317,8 @@ void ProjectVaultWidget::enterWorkspace(bool sample)
     m_password->setText({});
     m_confirm->setText({});
     m_sample = sample;
+    clearReuse();
+    m_auditPage->setStatus({});
     m_records = sample ? sampleRecords() : m_store->records();
     m_inspector->setSampleMode(sample);
     m_sidebar->setVaultLabel(sample ? tr("Sample vault") : tr("Local vault"));
@@ -1274,10 +1338,16 @@ void ProjectVaultWidget::enterWorkspace(bool sample)
 
 void ProjectVaultWidget::refreshSidebar()
 {
+    // Reuse results describe one shared-vault generation: any value change (new generation) or a closed catalog
+    // makes them stale.
+    if (m_reuseChecked && (m_sample || !m_store->isOpen() || m_store->sharedVault().generation != m_reuseGeneration)) {
+        clearReuse();
+    }
     const auto counts = countRecords(m_records);
-    const auto findings = auditRecords(m_records, QDate::currentDate());
+    const auto findings = currentFindings();
     m_sidebar->setCounts(counts, static_cast<int>(findings.size()));
     m_overviewPage->refresh(m_records, counts, findings);
+    m_auditPage->refresh(m_records, findings, m_reuseChecked);
     // A project or app whose last record went away falls back to All items.
     const auto hasTag = [](const QMap<QString, int>& tags, const QString& tag) {
         const auto keys = tags.keys();
@@ -1331,7 +1401,7 @@ QWidget* ProjectVaultWidget::createWorkspace()
     m_views->addWidget(m_listPage);
     m_overviewPage = new OverviewPage();
     m_views->addWidget(m_overviewPage);
-    m_auditPage = createAudit();
+    m_auditPage = new AuditPage();
     m_views->addWidget(m_auditPage);
     // The Key generator is a placeholder until its page is built.
     m_generatorPage = createPlaceholderPage(tr("Key generator"), tr("Password and passphrase generation will appear here."));
@@ -1341,6 +1411,21 @@ QWidget* ProjectVaultWidget::createWorkspace()
     connect(m_overviewPage, &OverviewPage::navigate, this, [this](const NavSelection& selection) { navigate(selection); });
     connect(m_overviewPage, &OverviewPage::openRecord, this, &ProjectVaultWidget::showRecord);
     connect(m_overviewPage, &OverviewPage::newSecretRequested, this, [this] { editMetadata(true); });
+    connect(m_auditPage, &AuditPage::runRequested, this, &ProjectVaultWidget::runAudit);
+    connect(m_auditPage, &AuditPage::openRecord, this, &ProjectVaultWidget::showRecord);
+    // Every finding action opens the edit dialog on its record: a new value (rotation, reuse) or the 2FA seed.
+    const auto editFromAudit = [this](const QUuid& id, const QString& focusField) {
+        showRecord(id);
+        if (const auto index = selectedRecord(); index >= 0 && m_records[index].id == id) {
+            editMetadata(false, focusField);
+        }
+    };
+    connect(m_auditPage, &AuditPage::rotate, this,
+            [editFromAudit](const QUuid& id) { editFromAudit(id, QStringLiteral("recordValue")); });
+    connect(m_auditPage, &AuditPage::generateUnique, this,
+            [editFromAudit](const QUuid& id) { editFromAudit(id, QStringLiteral("recordValue")); });
+    connect(m_auditPage, &AuditPage::addTwoFactor, this,
+            [editFromAudit](const QUuid& id) { editFromAudit(id, QStringLiteral("recordOtpSeed")); });
     connect(m_sidebar, &Sidebar::lockRequested, this, &ProjectVaultWidget::lock);
     connect(m_sidebar, &Sidebar::settingsRequested, this, &ProjectVaultWidget::openSettingsMenu);
     connect(m_sidebar, &Sidebar::themeToggleRequested, this, &ProjectVaultWidget::toggleTheme);
@@ -1414,47 +1499,6 @@ void ProjectVaultWidget::openSettingsMenu()
     menu.exec(m_sidebar->settingsMenuPosition());
 }
 
-QWidget* ProjectVaultWidget::createAudit()
-{
-    auto* page = new QWidget();
-    page->setObjectName(QStringLiteral("auditPage"));
-    page->setAttribute(Qt::WA_StyledBackground, true);
-    auto* layout = new QVBoxLayout(page);
-    layout->setContentsMargins(32, 32, 32, 32);
-    layout->setSpacing(12);
-    layout->addWidget(label(tr("Security audit"), QStringLiteral("heading")));
-    layout->addWidget(label(tr("Review missing or overdue rotation dates"), QStringLiteral("muted")));
-    m_audit = table(tr("Rotation findings"), {tr("Credential"), tr("Project"), tr("Finding")});
-    layout->addWidget(m_audit, 1);
-    auto* review = new QPushButton(tr("Review selected credential"));
-    review->setEnabled(false);
-    layout->addWidget(review, 0, Qt::AlignLeft);
-    connect(m_audit, &QTableWidget::currentCellChanged, review, [review](int row) { review->setEnabled(row >= 0); });
-    connect(m_audit, &QTableWidget::cellDoubleClicked, this, &ProjectVaultWidget::openAuditRecord);
-    connect(review, &QPushButton::clicked, this, &ProjectVaultWidget::openAuditRecord);
-    return page;
-}
-
-void ProjectVaultWidget::refreshAudit()
-{
-    m_audit->setRowCount(0);
-    for (qsizetype i = 0; i < m_records.size(); ++i) {
-        const auto& record = m_records[i];
-        auto finding = record.review;
-        if (!m_sample) {
-            const auto due = QDate::fromString(record.due, Qt::ISODate);
-            if (record.due.isEmpty()) {
-                finding = tr("Set a rotation date");
-            } else if (due.isValid() && due <= QDate::currentDate()) {
-                finding = tr("Rotation due %1").arg(record.due);
-            }
-        }
-        if (!finding.isEmpty()) {
-            appendRow(m_audit, static_cast<int>(i), {record.name, record.projects.join(QStringLiteral(", ")), finding});
-        }
-    }
-}
-
 void ProjectVaultWidget::showRecord(const QUuid& id)
 {
     navigate(NavSelection{});
@@ -1471,9 +1515,10 @@ void ProjectVaultWidget::navigate(const NavSelection& selection)
         m_views->setCurrentWidget(m_overviewPage);
         break;
     case Page::Audit:
+        // Rebuilt on entry too, so day-based findings follow the calendar.
+        m_auditPage->refresh(m_records, currentFindings(), m_reuseChecked);
         m_views->setCurrentWidget(m_auditPage);
-        refreshAudit();
-        m_audit->setFocus();
+        m_auditPage->runButton()->setFocus();
         break;
     case Page::Generator:
         m_views->setCurrentWidget(m_generatorPage);
@@ -1546,7 +1591,7 @@ void ProjectVaultWidget::showSelected()
         m_inspector->showEmpty();
         return;
     }
-    m_inspector->showRecord(m_records[index], auditRecords(m_records, QDate::currentDate()));
+    m_inspector->showRecord(m_records[index], currentFindings());
     animateReveal(m_inspector, 100);
 }
 
@@ -1964,6 +2009,7 @@ void ProjectVaultWidget::deleteCredential()
     }
     m_records = m_store->records();
     m_selectedId = {};
+    clearReuse();
     refreshSidebar();
     navigate(m_selection);
     if (!removed) {
@@ -1982,6 +2028,8 @@ void ProjectVaultWidget::storeValues(QString& value, const QString& filePath, QS
     maskSecret();
     const auto record = m_records[index];
     const bool hasValue = !value.isEmpty() || !filePath.isEmpty();
+    // A new value makes the last reuse check stale, whether or not the store below succeeds.
+    clearReuse();
     const bool hasSeed = !otpSeed.isEmpty();
     // Standard tier (and existing shared values) go to the shared vault. Independent-vault records and
     // legacy per-file values keep their own KDBX file and password.
@@ -2362,7 +2410,7 @@ void ProjectVaultWidget::requestSampleAction(bool reveal)
     }
 }
 
-void ProjectVaultWidget::editMetadata(bool add)
+void ProjectVaultWidget::editMetadata(bool add, const QString& focusField)
 {
     maskSecret();
     const auto index = selectedRecord();
@@ -2372,7 +2420,7 @@ void ProjectVaultWidget::editMetadata(bool add)
     const std::optional<CatalogRecord> existing = add ? std::nullopt : std::optional<CatalogRecord>(m_records[index]);
     const auto counts = countRecords(m_records);
     auto draft = editRecord(this, existing ? &*existing : nullptr, m_selection, counts.projects.keys(), counts.apps.keys(),
-                            environmentChoices(), m_sample);
+                            environmentChoices(), m_sample, focusField);
     if (!draft) {
         return;
     }
@@ -2396,6 +2444,8 @@ void ProjectVaultWidget::editMetadata(bool add)
             return;
         }
         m_records = m_store->records();
+        // A saved record can change which accounts the last audit compared.
+        clearReuse();
     }
     refreshSidebar();
     navigate(m_selection);
@@ -2411,21 +2461,6 @@ void ProjectVaultWidget::editMetadata(bool add)
     if (const auto current = selectedRecord(); current >= 0 && m_records[current].id == record.id) {
         storeValues(draft->value, draft->filePath, draft->otpSeed);
     }
-}
-
-void ProjectVaultWidget::openAuditRecord()
-{
-    const auto* finding = m_audit->item(m_audit->currentRow(), 0);
-    if (!finding) {
-        return;
-    }
-    const int index = finding->data(Qt::UserRole).toInt();
-    if (index < 0 || index >= m_records.size()) {
-        return;
-    }
-    navigate(NavSelection{});
-    m_list->selectRecord(m_records[index].id);
-    m_inspector->showRotationTab();
 }
 
 void ProjectVaultWidget::lock()
@@ -2445,9 +2480,10 @@ void ProjectVaultWidget::lock()
     m_store->close();
     m_records.clear();
     m_selectedId = {};
+    clearReuse();
     refreshSidebar();
     m_overviewPage->clear();
-    refreshAudit();
+    m_auditPage->clear();
     navigate(NavSelection{});
     m_sample = false;
     m_password->setText({});

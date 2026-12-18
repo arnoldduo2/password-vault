@@ -942,9 +942,15 @@ std::optional<RecordDraft> editRecord(QWidget* parent,
                                       const QStringList& knownProjects,
                                       const QStringList& knownApps,
                                       const QStringList& environments,
-                                      bool sample)
+                                      bool sample,
+                                      const QString& focusField)
 {
     RecordDialog dialog(parent, existing, context, knownProjects, knownApps, environments, sample);
+    if (!focusField.isEmpty()) {
+        if (auto* target = dialog.findChild<QWidget*>(focusField); target && target->isEnabled()) {
+            target->setFocus();
+        }
+    }
     if (dialog.exec() != QDialog::Accepted) {
         dialog.clearSecrets();
         return std::nullopt;

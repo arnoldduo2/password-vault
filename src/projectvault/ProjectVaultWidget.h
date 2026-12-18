@@ -6,6 +6,7 @@
 #define PROJECTVAULT_PROJECTVAULTWIDGET_H
 
 #include "AccessController.h"
+#include "AuditEngine.h"
 #include "Authenticator.h"
 #include "CatalogStore.h"
 #include "Navigation.h"
@@ -28,11 +29,11 @@ class QLabel;
 class QLineEdit;
 class QPushButton;
 class QStackedWidget;
-class QTableWidget;
 class QTimer;
 
 namespace ProjectVault
 {
+class AuditPage;
 class InspectorPane;
 class ItemListPane;
 class OverviewPage;
@@ -54,7 +55,6 @@ private:
     QVector<CatalogRecord> sampleRecords() const;
     QWidget* createUnlockPage();
     QWidget* createWorkspace();
-    QWidget* createAudit();
     QWidget* createPlaceholderPage(const QString& title, const QString& text);
     void updateUnlockPage();
     void openCatalog();
@@ -62,7 +62,12 @@ private:
     void refreshSidebar();
     // Shows the record under All items (or clears the page selection) and opens it in the inspector.
     void showRecord(const QUuid& id);
-    void refreshAudit();
+    // Findings for the current records, including reuse groups from the last approved "Run audit".
+    QVector<Finding> currentFindings() const;
+    // Forgets the last reuse check (lock, value or catalog change): passwords are "unchecked" again.
+    void clearReuse();
+    // "Run audit": catalog password and Authenticator once, then compares Standard account passwords in memory.
+    void runAudit();
     void navigate(const NavSelection& selection);
     QString titleFor(const NavSelection& selection) const;
     void refreshList();
@@ -99,9 +104,13 @@ private:
     bool confirmCatalogPassword(QWidget* parent, const QString& title);
     void configureAuthenticator();
     bool approveAuthenticator(const CatalogRecord& record, SecretAction action);
+    // The Authenticator step for any one-shot request: stillCurrent() must hold after the prompt; report() shows errors.
+    bool approveSecondFactor(const std::string& requestId,
+                             SecretAction action,
+                             const std::function<bool()>& stillCurrent,
+                             const std::function<void(const QString&)>& report);
     QSharedPointer<CompositeKey> approvePayload(const CatalogRecord& record, SecretAction action, const QString& title);
-    void editMetadata(bool add);
-    void openAuditRecord();
+    void editMetadata(bool add, const QString& focusField = {});
     void lock();
     int selectedRecord() const;
     void applyTheme(bool dark, bool persist = true);
@@ -148,6 +157,10 @@ private:
     // Filter pill on All items; Category::All when no pill narrows the list.
     Category m_filter = Category::All;
     QUuid m_selectedId;
+    // Last "Run audit" result: groups of record ids only (no value, no hash), for one shared-vault generation.
+    QVector<QVector<QUuid>> m_reuseGroups;
+    QUuid m_reuseGeneration;
+    bool m_reuseChecked = false;
     bool m_revealed = false;
     bool m_sample = false;
     bool m_createCatalog = false;
@@ -159,7 +172,7 @@ private:
     QWidget* m_workspace = nullptr;
     QWidget* m_listPage = nullptr;
     OverviewPage* m_overviewPage = nullptr;
-    QWidget* m_auditPage = nullptr;
+    AuditPage* m_auditPage = nullptr;
     QWidget* m_generatorPage = nullptr;
     Sidebar* m_sidebar = nullptr;
     ItemListPane* m_list = nullptr;
@@ -168,7 +181,6 @@ private:
     QLabel* m_unlockStatus = nullptr;
     QLineEdit* m_password = nullptr;
     QLineEdit* m_confirm = nullptr;
-    QTableWidget* m_audit = nullptr;
     QPushButton* m_open = nullptr;
     QPushButton* m_unlockThemeToggle = nullptr;
     QTimer* m_expiry = nullptr;
