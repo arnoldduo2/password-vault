@@ -8,6 +8,7 @@
 #include <QAbstractItemView>
 #include <QAction>
 #include <QButtonGroup>
+#include <QEvent>
 #include <QFontMetrics>
 #include <QFrame>
 #include <QHBoxLayout>
@@ -19,13 +20,13 @@
 #include <QStyle>
 #include <QVBoxLayout>
 
+#include <algorithm>
+
 namespace ProjectVault
 {
 namespace
 {
 constexpr int PaneWidth = 360;
-// Width left for the name and subtitle: pane minus list margins, row padding, icon tile, gaps and chevron.
-constexpr int TextWidth = PaneWidth - 2 * 8 - 2 * 12 - 36 - 12 - 12 - 16;
 constexpr int IdRole = Qt::UserRole;
 constexpr int IconRole = Qt::UserRole + 1;
 
@@ -71,19 +72,59 @@ QString subtitleFor(const CatalogRecord& record)
     return subtitle;
 }
 
+// A one-line label that elides its text to the width it is actually given, re-eliding on resize and on
+// font or style changes. It never asks for more width than it gets; the accessible name keeps the full text.
+class ElidedLabel final : public QLabel
+{
+public:
+    explicit ElidedLabel(const QString& role)
+    {
+        setObjectName(role);
+        setTextFormat(Qt::PlainText);
+        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        setMinimumWidth(0);
+    }
+
+    void setFullText(const QString& text)
+    {
+        m_full = text;
+        setAccessibleName(text);
+        elide();
+    }
+
+protected:
+    void resizeEvent(QResizeEvent* event) override
+    {
+        QLabel::resizeEvent(event);
+        elide();
+    }
+
+    void changeEvent(QEvent* event) override
+    {
+        QLabel::changeEvent(event);
+        if (event->type() == QEvent::FontChange || event->type() == QEvent::StyleChange) {
+            elide();
+        }
+    }
+
+private:
+    void elide()
+    {
+        const int room = std::max(0, contentsRect().width());
+        const auto shown = QFontMetrics(font()).elidedText(m_full, Qt::ElideRight, room);
+        if (shown != text()) {
+            setText(shown);
+        }
+        setToolTip(shown == m_full ? QString() : m_full);
+    }
+
+    QString m_full;
+};
+
 QLabel* elidedLabel(const QString& text, const QString& role)
 {
-    auto* label = new QLabel();
-    label->setObjectName(role);
-    label->setTextFormat(Qt::PlainText);
-    label->ensurePolished();
-    // Long names elide; the full text stays available to screen readers and the tooltip.
-    label->setAccessibleName(text);
-    label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    label->setText(QFontMetrics(label->font()).elidedText(text, Qt::ElideRight, TextWidth));
-    if (label->text() != text) {
-        label->setToolTip(text);
-    }
+    auto* label = new ElidedLabel(role);
+    label->setFullText(text);
     return label;
 }
 
@@ -114,9 +155,8 @@ ItemListPane::ItemListPane(QWidget* parent)
 
     auto* titleRow = new QHBoxLayout();
     titleRow->setSpacing(8);
-    m_title = new QLabel();
-    m_title->setObjectName(QStringLiteral("listTitle"));
-    m_title->setTextFormat(Qt::PlainText);
+    // The title elides so that "New secret" always keeps its full width.
+    m_title = new ElidedLabel(QStringLiteral("listTitle"));
     m_newSecret = new QPushButton(tr("New secret"));
     m_newSecret->setObjectName(QStringLiteral("newSecret"));
     m_newSecret->setIconSize(QSize(14, 14));
@@ -189,7 +229,7 @@ ItemListPane::ItemListPane(QWidget* parent)
 
 void ItemListPane::setItems(const QString& title, const QVector<CatalogRecord>& records, const QVector<int>& indexes)
 {
-    m_title->setText(title);
+    static_cast<ElidedLabel*>(m_title)->setFullText(title);
     const auto keep = currentRecord();
     {
         const QSignalBlocker blocker(m_rows);
@@ -226,7 +266,7 @@ void ItemListPane::setItems(const QString& title, const QVector<CatalogRecord>& 
             for (auto* child : row->findChildren<QWidget*>()) {
                 child->setAttribute(Qt::WA_TransparentForMouseEvents, true);
             }
-            item->setSizeHint(QSize(TextWidth, row->sizeHint().height()));
+            item->setSizeHint(QSize(0, row->sizeHint().height()));
             if (record.id == keep && !keep.isNull()) {
                 selectRow = m_rows->count();
             }

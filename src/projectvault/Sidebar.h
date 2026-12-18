@@ -37,6 +37,9 @@ public:
     // Where the Settings menu opens (global coordinates).
     QPoint settingsMenuPosition() const;
 
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
+
 signals:
     void selected(const ProjectVault::NavSelection& selection);
     void lockRequested();
@@ -57,6 +60,10 @@ private:
     void rebuildTags(QVBoxLayout* layout, QVector<Entry>& entries, const QMap<QString, int>& tags, Category category);
     void setSectionExpanded(bool projects, bool expanded);
     void refreshTexts();
+    // Elides a tag entry's name to the room left beside its icon and count; the tooltip keeps the full name.
+    void elideTag(QPushButton* button);
+    // Keyboard order follows the visual order: categories, Projects, its tags, Apps & Tools, its tags, Security, footer.
+    void updateTabOrder();
     void refreshIcons();
     QVector<Entry*> allEntries();
 

@@ -334,9 +334,14 @@ ProjectVaultWidget::ProjectVaultWidget(const QString& catalogPath, const QString
 
     auto* searchShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+K")), this);
     connect(searchShortcut, &QShortcut::activated, this, [this] {
-        if (m_pages->currentWidget() == m_workspace && m_views->currentWidget() == m_listPage) {
-            m_list->focusSearch();
+        if (m_pages->currentWidget() != m_workspace) {
+            return;
         }
+        // From any page, Ctrl+K opens the list (All items) and focuses search.
+        if (m_views->currentWidget() != m_listPage) {
+            navigate(NavSelection{});
+        }
+        m_list->focusSearch();
     });
 }
 

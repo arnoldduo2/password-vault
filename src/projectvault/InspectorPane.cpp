@@ -11,6 +11,7 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QSignalBlocker>
 #include <QStackedWidget>
 #include <QStyle>
 #include <QTabWidget>
@@ -206,7 +207,11 @@ void InspectorPane::showEmpty()
 
 void InspectorPane::showRecord(const CatalogRecord& record, const QVector<Finding>& findings)
 {
-    m_tabs->setCurrentIndex(0);
+    {
+        // The controller has already masked for this selection; do not report a second tab change.
+        const QSignalBlocker blocker(m_tabs);
+        m_tabs->setCurrentIndex(0);
+    }
     m_stack->setCurrentWidget(m_content);
     m_recordTitle->setText(record.name);
     m_recordSubtitle->setText(record.service.isEmpty() ? record.type : tr("%1 / %2").arg(record.service, record.type));

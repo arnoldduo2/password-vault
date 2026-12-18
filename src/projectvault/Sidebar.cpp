@@ -7,6 +7,8 @@
 #include <QApplication>
 #include <QCoreApplication>
 #include <QEasingCurve>
+#include <QEvent>
+#include <QFontMetrics>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -16,6 +18,8 @@
 #include <QScrollArea>
 #include <QStringList>
 #include <QVBoxLayout>
+
+#include <algorithm>
 
 namespace ProjectVault
 {
@@ -289,6 +293,7 @@ void Sidebar::rebuildTags(QVBoxLayout* layout, QVector<Entry>& entries, const QM
 {
     for (auto& entry : entries) {
         layout->removeWidget(entry.button);
+        entry.button->hide();
         entry.button->deleteLater();
     }
     entries.clear();
@@ -303,8 +308,58 @@ void Sidebar::rebuildTags(QVBoxLayout* layout, QVector<Entry>& entries, const QM
         entry.count->setText(QString::number(count));
         entry.button->setToolTip(category == Category::App ? tr("App: %1 (%2)").arg(name).arg(count)
                                                            : tr("Project: %1 (%2)").arg(name).arg(count));
+        // Long names must never widen the sidebar or push the count out of view.
+        entry.button->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        entry.button->setMinimumWidth(0);
+        entry.button->setProperty("fullText", name);
+        entry.button->installEventFilter(this);
         layout->addWidget(entry.button);
+        elideTag(entry.button);
         entries.append(entry);
+    }
+}
+
+void Sidebar::elideTag(QPushButton* button)
+{
+    const auto full = button->property("fullText").toString();
+    auto* count = button->findChild<QLabel*>(QStringLiteral("navCount"));
+    // Room for text: button width minus padding, icon, icon gap, the count and its right margin.
+    const int countWidth = count && count->isVisibleTo(button) ? count->sizeHint().width() + 10 : 0;
+    const int room = button->width() - 20 - button->iconSize().width() - 8 - countWidth - 8;
+    const auto shown = QFontMetrics(button->font()).elidedText(full, Qt::ElideRight, std::max(0, room));
+    button->setText(buttonText(shown));
+}
+
+bool Sidebar::eventFilter(QObject* watched, QEvent* event)
+{
+    if (event->type() == QEvent::Resize || event->type() == QEvent::FontChange || event->type() == QEvent::StyleChange) {
+        if (auto* button = qobject_cast<QPushButton*>(watched); button && button->property("fullText").isValid()) {
+            elideTag(button);
+        }
+    }
+    return QWidget::eventFilter(watched, event);
+}
+
+void Sidebar::updateTabOrder()
+{
+    QVector<QWidget*> order{m_collapseToggle};
+    const auto addTags = [&order](const QVector<Entry>& entries) {
+        for (const auto& entry : entries) {
+            order.append(entry.button);
+        }
+    };
+    for (const auto& entry : m_entries) {
+        if (entry.selection.page == Page::Audit) {
+            order.append(m_projectsHeader);
+            addTags(m_projectEntries);
+            order.append(m_appsHeader);
+            addTags(m_appEntries);
+        }
+        order.append(entry.button);
+    }
+    order.append({m_themeToggle, m_settings, m_lock});
+    for (qsizetype i = 1; i < order.size(); ++i) {
+        QWidget::setTabOrder(order[i - 1], order[i]);
     }
 }
 
@@ -317,6 +372,7 @@ void Sidebar::setCounts(const NavCounts& counts, int findingCount)
     }
     rebuildTags(m_projectsLayout, m_projectEntries, counts.projects, Category::Project);
     rebuildTags(m_appsLayout, m_appEntries, counts.apps, Category::App);
+    updateTabOrder();
     m_projectsCount->setText(QString::number(m_projectEntries.size()));
     m_appsCount->setText(QString::number(m_appEntries.size()));
     m_auditBadge->setText(QString::number(findingCount));

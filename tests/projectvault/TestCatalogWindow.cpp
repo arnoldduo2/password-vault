@@ -27,6 +27,7 @@
 #include <QTimer>
 
 #include <QSet>
+#include <QShortcut>
 
 #include <functional>
 
@@ -142,14 +143,15 @@ QWidget* pane(QWidget& parent, const QString& objectName)
 }
 
 // Fills the add-credential dialog. tier: -1 keeps the default rule, 0 Standard, 1 Independent vault.
-void fillMetadata(const QString& name, int typeIndex, const QString& environmentName, int tier)
+void fillMetadata(const QString& name, int typeIndex, const QString& environmentName, int tier,
+                  const QString& projectName = QStringLiteral("New project"))
 {
     auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
     if (!dialog) {
         qFatal("Add credential dialog did not open");
     }
     dialog->findChild<QLineEdit*>(QStringLiteral("recordName"))->setText(name);
-    dialog->findChild<QLineEdit*>(QStringLiteral("recordProject"))->setText(QStringLiteral("New project"));
+    dialog->findChild<QLineEdit*>(QStringLiteral("recordProject"))->setText(projectName);
     dialog->findChild<QLineEdit*>(QStringLiteral("recordService"))->setText(QStringLiteral("New service"));
     auto* environment = dialog->findChild<QComboBox*>(QStringLiteral("recordEnvironment"));
     auto* tierBox = dialog->findChild<QComboBox*>(QStringLiteral("recordTier"));
@@ -349,6 +351,140 @@ int main(int argc, char** argv)
         if (sampleSecret->text().startsWith(QStringLiteral("sample-value-"))) {
             qFatal("Changing the page left the value revealed");
         }
+
+        // Masking on search change, filter pill and theme toggle.
+        const auto revealed = [&] { return sampleSecret->text().startsWith(QStringLiteral("sample-value-")); };
+        navEntry(sample, QStringLiteral("All items"))->click();
+        credentials(sample)->setCurrentRow(0);
+        revealSample();
+        passwordField(sample, QStringLiteral("Search catalog metadata"))->setText(QStringLiteral("claude"));
+        if (revealed()) {
+            qFatal("Changing the search left the value revealed");
+        }
+        passwordField(sample, QStringLiteral("Search catalog metadata"))->clear();
+        credentials(sample)->setCurrentRow(0);
+        revealSample();
+        QPushButton* apiPill = nullptr;
+        for (auto* candidate : sample.findChildren<QPushButton*>()) {
+            if (candidate->isVisible() && candidate->objectName() == QStringLiteral("filterPill")
+                && candidate->text() == QStringLiteral("API keys")) {
+                apiPill = candidate;
+            }
+        }
+        if (!apiPill) {
+            qFatal("API keys filter pill missing");
+        }
+        apiPill->click();
+        if (revealed()) {
+            qFatal("Changing the filter pill left the value revealed");
+        }
+        navEntry(sample, QStringLiteral("All items"))->click();
+        revealSample();
+        {
+            // The toggle persists the theme; restore the user's stored preference afterwards.
+            QSettings ui(QStringLiteral("Vaultwerk"), QStringLiteral("UI"));
+            const bool hadTheme = ui.contains(QStringLiteral("darkMode"));
+            const auto storedTheme = ui.value(QStringLiteral("darkMode"));
+            auto* theme = findButton(sample, QStringLiteral("Switch to dark mode"));
+            theme = theme ? theme : button(sample, QStringLiteral("Switch to light mode"));
+            theme->click();
+            const bool masked = !revealed();
+            theme->click();
+            if (hadTheme) {
+                ui.setValue(QStringLiteral("darkMode"), storedTheme);
+            } else {
+                ui.remove(QStringLiteral("darkMode"));
+            }
+            if (!masked) {
+                qFatal("Toggling the theme left the value revealed");
+            }
+        }
+
+        // Audit badge: the sample account without a linked 2FA seed is a finding, so the badge shows.
+        auto* badge = sample.findChild<QLabel*>(QStringLiteral("navBadge"));
+        if (!badge || !badge->isVisible() || badge->text().toInt() <= 0) {
+            qFatal("Audit badge should show a finding count above 0");
+        }
+
+        // Ctrl+K from another page opens the list and focuses search.
+        navEntry(sample, QStringLiteral("Security audit"))->click();
+        auto* searchShortcut = sample.findChild<QShortcut*>();
+        if (!searchShortcut || !QMetaObject::invokeMethod(searchShortcut, "activated", Qt::DirectConnection)) {
+            qFatal("Search shortcut missing");
+        }
+        auto* sampleSearch = passwordField(sample, QStringLiteral("Search catalog metadata"));
+        if (sample.focusWidget() != sampleSearch || !credentials(sample)->isVisible()) {
+            qFatal("Ctrl+K did not open the list and focus search");
+        }
+
+        // The window holds its 980x640 minimum: the panes fit without widening it.
+        sample.resize(980, 640);
+        application.processEvents();
+        if (sample.width() != 980 || sample.minimumSizeHint().width() > 980) {
+            qFatal("Window could not shrink to 980 px: %d (hint %d)", sample.width(), sample.minimumSizeHint().width());
+        }
+        sample.resize(1220, 760);
+        application.processEvents();
+
+        // Rows elide to their real width rather than a fixed guess.
+        {
+            auto* rows = credentials(sample);
+            auto* name = rows->itemWidget(rows->item(0))->findChild<QLabel*>(QStringLiteral("itemName"));
+            if (!name || name->width() < 150 || name->text() != name->accessibleName()) {
+                qFatal("Row name label clipped or elided needlessly: %d", name ? name->width() : -1);
+            }
+        }
+
+        // A 100-character project name: the count stays visible inside the 240 px sidebar, the list title
+        // elides and New secret keeps its width.
+        auto* newSecret = button(sample, QStringLiteral("New secret"));
+        const auto newSecretWidth = newSecret->width();
+        const auto longProject = QStringLiteral("P").repeated(100);
+        QTimer::singleShot(0, [&] {
+            fillMetadata(QStringLiteral("Long project record"), 0, QStringLiteral("Production"), -1, longProject);
+        });
+        newSecret->click();
+        application.processEvents();
+        auto* sidebar = pane(sample, QStringLiteral("sidebar"));
+        auto* longEntry = tagEntry(sample, "projectName", longProject);
+        auto* longCount = longEntry->findChild<QLabel*>(QStringLiteral("navCount"));
+        const auto countRight = longCount->mapTo(sidebar, QPoint(longCount->width(), 0)).x();
+        if (sidebar->width() != 240 || !longCount->isVisible() || countRight > 240 || navCount(longEntry) != 1
+            || longEntry->text().size() >= longProject.size()) {
+            qFatal("Long project entry: sidebar %d, count right edge %d, text %s",
+                   sidebar->width(), countRight, qPrintable(longEntry->text()));
+        }
+        longEntry->click();
+        application.processEvents();
+        auto* listTitle = sample.findChild<QLabel*>(QStringLiteral("listTitle"));
+        if (listTitle->accessibleName() != longProject || listTitle->text() == longProject
+            || newSecret->width() != newSecretWidth || pane(sample, QStringLiteral("itemList"))->width() != 360) {
+            qFatal("Long title squeezed New secret (%d vs %d) or did not elide", newSecret->width(), newSecretWidth);
+        }
+
+        // Collapsed sidebar: 68 px, tag entries hidden; the Projects header expands it again.
+        button(sample, QStringLiteral("Collapse sidebar"))->click();
+        application.processEvents();
+        if (sidebar->width() != 68 || longEntry->isVisible()) {
+            qFatal("Collapsed sidebar is %d px or still shows tag entries", sidebar->width());
+        }
+        button(sample, QStringLiteral("Toggle projects list"))->click();
+        application.processEvents();
+        if (sidebar->width() != 240 || !tagEntry(sample, "projectName", QStringLiteral("Mobile app"))->isVisible()) {
+            qFatal("Projects header did not expand the sidebar");
+        }
+
+        // Lock in sample mode clears the inspector.
+        navEntry(sample, QStringLiteral("All items"))->click();
+        button(sample, QStringLiteral("Lock vault"))->click();
+        auto* recordTitle = sample.findChild<QLabel*>(QStringLiteral("recordTitle"));
+        bool metadataLeft = false;
+        for (auto* candidate : sample.findChildren<QLabel*>()) {
+            metadataLeft = metadataLeft || candidate->text().contains(QStringLiteral("Protection   "));
+        }
+        if (!recordTitle || !recordTitle->text().isEmpty() || metadataLeft) {
+            qFatal("Locking the sample vault left record details in the inspector");
+        }
     }
     {
         ProjectVault::ProjectVaultWidget window(path);
@@ -369,6 +505,10 @@ int main(int argc, char** argv)
         button(window, QStringLiteral("New secret"))->click();
         if (credentials(window)->count() != 1) {
             qFatal("Saved record did not appear");
+        }
+        // One API key with no rotation interval and no account: no findings, so no audit badge.
+        if (auto* badge = window.findChild<QLabel*>(QStringLiteral("navBadge")); !badge || badge->isVisible()) {
+            qFatal("Audit badge should be hidden at 0 findings");
         }
         button(window, QStringLiteral("Import file"));
         for (auto* candidate : window.findChildren<QPushButton*>()) {
