@@ -20,6 +20,11 @@ class QPushButton;
 
 namespace ProjectVault
 {
+enum class NavIcon;
+
+// The icon for a record's type (shared by the list rows and the inspector header).
+NavIcon recordIcon(const CatalogRecord& record);
+
 // Pane 2: title, "New secret", search (Ctrl+K), filter pills on All items, and two-line rows.
 // Rows show metadata only (name, username or variable, environment); never a secret value.
 class ItemListPane final : public QWidget

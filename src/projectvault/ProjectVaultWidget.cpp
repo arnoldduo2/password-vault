@@ -8,6 +8,7 @@
 #include "CloudBackup.h"
 #include "AuditEngine.h"
 #include "DeviceProtection.h"
+#include "EnvLine.h"
 #include "InspectorPane.h"
 #include "ItemListPane.h"
 #include "Navigation.h"
@@ -364,6 +365,9 @@ void ProjectVaultWidget::applyTheme(bool dark, bool persist)
     }
     if (m_list) {
         m_list->setDarkMode(dark);
+    }
+    if (m_inspector) {
+        m_inspector->setDarkMode(dark);
     }
     applyTitleBarTheme(this, dark);
     if (persist) {
@@ -1340,6 +1344,13 @@ QWidget* ProjectVaultWidget::createWorkspace()
             copyPayload();
         }
     });
+    connect(m_inspector, &InspectorPane::copyEnvRequested, this, [this] {
+        if (m_sample) {
+            requestSampleAction(false);
+        } else {
+            copyPayload(true);
+        }
+    });
     connect(m_inspector, &InspectorPane::storeValueRequested, this, [this] { storePayload(false); });
     connect(m_inspector, &InspectorPane::importFileRequested, this, [this] { storePayload(true); });
     connect(m_inspector, &InspectorPane::exportFileRequested, this, &ProjectVaultWidget::exportPayload);
@@ -1744,7 +1755,7 @@ void ProjectVaultWidget::exportPayload()
     m_inspector->setStatus(written ? tr("Credential file exported.") : tr("Could not write the exported credential file."));
 }
 
-void ProjectVaultWidget::copyPayload()
+void ProjectVaultWidget::copyPayload(bool asEnv)
 {
 #ifdef VAULTWERK_ENABLE_PROTECTED_CLIPBOARD
     const auto index = selectedRecord();
@@ -1772,17 +1783,27 @@ void ProjectVaultWidget::copyPayload()
         value->fill(QChar());
         value.reset();
     }
+    // Copy as .env places `VARIABLE=value` (see envLine) through the same approval and clipboard path.
+    const bool envLineCopy = asEnv && !otp && value && !record.variable.isEmpty();
+    QString line;
+    if (envLineCopy) {
+        line = envLine(record.variable, *value);
+    }
     const auto copied = otp ? !code.isEmpty() && m_clipboard.publish(winId(), code)
-                            : value && m_clipboard.publish(winId(), *value);
+                        : envLineCopy ? m_clipboard.publish(winId(), line)
+                                      : value && m_clipboard.publish(winId(), *value);
     if (value) {
         value->fill(QChar());
     }
+    line.fill(QChar());
     code.fill(QChar());
     if (copied) {
         m_clipExpiry->start(20000);
         m_inspector->startCountdown(20000);
     }
-    m_inspector->setStatus(copied ? (otp ? tr("Current code copied for 20 seconds.") : tr("Copied for 20 seconds."))
+    m_inspector->setStatus(copied ? (otp ? tr("Current code copied for 20 seconds.")
+                                         : envLineCopy ? tr("Copied as a .env line for 20 seconds.")
+                                                       : tr("Copied for 20 seconds."))
                       : otp  ? tr("Could not unlock the seed or compute a code from it.")
                              : tr("Could not unlock or copy the credential."));
 #endif

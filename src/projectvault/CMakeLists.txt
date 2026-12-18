@@ -9,6 +9,7 @@ add_library(vaultwerk_ui STATIC
     CloudBackup.cpp
     CloudBackupTransfer.cpp
     DeviceProtection.cpp
+    EnvLine.cpp
     InspectorPane.cpp
     ItemListPane.cpp
     Navigation.cpp

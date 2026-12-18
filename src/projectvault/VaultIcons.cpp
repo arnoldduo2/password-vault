@@ -342,6 +342,48 @@ QIcon renderNavIcon(NavIcon kind, const QColor& color, int size)
         p.drawLine(QPointF(m + w * 0.12, s * 0.5), QPointF(s - m - w * 0.12, s * 0.5));
         break;
     }
+    case NavIcon::Edit: {
+        // Pencil.
+        p.drawLine(QPointF(s * 0.22, s * 0.78), QPointF(s * 0.30, s * 0.58));
+        p.drawLine(QPointF(s * 0.22, s * 0.78), QPointF(s * 0.42, s * 0.70));
+        p.drawLine(QPointF(s * 0.30, s * 0.58), QPointF(s * 0.62, s * 0.26));
+        p.drawLine(QPointF(s * 0.42, s * 0.70), QPointF(s * 0.74, s * 0.38));
+        p.drawLine(QPointF(s * 0.62, s * 0.26), QPointF(s * 0.74, s * 0.38));
+        break;
+    }
+    case NavIcon::Copy: {
+        // Two overlapping sheets.
+        p.drawRoundedRect(QRectF(s * 0.36, s * 0.36, w * 0.52, w * 0.52), 2.0, 2.0);
+        QPainterPath back;
+        back.moveTo(s * 0.30, s * 0.64);
+        back.lineTo(s * 0.20, s * 0.64);
+        back.lineTo(s * 0.20, s * 0.20);
+        back.lineTo(s * 0.64, s * 0.20);
+        back.lineTo(s * 0.64, s * 0.30);
+        p.drawPath(back);
+        break;
+    }
+    case NavIcon::Eye:
+    case NavIcon::EyeOff: {
+        QPainterPath lid;
+        lid.moveTo(s * 0.10, s * 0.5);
+        lid.quadTo(s * 0.5, s * 0.14, s * 0.90, s * 0.5);
+        lid.quadTo(s * 0.5, s * 0.86, s * 0.10, s * 0.5);
+        p.drawPath(lid);
+        p.drawEllipse(QPointF(s * 0.5, s * 0.5), s * 0.11, s * 0.11);
+        if (kind == NavIcon::EyeOff) {
+            p.drawLine(QPointF(s * 0.20, s * 0.82), QPointF(s * 0.80, s * 0.18));
+        }
+        break;
+    }
+    case NavIcon::Terminal: {
+        // Prompt chevron and cursor line inside a frame.
+        p.drawRoundedRect(QRectF(m, m + w * 0.08, w, w * 0.84), 2.5, 2.5);
+        p.drawLine(QPointF(s * 0.32, s * 0.40), QPointF(s * 0.44, s * 0.50));
+        p.drawLine(QPointF(s * 0.44, s * 0.50), QPointF(s * 0.32, s * 0.60));
+        p.drawLine(QPointF(s * 0.54, s * 0.62), QPointF(s * 0.68, s * 0.62));
+        break;
+    }
     }
 
     p.end();

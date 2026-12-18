@@ -39,7 +39,12 @@ enum class NavIcon
     KeyGenerator,
     Search,
     Plus,
-    Avatar
+    Avatar,
+    Edit,
+    Copy,
+    Eye,
+    EyeOff,
+    Terminal
 };
 
 // Icon colours for each theme. Kept here so that no other source file carries colour literals.

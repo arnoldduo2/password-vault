@@ -733,3 +733,133 @@ QWidget#auditPage,
 QWidget#pagePlaceholder {
     background-color: #101414;
 }
+
+/* ---- Inspector (Stitch "Main Vault" and "Key & Credential Inspector") ---- */
+
+QLabel#recordTitle {
+    font-family: "Space Grotesk", "Segoe UI", sans-serif;
+    font-size: 16pt;
+    font-weight: 600;
+}
+
+QFrame#inspectorHeader {
+    background: transparent;
+    border: none;
+    border-bottom: 1px solid #3E4947;
+}
+
+QLabel#typeTile {
+    background-color: #80D5CB;
+    border: none;
+    border-radius: 8px;
+}
+
+QLabel#rotatedAge {
+    color: #BDC9C6;
+    font-size: 9pt;
+}
+
+QTabWidget#inspectorTabs::pane {
+    border: none;
+    background: transparent;
+}
+
+QTabWidget#inspectorTabs QTabBar::tab {
+    padding: 8px 14px;
+}
+
+QScrollArea#inspectorScroll,
+QScrollArea#inspectorScroll QWidget#qt_scrollarea_viewport,
+QWidget#credentialsPage,
+QWidget#chipHost,
+QWidget#specGrid {
+    background: transparent;
+    border: none;
+}
+
+QFrame#fieldsCard {
+    background-color: #101414;
+    border: 1px solid #3E4947;
+    border-radius: 8px;
+}
+
+QFrame#fieldRow {
+    background: transparent;
+    border: none;
+    border-top: 1px solid #3E4947;
+}
+
+QFrame#fieldRow[first="true"] {
+    border-top: none;
+}
+
+QLabel#fieldCaption,
+QLabel#specLabel,
+QLabel#cardTitle {
+    color: #BDC9C6;
+    font-size: 8.5pt;
+    font-weight: 500;
+}
+
+QLabel#fieldValue,
+QLabel#specValue,
+QLabel#policyValue,
+QLabel#historyRow,
+QLabel#findingRow,
+QLabel#notesText {
+    color: #E0E3E1;
+}
+
+QLabel#fieldValueMono {
+    color: #E0E3E1;
+    font-family: "Geist Mono", "Cascadia Mono", Consolas, monospace;
+    font-size: 9.5pt;
+    font-weight: 500;
+}
+
+QLabel#specValue {
+    font-weight: 600;
+}
+
+QFrame#specCard,
+QFrame#metaCard {
+    background-color: #181C1C;
+    border: 1px solid #3E4947;
+    border-radius: 8px;
+}
+
+QLabel#chip {
+    background-color: #262B2A;
+    color: #BDC9C6;
+    border: 1px solid #3E4947;
+    border-radius: 10px;
+    padding: 2px 9px;
+    font-size: 8.5pt;
+    font-weight: 500;
+}
+
+QPushButton#iconButton {
+    background-color: #101414;
+    border: 1px solid #3E4947;
+    border-radius: 6px;
+    padding: 0px;
+    min-height: 0px;
+}
+
+QPushButton#iconButton:hover {
+    background-color: #262B2A;
+}
+
+QPushButton#linkButton {
+    background: transparent;
+    border: none;
+    color: #80D5CB;
+    padding: 0px;
+    min-height: 0px;
+    text-align: left;
+    font-weight: 500;
+}
+
+QPushButton#linkButton:hover {
+    text-decoration: underline;
+}

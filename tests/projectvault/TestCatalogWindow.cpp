@@ -2,12 +2,15 @@
  * SPDX-License-Identifier: GPL-3.0-only
  */
 
+#include "projectvault/AuditEngine.h"
+#include "projectvault/InspectorPane.h"
 #include "projectvault/ProjectVaultWidget.h"
 #include "crypto/Crypto.h"
 
 #include <QAction>
 #include <QApplication>
 #include <QCheckBox>
+#include <QDate>
 #include <QComboBox>
 #include <QDateEdit>
 #include <QDialog>
@@ -16,6 +19,7 @@
 #include <QFileInfo>
 #include <QInputDialog>
 #include <QLabel>
+#include <QLocale>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMessageBox>
@@ -29,6 +33,7 @@
 #include <QSet>
 #include <QShortcut>
 
+#include <algorithm>
 #include <functional>
 
 namespace
@@ -229,6 +234,125 @@ void openAutomaticBackups(QWidget& window, const std::function<void(QWidget*)>& 
     }
     qFatal("Settings button missing");
 }
+
+// A visible label with exactly this text, or nullptr.
+QLabel* labelWithText(QWidget& parent, const QString& text)
+{
+    for (auto* candidate : parent.findChildren<QLabel*>()) {
+        if (candidate->isVisible() && candidate->text() == text) {
+            return candidate;
+        }
+    }
+    return nullptr;
+}
+
+// Visible labels with this object name, in layout (top to bottom) order.
+QStringList labelTexts(QWidget& parent, const QString& objectName)
+{
+    QVector<QLabel*> found;
+    for (auto* candidate : parent.findChildren<QLabel*>(objectName)) {
+        if (candidate->isVisible()) {
+            found.append(candidate);
+        }
+    }
+    std::sort(found.begin(), found.end(), [](QLabel* a, QLabel* b) {
+        return a->mapTo(a->window(), QPoint()).y() < b->mapTo(b->window(), QPoint()).y();
+    });
+    QStringList texts;
+    for (auto* label : found) {
+        texts.append(label->text());
+    }
+    return texts;
+}
+
+QString dateText(const QDate& date)
+{
+    return QLocale::c().toString(date, QStringLiteral("MMM d, yyyy"));
+}
+
+void testInspectorLayouts()
+{
+    const auto today = QDate::currentDate();
+    ProjectVault::InspectorPane pane;
+    pane.setSampleMode(true);
+    pane.resize(560, 820);
+    pane.show();
+    QApplication::processEvents();
+
+    ProjectVault::CatalogRecord record;
+    record.id = QUuid::createUuid();
+    record.name = QStringLiteral("Synthetic API key");
+    record.type = QStringLiteral("API key");
+    record.environment = QStringLiteral("Production");
+    record.variable = QStringLiteral("SYNTHETIC_API_KEY");
+    record.hasPayload = true;
+    record.rotationDays = 90;
+    record.history = {today.addDays(-12).toString(Qt::ISODate), today.addDays(-102).toString(Qt::ISODate)};
+    record.rotated = record.history.first();
+    pane.showRecord(record, {});
+    QApplication::processEvents();
+
+    // Header: environment pill and the age of the last rotation.
+    if (!labelWithText(pane, QStringLiteral("Production")) || !labelWithText(pane, QStringLiteral("Rotated 12 days ago"))) {
+        qFatal("Inspector header lacks the environment pill or the rotation age");
+    }
+    // Rotation policy card and "Copy as .env" with a variable name.
+    const auto due = ProjectVault::nextDue(record);
+    if (!labelWithText(pane, QStringLiteral("Every 90 days \u00B7 Next due %1").arg(dateText(due)))) {
+        qFatal("Rotation policy card text is wrong");
+    }
+    if (!findButton(pane, QStringLiteral("Copy as .env"))) {
+        qFatal("Copy as .env missing for a record with a variable name");
+    }
+    int envRequests = 0;
+    QObject::connect(&pane, &ProjectVault::InspectorPane::copyEnvRequested, [&envRequests] { ++envRequests; });
+    button(pane, QStringLiteral("Copy as .env"))->click();
+    if (envRequests != 1) {
+        qFatal("Copy as .env did not emit copyEnvRequested");
+    }
+
+    // Rotation history tab: newest first.
+    pane.showRotationTab();
+    QApplication::processEvents();
+    const auto rows = labelTexts(pane, QStringLiteral("historyRow"));
+    if (rows != QStringList{dateText(today.addDays(-12)), dateText(today.addDays(-102))}) {
+        qFatal("Rotation history rows are wrong: %s", qPrintable(rows.join(QLatin1Char('|'))));
+    }
+
+    // No interval, no variable, no history.
+    ProjectVault::CatalogRecord plain;
+    plain.id = QUuid::createUuid();
+    plain.name = QStringLiteral("Synthetic login");
+    plain.type = QStringLiteral("Password");
+    pane.showRecord(plain, {});
+    QApplication::processEvents();
+    if (!labelWithText(pane, QStringLiteral("No rotation")) || !labelWithText(pane, QStringLiteral("Never rotated"))) {
+        qFatal("Inspector should read No rotation and Never rotated for a plain record");
+    }
+    if (findButton(pane, QStringLiteral("Copy as .env"))) {
+        qFatal("Copy as .env shown without a variable name");
+    }
+    pane.showRotationTab();
+    QApplication::processEvents();
+    if (!labelWithText(pane, QStringLiteral("No rotations recorded yet"))) {
+        qFatal("Empty rotation history message missing");
+    }
+
+    // SSH record: spec cards for Algorithm and File name.
+    ProjectVault::CatalogRecord ssh;
+    ssh.id = QUuid::createUuid();
+    ssh.name = QStringLiteral("Synthetic deploy key");
+    ssh.type = QStringLiteral("SSH private key");
+    ssh.algorithm = QStringLiteral("Ed25519");
+    ssh.protection = QStringLiteral("Independent vault");
+    ssh.hasPayload = true;
+    pane.showRecord(ssh, {});
+    QApplication::processEvents();
+    if (!labelWithText(pane, QStringLiteral("Algorithm")) || !labelWithText(pane, QStringLiteral("Ed25519"))
+        || !labelWithText(pane, QStringLiteral("File name")) || !findButton(pane, QStringLiteral("Reveal"))) {
+        qFatal("SSH record lacks its Algorithm or File name card, or the Reveal key button");
+    }
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -237,6 +361,7 @@ int main(int argc, char** argv)
     if (!Crypto::init()) {
         qFatal("Cryptography initialization failed");
     }
+    testInspectorLayouts();
     QTemporaryDir directory;
     if (!directory.isValid()) {
         qFatal("Test directory creation failed");
@@ -480,7 +605,7 @@ int main(int argc, char** argv)
         auto* recordTitle = sample.findChild<QLabel*>(QStringLiteral("recordTitle"));
         bool metadataLeft = false;
         for (auto* candidate : sample.findChildren<QLabel*>()) {
-            metadataLeft = metadataLeft || candidate->text().contains(QStringLiteral("Protection   "));
+            metadataLeft = metadataLeft || (candidate->objectName() == QStringLiteral("rotatedAge") && !candidate->text().isEmpty());
         }
         if (!recordTitle || !recordTitle->text().isEmpty() || metadataLeft) {
             qFatal("Locking the sample vault left record details in the inspector");
@@ -611,7 +736,7 @@ int main(int argc, char** argv)
     // Username and custom environment: shown in the inspector and the row subtitle, and searchable.
     bool usernameShown = false;
     for (auto* candidate : reopened.findChildren<QLabel*>()) {
-        usernameShown = usernameShown || candidate->text().contains(QStringLiteral("Username   synthetic-login@example.test"));
+        usernameShown = usernameShown || candidate->text() == QStringLiteral("synthetic-login@example.test");
     }
     if (!usernameShown || !rowSubtitle(rows, 0).contains(QStringLiteral("QA sandbox"))) {
         qFatal("Username or custom environment missing from the workspace: %s", qPrintable(rowSubtitle(rows, 0)));

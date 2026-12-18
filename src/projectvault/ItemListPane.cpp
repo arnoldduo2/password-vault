@@ -24,13 +24,7 @@
 
 namespace ProjectVault
 {
-namespace
-{
-constexpr int PaneWidth = 360;
-constexpr int IdRole = Qt::UserRole;
-constexpr int IconRole = Qt::UserRole + 1;
-
-NavIcon iconFor(const CatalogRecord& record)
+NavIcon recordIcon(const CatalogRecord& record)
 {
     if (record.isAccount) {
         return NavIcon::Login;
@@ -58,6 +52,12 @@ NavIcon iconFor(const CatalogRecord& record)
     }
     return NavIcon::Vault;
 }
+
+namespace
+{
+constexpr int PaneWidth = 360;
+constexpr int IdRole = Qt::UserRole;
+constexpr int IconRole = Qt::UserRole + 1;
 
 // Second row line: the username for an account; for a secret, its variable (or a masked hint) and environment.
 QString subtitleFor(const CatalogRecord& record)
@@ -239,7 +239,7 @@ void ItemListPane::setItems(const QString& title, const QVector<CatalogRecord>& 
             const auto& record = records[index];
             auto* item = new QListWidgetItem();
             item->setData(IdRole, record.id);
-            item->setData(IconRole, static_cast<int>(iconFor(record)));
+            item->setData(IconRole, static_cast<int>(recordIcon(record)));
             item->setData(Qt::AccessibleTextRole, record.name);
             item->setToolTip(record.name);
             auto* row = new QFrame();

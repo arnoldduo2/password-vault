@@ -67,7 +67,7 @@ private:
     void revokeClipboard();
     void requestSampleAction(bool reveal);
     void revealPayload();
-    void copyPayload();
+    void copyPayload(bool asEnv = false);
     void storePayload(bool importFile);
     void storeSharedPayload(bool importFile);
     std::optional<QString> readTextValue(const CatalogRecord& record, const QSharedPointer<CompositeKey>& key) const;
