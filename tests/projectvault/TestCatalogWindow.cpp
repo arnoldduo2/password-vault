@@ -12,6 +12,7 @@
 #include "projectvault/PayloadStore.h"
 #include "projectvault/ProjectVaultWidget.h"
 #include "projectvault/RecordDialog.h"
+#include "projectvault/VaultFonts.h"
 #include "crypto/Crypto.h"
 #include "keys/CompositeKey.h"
 #include "keys/PasswordKey.h"
@@ -19,6 +20,7 @@
 #include <QAction>
 #include <QApplication>
 #include <QCheckBox>
+#include <QClipboard>
 #include <QDate>
 #include <QComboBox>
 #include <QDateEdit>
@@ -26,8 +28,11 @@
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QFileInfo>
+#include <QFontDatabase>
 #include <QInputDialog>
+#include <QKeyEvent>
 #include <QLabel>
+#include <QLayout>
 #include <QLocale>
 #include <QLineEdit>
 #include <QListWidget>
@@ -1623,9 +1628,9 @@ void testAuditRun()
     window.resize(1220, 820);
     window.show();
     QApplication::processEvents();
-    passwordField(window, QStringLiteral("Catalog master password"))->setText(password);
-    passwordField(window, QStringLiteral("Confirm master password"))->setText(password);
-    button(window, QStringLiteral("Create encrypted catalog"))->click();
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    passwordField(window, QStringLiteral("Confirm master key"))->setText(password);
+    button(window, QStringLiteral("Create encrypted vault"))->click();
 
     const auto addAccount = [&](const QString& name, const QString& value) {
         navEntry(window, QStringLiteral("Logins"))->click();
@@ -1836,8 +1841,8 @@ void testAuditRun()
     if (anyLabelContains(*page, QStringLiteral("Audit alpha")) || anyLabelContains(*page, QStringLiteral("Audit beta"))) {
         qFatal("Lock left audit names on the page");
     }
-    passwordField(window, QStringLiteral("Catalog master password"))->setText(password);
-    button(window, QStringLiteral("Unlock catalog"))->click();
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    button(window, QStringLiteral("Unlock vault"))->click();
     navEntry(window, QStringLiteral("Security audit"))->click();
     QApplication::processEvents();
     if (overviewCardValue(*page, QStringLiteral("Reused passwords")) != QStringLiteral("Run audit to check")) {
@@ -1849,12 +1854,321 @@ void testAuditRun()
     }
 }
 
+// Bundled fonts register once; a missing or invalid file is skipped without a crash.
+void testBundledFonts()
+{
+    if (!ProjectVault::loadFontFiles({QStringLiteral(":/vaultwerk/fonts/missing.ttf"),
+                                      QStringLiteral(":/vaultwerk/vaultwerk-light.qss"),
+                                      QStringLiteral("Z:/no/such/font.ttf")})
+             .isEmpty()) {
+        qFatal("A missing or invalid font file registered a family");
+    }
+    const auto loaded = ProjectVault::loadBundledFonts();
+    const auto families = QFontDatabase::families();
+    for (const auto& family : {QStringLiteral("Space Grotesk"), QStringLiteral("Geist"), QStringLiteral("Geist Mono")}) {
+        if (!loaded.contains(family) || !families.contains(family)) {
+            qFatal("Bundled font family %s not registered (loaded: %s)", qPrintable(family),
+                   qPrintable(loaded.join(QStringLiteral(", "))));
+        }
+    }
+    if (ProjectVault::loadBundledFonts() != loaded) {
+        qFatal("Loading the bundled fonts twice gave a different result");
+    }
+}
+
+// Visible widgets that Tab reaches, in focus-chain order, starting at `start`.
+QList<QWidget*> tabChain(QWidget* start)
+{
+    QList<QWidget*> chain;
+    QWidget* current = start;
+    do {
+        if (current->isVisible() && current->isEnabled() && (current->focusPolicy() & Qt::TabFocus)) {
+            chain.append(current);
+        }
+        current = current->nextInFocusChain();
+    } while (current && current != start && chain.size() < 500);
+    return chain;
+}
+
+// Unlock page (Stitch "Master Key Unlock"), show/hide key, Ctrl+L and tab order.
+void testUnlockPage()
+{
+    QTemporaryDir directory;
+    if (!directory.isValid()) {
+        qFatal("Test directory creation failed");
+    }
+    ProjectVault::ProjectVaultWidget window(directory.filePath(QStringLiteral("catalog.kdbx")));
+    window.show();
+    QApplication::processEvents();
+
+    auto* card = window.findChild<QWidget*>(QStringLiteral("unlockCard"));
+    if (!card || !card->isVisible() || card->width() != 448) {
+        qFatal("Unlock card should be 448 px wide: %d", card ? card->width() : -1);
+    }
+    for (const auto* name : {"unlockTopBar", "unlockFooter", "unlockIconTile"}) {
+        if (auto* part = window.findChild<QWidget*>(QString::fromLatin1(name)); !part || !part->isVisible()) {
+            qFatal("Unlock page part missing: %s", name);
+        }
+    }
+    // The card is centred horizontally on the page.
+    auto* page = window.findChild<QWidget*>(QStringLiteral("unlockPage"));
+    const int left = card->mapTo(page, QPoint(0, 0)).x();
+    if (std::abs(left - (page->width() - card->width() - left)) > 2) {
+        qFatal("Unlock card is not centred: left %d of %d", left, page->width());
+    }
+    // No Windows Hello, security key, passkey or leak-check controls in this release.
+    const QStringList banned{QStringLiteral("touch id"), QStringLiteral("yubikey"), QStringLiteral("passkey"),
+                             QStringLiteral("windows hello"), QStringLiteral("security key"), QStringLiteral("leak")};
+    for (auto* widget : page->findChildren<QWidget*>()) {
+        QString text = widget->accessibleName();
+        if (auto* asLabel = qobject_cast<QLabel*>(widget)) {
+            text += asLabel->text();
+        } else if (auto* asButton = qobject_cast<QPushButton*>(widget)) {
+            text += asButton->text();
+        }
+        for (const auto& word : banned) {
+            if (text.contains(word, Qt::CaseInsensitive)) {
+                qFatal("Unlock page shows an out-of-scope item: %s", qPrintable(text));
+            }
+        }
+    }
+    // Wrapped text never squeezes the card's rows: every visible part gets at least its hinted height.
+    const auto cardFits = [card](const char* when) {
+        QApplication::processEvents();
+        for (auto* part : card->findChildren<QWidget*>(Qt::FindDirectChildrenOnly)) {
+            const int needed = part->hasHeightForWidth() ? part->heightForWidth(part->width()) : part->sizeHint().height();
+            if (part->isVisible() && part->height() < needed) {
+                qFatal("Unlock card squeezes %s %s (%d < %d) %s", part->metaObject()->className(),
+                       qPrintable(part->objectName()), part->height(), needed, when);
+            }
+        }
+    };
+    cardFits("on first show");
+    button(window, QStringLiteral("Create encrypted vault"));
+    button(window, QStringLiteral("Restore from backup"));
+    auto* sampleButton = button(window, QStringLiteral("Open sample vault"));
+    if (labelWithText(window, QStringLiteral("Create your vault")) == nullptr) {
+        qFatal("Create title missing");
+    }
+
+    // Tab order on the unlock page: key, confirm, create, restore, sample, theme toggle.
+    auto* key = passwordField(window, QStringLiteral("Master key"));
+    auto* confirm = passwordField(window, QStringLiteral("Confirm master key"));
+    {
+        const auto chain = tabChain(key);
+        const QList<QWidget*> expected{key,
+                                       confirm,
+                                       button(window, QStringLiteral("Create encrypted vault")),
+                                       button(window, QStringLiteral("Restore from backup")),
+                                       sampleButton,
+                                       findButton(window, QStringLiteral("Switch to dark mode"))
+                                           ? findButton(window, QStringLiteral("Switch to dark mode"))
+                                           : button(window, QStringLiteral("Switch to light mode"))};
+        if (chain.mid(0, expected.size()) != expected) {
+            QStringList names;
+            for (auto* widget : chain.mid(0, 8)) {
+                names << widget->metaObject()->className() + QStringLiteral(":") + widget->accessibleName();
+            }
+            qFatal("Unlock page tab order wrong: %s", qPrintable(names.join(QStringLiteral(", "))));
+        }
+    }
+
+    // Show/hide master key: both fields switch together; a shown key cannot be copied or cut.
+    auto* showKey = window.findChild<QAction*>(QStringLiteral("showMasterKey"));
+    if (!showKey || showKey->text() != QStringLiteral("Show master key") || key->echoMode() != QLineEdit::Password) {
+        qFatal("Show master key action missing or key not hidden by default");
+    }
+    const auto dummyKey = QStringLiteral("dummy-unlock-page-key");
+    key->setText(dummyKey);
+    showKey->trigger();
+    if (key->echoMode() != QLineEdit::Normal || confirm->echoMode() != QLineEdit::Normal
+        || showKey->text() != QStringLiteral("Hide master key") || key->contextMenuPolicy() != Qt::NoContextMenu) {
+        qFatal("Show master key did not show both fields");
+    }
+    {
+        // The same key events do copy from an ordinary field, so the check below is not vacuous.
+        QLineEdit probe(QStringLiteral("probe-text"));
+        probe.selectAll();
+        QApplication::clipboard()->setText(QStringLiteral("clipboard-before"));
+        const auto combo = QKeySequence(QKeySequence::Copy)[0];
+        QKeyEvent press(QEvent::KeyPress, combo.key(), combo.keyboardModifiers());
+        QApplication::sendEvent(&probe, &press);
+        if (QApplication::clipboard()->text() != QStringLiteral("probe-text")) {
+            qFatal("Clipboard probe failed; the master key copy check would be vacuous");
+        }
+    }
+    QApplication::clipboard()->setText(QStringLiteral("clipboard-before"));
+    key->setFocus();
+    key->selectAll();
+    for (const auto& sequence : {QKeySequence(QKeySequence::Copy), QKeySequence(QKeySequence::Cut)}) {
+        const auto combo = sequence[0];
+        QKeyEvent press(QEvent::KeyPress, combo.key(), combo.keyboardModifiers());
+        QApplication::sendEvent(key, &press);
+    }
+    if (QApplication::clipboard()->text() == dummyKey || key->text() != dummyKey) {
+        qFatal("A shown master key was copied or cut");
+    }
+    showKey->trigger();
+    if (key->echoMode() != QLineEdit::Password || confirm->echoMode() != QLineEdit::Password) {
+        qFatal("Hide master key did not hide both fields");
+    }
+    showKey->trigger();
+
+    // A mismatched confirmation is refused with a message; the card grows to fit it and both fields clear
+    // only on a real unlock attempt.
+    confirm->setText(QStringLiteral("different-dummy-key"));
+    button(window, QStringLiteral("Create encrypted vault"))->click();
+    if (!labelWithText(window, QStringLiteral("Enter the same non-empty master key in both fields."))) {
+        qFatal("Mismatched master keys were not refused");
+    }
+    cardFits("after an error message");
+    confirm->clear();
+
+    // Using the page (sample vault) clears and hides the key.
+    sampleButton->click();
+    QApplication::processEvents();
+    if (!key->text().isEmpty() || key->echoMode() != QLineEdit::Password || showKey->isChecked()) {
+        qFatal("Leaving the unlock page left the master key filled or shown");
+    }
+    if (ProjectVault::ProjectVaultWidgetTestAccess::records(window).isEmpty()) {
+        qFatal("Sample vault opened without records");
+    }
+
+    // Main window tab order: sidebar, then item list, then inspector; never back.
+    navEntry(window, QStringLiteral("All items"))->click();
+    credentials(window)->setCurrentRow(0);
+    QApplication::processEvents();
+    {
+        auto* sidebar = pane(window, QStringLiteral("sidebar"));
+        auto* list = pane(window, QStringLiteral("itemList"));
+        auto* inspector = pane(window, QStringLiteral("inspector"));
+        QWidget* first = nullptr;
+        for (auto* candidate : sidebar->findChildren<QWidget*>()) {
+            if (candidate->isVisible() && (candidate->focusPolicy() & Qt::TabFocus)) {
+                first = candidate;
+                break;
+            }
+        }
+        const auto chain = tabChain(sidebar->isAncestorOf(first) ? first : sidebar);
+        int stage = 0;
+        QList<int> seen;
+        for (auto* widget : chain) {
+            const int area = sidebar->isAncestorOf(widget) ? 0 : list->isAncestorOf(widget) ? 1
+                             : inspector->isAncestorOf(widget)                               ? 2
+                                                                                             : -1;
+            if (area < 0) {
+                continue;
+            }
+            if (area < stage) {
+                qFatal("Tab order goes back from pane %d to pane %d at %s %s", stage, area,
+                       widget->metaObject()->className(), qPrintable(widget->accessibleName()));
+            }
+            stage = area;
+            if (!seen.contains(area)) {
+                seen.append(area);
+            }
+        }
+        if (seen != QList<int>{0, 1, 2}) {
+            qFatal("Tab does not reach sidebar, list and inspector in order (%lld panes)", static_cast<long long>(seen.size()));
+        }
+    }
+
+    // Ctrl+L locks: unlock page shown, records and selection cleared, key empty.
+    auto* lockShortcut = window.findChild<QShortcut*>(QStringLiteral("lockShortcut"));
+    if (!lockShortcut || lockShortcut->key() != QKeySequence(QStringLiteral("Ctrl+L"))
+        || !QMetaObject::invokeMethod(lockShortcut, "activated", Qt::DirectConnection)) {
+        qFatal("Lock shortcut missing");
+    }
+    QApplication::processEvents();
+    auto* recordTitle = window.findChild<QLabel*>(QStringLiteral("recordTitle"));
+    if (!card->isVisible() || !ProjectVault::ProjectVaultWidgetTestAccess::records(window).isEmpty()
+        || credentials(window)->count() != 0 || (recordTitle && !recordTitle->text().isEmpty()) || !key->text().isEmpty()
+        || window.focusWidget() != key) {
+        qFatal("Ctrl+L did not lock and clear the vault");
+    }
+    // Ctrl+L on the unlock page does nothing harmful.
+    QMetaObject::invokeMethod(lockShortcut, "activated", Qt::DirectConnection);
+    if (!card->isVisible()) {
+        qFatal("Ctrl+L on the unlock page changed the page");
+    }
+
+    // 980x640: the unlock card still fits.
+    window.resize(980, 640);
+    QApplication::processEvents();
+    if (window.width() != 980 || card->width() != 448 || card->mapTo(&window, QPoint(0, card->height())).y() > window.height()) {
+        qFatal("Unlock page does not fit 980x640");
+    }
+    cardFits("at 980x640");
+}
+
+// Optional visual check: with VAULTWERK_SCREENSHOT_DIR set, saves offscreen grabs of every page in both
+// themes (sample vault only). Not a pass/fail check; skipped when the variable is unset.
+void saveScreenshots()
+{
+    const auto target = qEnvironmentVariable("VAULTWERK_SCREENSHOT_DIR");
+    if (target.isEmpty() || !QDir().mkpath(target)) {
+        return;
+    }
+    QSettings ui(QStringLiteral("Vaultwerk"), QStringLiteral("UI"));
+    const bool hadTheme = ui.contains(QStringLiteral("darkMode"));
+    const auto storedTheme = ui.value(QStringLiteral("darkMode"));
+    QTemporaryDir directory;
+    ProjectVault::ProjectVaultWidget window(directory.filePath(QStringLiteral("catalog.kdbx")));
+    window.resize(1280, 800);
+    window.show();
+    const auto toggle = [&window] {
+        auto* theme = findButton(window, QStringLiteral("Switch to dark mode"));
+        (theme ? theme : button(window, QStringLiteral("Switch to light mode")))->click();
+        QApplication::processEvents();
+    };
+    const auto shoot = [&](const QString& name) {
+        for (int pass = 0; pass < 2; ++pass) {
+            QApplication::processEvents();
+            const bool dark = findButton(window, QStringLiteral("Switch to light mode")) != nullptr;
+            window.grab().save(QDir(target).filePath(name + (dark ? QStringLiteral("-dark.png") : QStringLiteral("-light.png"))));
+            toggle();
+        }
+    };
+    shoot(QStringLiteral("unlock"));
+    button(window, QStringLiteral("Open sample vault"))->click();
+    shoot(QStringLiteral("overview"));
+    navEntry(window, QStringLiteral("All items"))->click();
+    credentials(window)->setCurrentRow(0);
+    shoot(QStringLiteral("list-inspector"));
+    navEntry(window, QStringLiteral("Security audit"))->click();
+    shoot(QStringLiteral("audit"));
+    navEntry(window, QStringLiteral("Key generator"))->click();
+    shoot(QStringLiteral("generator"));
+    navEntry(window, QStringLiteral("All items"))->click();
+    credentials(window)->setCurrentRow(0);
+    for (int pass = 0; pass < 2; ++pass) {
+        QTimer::singleShot(0, [&target] {
+            auto* dialog = recordDialog();
+            QApplication::processEvents();
+            const bool dark = qApp->styleSheet().contains(QStringLiteral("Dark Theme"));
+            dialog->grab().save(QDir(target).filePath(dark ? QStringLiteral("record-dialog-dark.png")
+                                                          : QStringLiteral("record-dialog-light.png")));
+            dialog->reject();
+        });
+        button(window, QStringLiteral("New secret"))->click();
+        toggle();
+    }
+    if (hadTheme) {
+        ui.setValue(QStringLiteral("darkMode"), storedTheme);
+    } else {
+        ui.remove(QStringLiteral("darkMode"));
+    }
+}
+
 int main(int argc, char** argv)
 {
     QApplication application(argc, argv);
     if (!Crypto::init()) {
         qFatal("Cryptography initialization failed");
     }
+    testBundledFonts();
+    testUnlockPage();
+    saveScreenshots();
     testInspectorLayouts();
     testOverviewPage();
     testAuditPage();
@@ -2078,7 +2392,7 @@ int main(int argc, char** argv)
 
         // Ctrl+K from another page opens the list and focuses search.
         navEntry(sample, QStringLiteral("Security audit"))->click();
-        auto* searchShortcut = sample.findChild<QShortcut*>();
+        auto* searchShortcut = sample.findChild<QShortcut*>(QStringLiteral("searchShortcut"));
         if (!searchShortcut || !QMetaObject::invokeMethod(searchShortcut, "activated", Qt::DirectConnection)) {
             qFatal("Search shortcut missing");
         }
@@ -2174,9 +2488,9 @@ int main(int argc, char** argv)
         ProjectVault::ProjectVaultWidget window(path);
         window.show();
         application.processEvents();
-        passwordField(window, QStringLiteral("Catalog master password"))->setText(password);
-        passwordField(window, QStringLiteral("Confirm master password"))->setText(password);
-        button(window, QStringLiteral("Create encrypted catalog"))->click();
+        passwordField(window, QStringLiteral("Master key"))->setText(password);
+        passwordField(window, QStringLiteral("Confirm master key"))->setText(password);
+        button(window, QStringLiteral("Create encrypted vault"))->click();
         // A new catalog opens on Overview with a single friendly prompt; New secret opens the add dialog.
         {
             auto* overview = window.findChild<QWidget*>(QStringLiteral("overviewPage"));
@@ -2265,14 +2579,14 @@ int main(int argc, char** argv)
     ProjectVault::ProjectVaultWidget reopened(path);
     reopened.show();
     application.processEvents();
-    auto* passwordInput = passwordField(reopened, QStringLiteral("Catalog master password"));
+    auto* passwordInput = passwordField(reopened, QStringLiteral("Master key"));
     passwordInput->setText(QStringLiteral("wrong-dummy-password"));
-    button(reopened, QStringLiteral("Unlock catalog"))->click();
+    button(reopened, QStringLiteral("Unlock vault"))->click();
     if (credentials(reopened)->isVisible()) {
         qFatal("Wrong password opened catalog");
     }
     passwordInput->setText(password);
-    button(reopened, QStringLiteral("Unlock catalog"))->click();
+    button(reopened, QStringLiteral("Unlock vault"))->click();
     // A real catalog opens on Overview too, showing the saved record by name (metadata only).
     {
         auto* overview = reopened.findChild<QWidget*>(QStringLiteral("overviewPage"));

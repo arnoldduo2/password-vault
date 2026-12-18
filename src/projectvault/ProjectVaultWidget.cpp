@@ -18,6 +18,7 @@
 #include "PayloadStore.h"
 #include "RecordDialog.h"
 #include "Sidebar.h"
+#include "VaultFonts.h"
 #include "VaultIcons.h"
 #include "gui/osutils/ScreenLockListener.h"
 #include "core/PasswordGenerator.h"
@@ -25,6 +26,7 @@
 #include "keys/PasswordKey.h"
 
 #include <QAbstractItemView>
+#include <QAction>
 #include <QApplication>
 #include <QComboBox>
 #include <QCheckBox>
@@ -42,6 +44,7 @@
 #include <QFileDialog>
 #include <QGraphicsOpacityEffect>
 #include <QGuiApplication>
+#include <QKeyEvent>
 #include <QKeySequence>
 #include <QLabel>
 #include <QInputDialog>
@@ -174,6 +177,45 @@ private:
     QString& m_value;
 };
 
+// A fixed-width card that asks for the height its wrapped labels need at that width. A plain widget
+// reports the word-wrap guess from QLabel::sizeHint(), which squeezes the last rows.
+class FixedWidthCard final : public QWidget
+{
+public:
+    using QWidget::QWidget;
+    QSize sizeHint() const override
+    {
+        auto hint = QWidget::sizeHint();
+        if (layout() && layout()->hasHeightForWidth()) {
+            hint.setHeight(layout()->totalHeightForWidth(maximumWidth()));
+        }
+        return hint;
+    }
+    QSize minimumSizeHint() const override
+    {
+        return sizeHint();
+    }
+    // The parent would otherwise ask for the height at its own (wider) width.
+    bool hasHeightForWidth() const override
+    {
+        return false;
+    }
+
+protected:
+    bool event(QEvent* event) override
+    {
+        const bool handled = QWidget::event(event);
+        if (event->type() == QEvent::LayoutRequest) {
+            // Text, font or style changed inside: let the parent layout ask for the new height.
+            updateGeometry();
+        } else if (event->type() == QEvent::Show || event->type() == QEvent::StyleChange) {
+            // Fonts from the stylesheet settle only after polishing; re-measure once that is done.
+            QTimer::singleShot(0, this, [this] { updateGeometry(); });
+        }
+        return handled;
+    }
+};
+
 QLabel* label(const QString& text, const QString& role = {})
 {
     auto* widget = new QLabel(text);
@@ -263,6 +305,7 @@ ProjectVaultWidget::ProjectVaultWidget(const QString& catalogPath, const QString
     , m_payloadDirectory(QFileInfo(catalogPath).dir().filePath(QStringLiteral("payloads")))
 {
     Q_INIT_RESOURCE(vaultwerk_theme);
+    loadBundledFonts(); // once per process, before the stylesheet applies
     const QIcon appIcon(QStringLiteral(":/vaultwerk/vaultwerk-logo.png"));
     if (!appIcon.isNull()) {
         setWindowIcon(appIcon);
@@ -291,6 +334,7 @@ ProjectVaultWidget::ProjectVaultWidget(const QString& catalogPath, const QString
     connect(qApp, &QApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
         if (state != Qt::ApplicationActive) {
             maskSecret(false);
+            setMasterKeyVisible(false);
         }
     });
 
@@ -321,7 +365,13 @@ ProjectVaultWidget::ProjectVaultWidget(const QString& catalogPath, const QString
         connect(screenLock, &ScreenLockListener::screenLocked, this, &ProjectVaultWidget::lock);
     }
 
+    // Ctrl+L locks the vault from anywhere in the workspace (lock() ignores it on the unlock page).
+    auto* lockShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+L")), this);
+    lockShortcut->setObjectName(QStringLiteral("lockShortcut"));
+    connect(lockShortcut, &QShortcut::activated, this, &ProjectVaultWidget::lock);
+
     auto* searchShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+K")), this);
+    searchShortcut->setObjectName(QStringLiteral("searchShortcut"));
     connect(searchShortcut, &QShortcut::activated, this, [this] {
         if (m_pages->currentWidget() != m_workspace) {
             return;
@@ -348,6 +398,7 @@ void ProjectVaultWidget::applyTheme(bool dark, bool persist)
         m_unlockThemeToggle->setText(nextLabel);
         m_unlockThemeToggle->setAccessibleName(nextAccessible);
     }
+    refreshUnlockIcons();
     if (m_sidebar) {
         m_sidebar->setDarkMode(dark);
     }
@@ -510,65 +561,185 @@ QString ProjectVaultWidget::promptItem(QWidget* parent,
 
 QWidget* ProjectVaultWidget::createUnlockPage()
 {
+    // Stitch "Master Key Unlock": top bar, centered 448 px card, footer. Styling lives in the stylesheets.
     auto* page = new QWidget();
     page->setObjectName(QStringLiteral("unlockPage"));
+    page->setAttribute(Qt::WA_StyledBackground, true);
     auto* layout = new QVBoxLayout(page);
-    auto* card = new QWidget();
-    card->setObjectName(QStringLiteral("unlockCard"));
-    card->setAttribute(Qt::WA_StyledBackground, true);
-    card->setFixedWidth(420);
-    m_unlockCard = card;
-    auto* fields = new QVBoxLayout(card);
-    fields->setContentsMargins(30, 28, 30, 28);
-    fields->setSpacing(14);
-    auto* headerRow = new QHBoxLayout();
-    headerRow->setContentsMargins(0, 0, 0, 0);
-    headerRow->setSpacing(10);
-    auto* logoLabel = new QLabel();
-    const QPixmap logoPix(QStringLiteral(":/vaultwerk/vaultwerk-logo.png"));
-    logoLabel->setPixmap(logoPix.isNull() ? renderVaultLogo(32, m_darkMode)
-                                          : logoPix.scaled(32, 32, Qt::KeepAspectRatio, Qt::SmoothTransformation));
-    logoLabel->setFixedSize(32, 32);
-    headerRow->addWidget(logoLabel);
-    headerRow->addWidget(label(tr("VAULTWERK"), QStringLiteral("brand")));
-    headerRow->addStretch(1);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+
+    auto* topBar = new QWidget();
+    topBar->setObjectName(QStringLiteral("unlockTopBar"));
+    topBar->setAttribute(Qt::WA_StyledBackground, true);
+    auto* topRow = new QHBoxLayout(topBar);
+    topRow->setContentsMargins(24, 12, 24, 12);
+    topRow->setSpacing(8);
+    m_unlockLogo = new QLabel();
+    m_unlockLogo->setObjectName(QStringLiteral("unlockLogo"));
+    m_unlockLogo->setFixedSize(28, 28);
+    topRow->addWidget(m_unlockLogo);
+    auto* brand = new QLabel(tr("Vaultwerk"));
+    brand->setObjectName(QStringLiteral("unlockBrand"));
+    topRow->addWidget(brand);
+    topRow->addStretch(1);
+    auto* help = new QLabel(tr("Stored only on this PC"));
+    help->setObjectName(QStringLiteral("unlockHelp"));
+    topRow->addWidget(help);
     m_unlockThemeToggle = new QPushButton(tr("Dark mode"));
     m_unlockThemeToggle->setObjectName(QStringLiteral("themeToggle"));
     m_unlockThemeToggle->setAccessibleName(tr("Toggle light or dark theme"));
-    headerRow->addWidget(m_unlockThemeToggle);
-    fields->addLayout(headerRow);
-    m_unlockTitle = label({}, QStringLiteral("heading"));
-    fields->addWidget(m_unlockTitle);
+    topRow->addWidget(m_unlockThemeToggle);
+    layout->addWidget(topBar);
+
+    auto* body = new QVBoxLayout();
+    body->setContentsMargins(24, 16, 24, 16); // the card must fit a 980x640 window
+    body->addStretch(1);
+    auto* card = new FixedWidthCard();
+    card->setObjectName(QStringLiteral("unlockCard"));
+    card->setAttribute(Qt::WA_StyledBackground, true);
+    card->setFixedWidth(448);
+    m_unlockCard = card;
+    auto* fields = new QVBoxLayout(card);
+    fields->setContentsMargins(32, 32, 32, 32);
+    fields->setSpacing(24);
+
+    auto* intro = new QVBoxLayout();
+    intro->setSpacing(8);
+    m_unlockIcon = new QLabel();
+    m_unlockIcon->setObjectName(QStringLiteral("unlockIconTile"));
+    m_unlockIcon->setFixedSize(44, 44);
+    m_unlockIcon->setAlignment(Qt::AlignCenter);
+    intro->addWidget(m_unlockIcon);
+    m_unlockTitle = label({}, QStringLiteral("unlockTitle"));
+    intro->addWidget(m_unlockTitle);
+    m_unlockSubtitle = label({}, QStringLiteral("unlockSubtitle"));
+    intro->addWidget(m_unlockSubtitle);
+    fields->addLayout(intro);
+
+    auto* form = new QVBoxLayout();
+    form->setSpacing(16);
+    auto* keyField = new QVBoxLayout();
+    keyField->setSpacing(4);
+    auto* keyLabel = label(tr("Master key"), QStringLiteral("unlockFieldLabel"));
+    keyField->addWidget(keyLabel);
     m_password = new QLineEdit();
+    m_password->setObjectName(QStringLiteral("masterKey"));
     m_password->setEchoMode(QLineEdit::Password);
-    m_password->setPlaceholderText(tr("Catalog master password"));
-    m_password->setAccessibleName(tr("Catalog master password"));
-    fields->addWidget(m_password);
+    m_password->setPlaceholderText(tr("Enter master key"));
+    m_password->setAccessibleName(tr("Master key"));
+    m_password->setInputMethodHints(Qt::ImhHiddenText | Qt::ImhNoPredictiveText | Qt::ImhSensitiveData);
+    keyLabel->setBuddy(m_password);
+    m_showKey = m_password->addAction(QIcon(), QLineEdit::TrailingPosition);
+    m_showKey->setObjectName(QStringLiteral("showMasterKey"));
+    m_showKey->setCheckable(true);
+    keyField->addWidget(m_password);
+    form->addLayout(keyField);
     m_confirm = new QLineEdit();
+    m_confirm->setObjectName(QStringLiteral("masterKey"));
     m_confirm->setEchoMode(QLineEdit::Password);
-    m_confirm->setPlaceholderText(tr("Confirm master password"));
-    m_confirm->setAccessibleName(tr("Confirm master password"));
-    fields->addWidget(m_confirm);
-    m_unlockStatus = label({}, QStringLiteral("muted"));
-    fields->addWidget(m_unlockStatus);
+    m_confirm->setPlaceholderText(tr("Confirm master key"));
+    m_confirm->setAccessibleName(tr("Confirm master key"));
+    m_confirm->setInputMethodHints(Qt::ImhHiddenText | Qt::ImhNoPredictiveText | Qt::ImhSensitiveData);
+    form->addWidget(m_confirm);
+    m_unlockStatus = label({}, QStringLiteral("unlockStatus"));
+    form->addWidget(m_unlockStatus);
     m_open = new QPushButton();
     m_open->setObjectName(QStringLiteral("primary"));
-    fields->addWidget(m_open);
-    auto* secondaryRow = new QHBoxLayout();
-    secondaryRow->setSpacing(10);
+    m_open->setProperty("unlock", true);
+    form->addWidget(m_open);
+    auto* links = new QHBoxLayout();
+    links->setSpacing(16);
+    auto* restore = new QPushButton(tr("Restore from backup"));
+    restore->setObjectName(QStringLiteral("linkButton"));
+    restore->setCursor(Qt::PointingHandCursor);
     auto* sample = new QPushButton(tr("Open sample vault"));
-    auto* restore = new QPushButton(tr("Restore from file"));
-    secondaryRow->addWidget(sample, 1);
-    secondaryRow->addWidget(restore, 1);
-    fields->addLayout(secondaryRow);
-    layout->addWidget(card, 0, Qt::AlignCenter);
+    sample->setObjectName(QStringLiteral("linkButton"));
+    sample->setCursor(Qt::PointingHandCursor);
+    links->addWidget(restore);
+    links->addStretch(1);
+    links->addWidget(sample);
+    form->addLayout(links);
+    fields->addLayout(form);
+    // A centred row (not an alignment flag) so the card gets its height-for-width: wrapped text never
+    // squeezes the links at the bottom.
+    auto* row = new QHBoxLayout();
+    row->addStretch(1);
+    row->addWidget(card);
+    row->addStretch(1);
+    body->addLayout(row);
+    body->addStretch(1);
+    layout->addLayout(body, 1);
+
+    auto* footer = new QWidget();
+    footer->setObjectName(QStringLiteral("unlockFooter"));
+    footer->setAttribute(Qt::WA_StyledBackground, true);
+    auto* footerRow = new QHBoxLayout(footer);
+    footerRow->setContentsMargins(24, 12, 24, 12);
+    auto* note = new QLabel(tr("KDBX 4 · Argon2id · Local only"));
+    note->setObjectName(QStringLiteral("unlockFooterText"));
+    footerRow->addWidget(note);
+    footerRow->addStretch(1);
+    if (const auto version = QCoreApplication::applicationVersion(); !version.isEmpty()) {
+        auto* versionLabel = new QLabel(version);
+        versionLabel->setObjectName(QStringLiteral("unlockFooterText"));
+        footerRow->addWidget(versionLabel);
+    }
+    layout->addWidget(footer);
+
+    // Tab order: master key, confirm, unlock, restore, sample, theme toggle.
+    setTabOrder(m_password, m_confirm);
+    setTabOrder(m_confirm, m_open);
+    setTabOrder(m_open, restore);
+    setTabOrder(restore, sample);
+    setTabOrder(sample, m_unlockThemeToggle);
+
     connect(m_unlockThemeToggle, &QPushButton::clicked, this, &ProjectVaultWidget::toggleTheme);
+    connect(m_showKey, &QAction::toggled, this, &ProjectVaultWidget::setMasterKeyVisible);
     connect(m_open, &QPushButton::clicked, this, &ProjectVaultWidget::openCatalog);
     connect(m_password, &QLineEdit::returnPressed, this, &ProjectVaultWidget::openCatalog);
     connect(m_confirm, &QLineEdit::returnPressed, this, &ProjectVaultWidget::openCatalog);
     connect(sample, &QPushButton::clicked, this, [this] { enterWorkspace(true); });
     connect(restore, &QPushButton::clicked, this, &ProjectVaultWidget::restoreBackup);
+    setMasterKeyVisible(false);
     return page;
+}
+
+void ProjectVaultWidget::setMasterKeyVisible(bool visible)
+{
+    // Shown only on request; hidden again whenever the key is used, the vault locks or the app loses focus.
+    // While shown, copy, cut, drag and the context menu stay off (see eventFilter), so the key never
+    // reaches the clipboard.
+    if (!m_password) {
+        return;
+    }
+    const auto mode = visible ? QLineEdit::Normal : QLineEdit::Password;
+    for (auto* field : {m_password, m_confirm}) {
+        field->setEchoMode(mode);
+        field->setDragEnabled(false);
+        field->setContextMenuPolicy(visible ? Qt::NoContextMenu : Qt::DefaultContextMenu);
+    }
+    if (m_showKey->isChecked() != visible) {
+        const QSignalBlocker blocker(m_showKey);
+        m_showKey->setChecked(visible);
+    }
+    const auto text = visible ? tr("Hide master key") : tr("Show master key");
+    m_showKey->setText(text);
+    m_showKey->setToolTip(text);
+    m_showKey->setIcon(renderNavIcon(visible ? NavIcon::EyeOff : NavIcon::Eye, iconColor(IconTone::Muted, m_darkMode)));
+}
+
+void ProjectVaultWidget::refreshUnlockIcons()
+{
+    if (!m_unlockIcon) {
+        return;
+    }
+    const QPixmap logo(QStringLiteral(":/vaultwerk/vaultwerk-logo.png"));
+    m_unlockLogo->setPixmap(logo.isNull() ? renderVaultLogo(28, m_darkMode)
+                                          : logo.scaled(28, 28, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    m_unlockIcon->setPixmap(renderNavIcon(NavIcon::Lock, iconColor(IconTone::Accent, m_darkMode), 24).pixmap(24, 24));
+    m_showKey->setIcon(renderNavIcon(m_showKey->isChecked() ? NavIcon::EyeOff : NavIcon::Eye,
+                                     iconColor(IconTone::Muted, m_darkMode)));
 }
 
 void ProjectVaultWidget::backupSettings()
@@ -1281,22 +1452,26 @@ void ProjectVaultWidget::restoreBackupFrom(const QString& source)
     m_store = std::make_unique<CatalogStore>(catalog);
     m_payloadDirectory = QFileInfo(catalog).dir().filePath(QStringLiteral("payloads"));
     updateUnlockPage();
-    m_unlockStatus->setText(error.isEmpty() ? tr("Backup restored. Enter the restored catalog password.") : error);
+    m_unlockStatus->setText(error.isEmpty() ? tr("Backup restored. Enter the master key of the restored vault.") : error);
 }
 
 void ProjectVaultWidget::updateUnlockPage()
 {
     m_createCatalog = !m_store->exists();
-    m_unlockTitle->setText(m_createCatalog ? tr("Create your catalog") : tr("Unlock your catalog"));
-    m_open->setText(m_createCatalog ? tr("Create encrypted catalog") : tr("Unlock catalog"));
+    m_unlockTitle->setText(m_createCatalog ? tr("Create your vault") : tr("Unlock your vault"));
+    m_unlockSubtitle->setText(m_createCatalog
+                                  ? tr("Choose a master key for the vault on this PC. It cannot be recovered if you forget it.")
+                                  : tr("Enter your master key to decrypt the vault on this PC."));
+    m_open->setText(m_createCatalog ? tr("Create encrypted vault") : tr("Unlock vault"));
     m_confirm->setVisible(m_createCatalog);
-    m_unlockStatus->setText(m_createCatalog ? tr("Choose a separate master password for your catalog.") : QString());
+    m_unlockStatus->setText(m_createCatalog ? tr("Use a separate master key, not one you use anywhere else.") : QString());
+    setMasterKeyVisible(false);
 }
 
 void ProjectVaultWidget::openCatalog()
 {
     if (m_createCatalog && (m_password->text().trimmed().isEmpty() || m_password->text() != m_confirm->text())) {
-        m_unlockStatus->setText(tr("Enter the same non-empty master password in both fields."));
+        m_unlockStatus->setText(tr("Enter the same non-empty master key in both fields."));
         animateShake(m_unlockCard);
         return;
     }
@@ -1317,6 +1492,7 @@ void ProjectVaultWidget::enterWorkspace(bool sample)
 {
     m_password->setText({});
     m_confirm->setText({});
+    setMasterKeyVisible(false);
     m_sample = sample;
     clearReuse();
     m_auditPage->setStatus({});
@@ -1682,6 +1858,14 @@ bool ProjectVaultWidget::eventFilter(QObject* object, QEvent* event)
     if (m_idle->isActive() && (event->type() == QEvent::KeyPress || event->type() == QEvent::MouseButtonPress
                               || event->type() == QEvent::Wheel || event->type() == QEvent::TouchBegin)) {
         m_idle->start();
+    }
+    // A shown master key never leaves the field: no copy or cut (drag and the menu are off too).
+    if (event->type() == QEvent::KeyPress && (object == m_password || object == m_confirm)
+        && static_cast<QLineEdit*>(object)->echoMode() == QLineEdit::Normal) {
+        const auto* key = static_cast<QKeyEvent*>(event);
+        if (key->matches(QKeySequence::Copy) || key->matches(QKeySequence::Cut)) {
+            return true;
+        }
     }
     return QMainWindow::eventFilter(object, event);
 }

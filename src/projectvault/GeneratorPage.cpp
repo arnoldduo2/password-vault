@@ -45,6 +45,7 @@ QCheckBox* option(const QString& text, const QString& name, bool checked)
 QWidget* optionRow(const QString& text, QWidget* control)
 {
     auto* row = new QWidget();
+    row->setObjectName(QStringLiteral("generatorOptionRow"));
     auto* layout = new QHBoxLayout(row);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(12);

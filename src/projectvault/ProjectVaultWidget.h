@@ -22,6 +22,7 @@
 #include <memory>
 #include <optional>
 
+class QAction;
 class QComboBox;
 class QCloseEvent;
 class QDialog;
@@ -55,6 +56,8 @@ private:
 
     QVector<CatalogRecord> sampleRecords() const;
     QWidget* createUnlockPage();
+    void setMasterKeyVisible(bool visible);
+    void refreshUnlockIcons();
     QWidget* createWorkspace();
     QWidget* createPlaceholderPage(const QString& title, const QString& text);
     void updateUnlockPage();
@@ -179,7 +182,11 @@ private:
     Sidebar* m_sidebar = nullptr;
     ItemListPane* m_list = nullptr;
     InspectorPane* m_inspector = nullptr;
+    QLabel* m_unlockLogo = nullptr;
+    QLabel* m_unlockIcon = nullptr;
     QLabel* m_unlockTitle = nullptr;
+    QLabel* m_unlockSubtitle = nullptr;
+    QAction* m_showKey = nullptr;
     QLabel* m_unlockStatus = nullptr;
     QLineEdit* m_password = nullptr;
     QLineEdit* m_confirm = nullptr;

@@ -244,7 +244,7 @@ Sidebar::Sidebar(QWidget* parent)
     m_lock->setObjectName(QStringLiteral("lockButton"));
     m_lock->setFixedSize(32, 32);
     m_lock->setIconSize(QSize(18, 18));
-    m_lock->setToolTip(tr("Lock vault"));
+    m_lock->setToolTip(tr("Lock vault (Ctrl+L)"));
     m_lock->setAccessibleName(tr("Lock vault"));
     vaultRow->addWidget(m_avatar);
     vaultRow->addWidget(m_vaultLabel, 1);
