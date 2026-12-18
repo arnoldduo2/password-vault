@@ -216,6 +216,11 @@ add_unit_test(NAME testprojectvaultnavigation
         LIBS Qt6::Core)
 target_include_directories(testprojectvaultnavigation PRIVATE ../src)
 
+add_unit_test(NAME testprojectvaultaudit
+        SOURCES projectvault/TestAuditEngine.cpp ../src/projectvault/AuditEngine.cpp
+        LIBS Qt6::Core)
+target_include_directories(testprojectvaultaudit PRIVATE ../src)
+
 add_unit_test(NAME testprojectvaultaccess
         SOURCES projectvault/TestAccessController.cpp ../src/projectvault/AccessController.cpp
         LIBS Qt6::Core)
