@@ -34,6 +34,7 @@ class QTimer;
 namespace ProjectVault
 {
 class AuditPage;
+class GeneratorPage;
 class InspectorPane;
 class ItemListPane;
 class OverviewPage;
@@ -78,6 +79,7 @@ private:
     void requestSampleAction(bool reveal);
     void revealPayload();
     void copyPayload(bool asEnv = false);
+    void copyGenerated(const QString& value);
     bool publishSecret(const QString& text);
     // Stores the values from the add/edit dialog for the selected record: its value (text or a file) and, for an
     // account, a 2FA seed as a linked OTP seed record. Every secret argument is wiped.
@@ -173,7 +175,7 @@ private:
     QWidget* m_listPage = nullptr;
     OverviewPage* m_overviewPage = nullptr;
     AuditPage* m_auditPage = nullptr;
-    QWidget* m_generatorPage = nullptr;
+    GeneratorPage* m_generatorPage = nullptr;
     Sidebar* m_sidebar = nullptr;
     ItemListPane* m_list = nullptr;
     InspectorPane* m_inspector = nullptr;

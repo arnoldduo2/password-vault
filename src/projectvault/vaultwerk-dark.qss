@@ -955,6 +955,96 @@ QLabel#auditEmpty {
     padding: 16px;
 }
 
+/* ---- Key generator ---- */
+
+QWidget#generatorPage {
+    background-color: #101414;
+}
+
+QFrame#generatorCard {
+    background-color: #181C1C;
+    border: 1px solid #3E4947;
+    border-radius: 8px;
+}
+
+QPushButton#generatorMode {
+    background-color: #1C2020;
+    color: #BDC9C6;
+    border: none;
+    border-radius: 12px;
+    padding: 4px 12px;
+    min-height: 16px;
+    font-size: 9pt;
+    font-weight: 500;
+}
+
+QPushButton#generatorMode:hover {
+    background-color: #262B2A;
+    color: #E0E3E1;
+}
+
+QPushButton#generatorMode:checked {
+    background-color: #80D5CB;
+    color: #003733;
+}
+
+QPushButton#generatorMode:focus {
+    border: 1px solid #80D5CB;
+}
+
+QLabel#generatorOutput {
+    color: #E0E3E1;
+    font-family: "Geist Mono", "Cascadia Mono", Consolas, monospace;
+    font-size: 13pt;
+    font-weight: 500;
+}
+
+QLabel#generatorLabel,
+QLabel#generatorStrength,
+QLabel#generatorStatus {
+    color: #BDC9C6;
+    font-size: 9pt;
+    font-weight: 500;
+}
+
+QLabel#generatorStrength[level="fair"] {
+    color: #FFB95C;
+}
+
+QLabel#generatorStrength[level="good"],
+QLabel#generatorStrength[level="strong"] {
+    color: #80D5CB;
+}
+
+QPushButton#generatorRegenerate {
+    background-color: #181C1C;
+    color: #80D5CB;
+    border: 1px solid #3E4947;
+    border-radius: 6px;
+    padding: 6px 12px;
+    font-size: 9pt;
+    font-weight: 600;
+}
+
+QPushButton#generatorRegenerate:hover {
+    background-color: #262B2A;
+    border-color: #80D5CB;
+}
+
+QWidget#generatorPage QSpinBox {
+    background-color: #181C1C;
+    color: #E0E3E1;
+    border: 1px solid #3E4947;
+    border-radius: 6px;
+    padding: 4px 8px;
+    min-height: 22px;
+    min-width: 72px;
+}
+
+QWidget#generatorPage QSpinBox:focus {
+    border: 1.5px solid #80D5CB;
+}
+
 /* ---- Inspector (Stitch "Main Vault" and "Key & Credential Inspector") ---- */
 
 QFrame#inspectorHeader {

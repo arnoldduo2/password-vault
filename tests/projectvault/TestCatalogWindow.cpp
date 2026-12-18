@@ -4,6 +4,7 @@
 
 #include "projectvault/AuditEngine.h"
 #include "projectvault/AuditPage.h"
+#include "projectvault/GeneratorPage.h"
 #include "projectvault/InspectorPane.h"
 #include "projectvault/Navigation.h"
 #include "projectvault/OverviewPage.h"
@@ -1407,6 +1408,177 @@ void testRecordDialog()
 }
 } // namespace
 
+QCheckBox* generatorBox(QWidget& page, const char* name)
+{
+    auto* box = page.findChild<QCheckBox*>(QString::fromLatin1(name));
+    if (!box) {
+        qFatal("Generator option missing: %s", name);
+    }
+    return box;
+}
+
+QString generatorOutput(QWidget& page)
+{
+    auto* label = page.findChild<QLabel*>(QStringLiteral("generatorOutput"));
+    if (!label) {
+        qFatal("Generator output missing");
+    }
+    return label->text();
+}
+
+QString generatorStrength(QWidget& page)
+{
+    return page.findChild<QLabel*>(QStringLiteral("generatorStrength"))->text();
+}
+
+// Key generator page on its own: defaults, length, passphrase word count, the one-class rule and the entropy text.
+void testGeneratorPage()
+{
+    ProjectVault::GeneratorPage page;
+    page.resize(900, 800);
+    page.show();
+    QApplication::processEvents();
+    if (!generatorOutput(page).isEmpty() || button(page, QStringLiteral("Copy"))->isEnabled()) {
+        qFatal("The generator shows a value before it is opened");
+    }
+    page.regenerate();
+    if (generatorOutput(page).size() != 32 || page.value() != generatorOutput(page)) {
+        qFatal("Default generated password is not 32 characters");
+    }
+    auto* length = page.findChild<QSpinBox*>(QStringLiteral("generatorLength"));
+    if (!length || length->value() != 32 || length->minimum() != 8 || length->maximum() != 128) {
+        qFatal("Generator length control is wrong");
+    }
+    const auto bitsAt32 = generatorStrength(page);
+    length->setValue(48);
+    if (generatorOutput(page).size() != 48) {
+        qFatal("Changing the length did not change the output");
+    }
+    if (generatorStrength(page) == bitsAt32 || !generatorStrength(page).contains(QStringLiteral("bits"))) {
+        qFatal("Entropy text did not follow the length: %s", qPrintable(generatorStrength(page)));
+    }
+    // 62 + 32 symbols = 94 characters: 48 * log2(94) = 315 bits.
+    if (!generatorStrength(page).contains(QStringLiteral("~315 bits"))) {
+        qFatal("Unexpected entropy text: %s", qPrintable(generatorStrength(page)));
+    }
+
+    // At least one class stays on: switching off the last one switches it back on.
+    for (const char* name : {"generatorLower", "generatorUpper", "generatorNumbers"}) {
+        generatorBox(page, name)->setChecked(false);
+    }
+    auto* symbols = generatorBox(page, "generatorSymbols");
+    symbols->setChecked(false);
+    if (!symbols->isChecked()) {
+        qFatal("The last character class could be switched off");
+    }
+    const auto symbolsOnly = generatorOutput(page);
+    for (const auto ch : symbolsOnly) {
+        if (ch.isLetterOrNumber()) {
+            qFatal("Symbols-only output holds a letter or digit");
+        }
+    }
+    generatorBox(page, "generatorLower")->setChecked(true);
+    generatorBox(page, "generatorUpper")->setChecked(true);
+    generatorBox(page, "generatorNumbers")->setChecked(true);
+    generatorBox(page, "generatorLookAlike")->setChecked(true);
+    for (int i = 0; i < 20; ++i) {
+        page.regenerate();
+        for (const auto ch : generatorOutput(page)) {
+            if (QStringLiteral("lBGIO016 8|").contains(ch) && ch != QLatin1Char(' ')) {
+                qFatal("Look-alike character in the output: %c", ch.toLatin1());
+            }
+        }
+    }
+
+    // Passphrase: the chosen number of words, split by the separator.
+    button(page, QStringLiteral("Passphrase"))->click();
+    auto* words = page.findChild<QSpinBox*>(QStringLiteral("generatorWords"));
+    auto* separator = page.findChild<QComboBox*>(QStringLiteral("generatorSeparator"));
+    if (!words || !separator || words->value() != 6 || words->minimum() != 3 || words->maximum() != 20) {
+        qFatal("Generator passphrase controls are wrong");
+    }
+    separator->setCurrentIndex(separator->findText(QStringLiteral("Space")));
+    if (generatorOutput(page).split(QLatin1Char(' ')).size() != 6) {
+        qFatal("Default passphrase is not six words: %s", "(hidden)");
+    }
+    words->setValue(9);
+    if (generatorOutput(page).split(QLatin1Char(' ')).size() != 9) {
+        qFatal("Changing the word count did not change the passphrase");
+    }
+    // 9 words from a 7776-word list: about 116 bits.
+    if (!generatorStrength(page).contains(QStringLiteral("~116 bits"))) {
+        qFatal("Unexpected passphrase entropy: %s", qPrintable(generatorStrength(page)));
+    }
+    generatorBox(page, "generatorCapitalise")->setChecked(true);
+    for (const auto& word : generatorOutput(page).split(QLatin1Char(' '))) {
+        if (word.isEmpty() || !word.at(0).isUpper()) {
+            qFatal("Capitalise words left a lower-case word");
+        }
+    }
+    page.clear();
+    if (!generatorOutput(page).isEmpty() || !page.value().isEmpty() || button(page, QStringLiteral("Copy"))->isEnabled()) {
+        qFatal("Clearing the generator left a value behind");
+    }
+    if (!page.findChildren<QDateEdit*>().isEmpty()) {
+        qFatal("The generator page contains a date picker");
+    }
+}
+
+// Generator inside the window: opening generates, leaving or locking wipes it, Copy goes through the protected
+// clipboard and publishes exactly the displayed value.
+void testGeneratorInWindow()
+{
+    using Access = ProjectVault::ProjectVaultWidgetTestAccess;
+    QTemporaryDir directory;
+    if (!directory.isValid()) {
+        qFatal("Generator test directory creation failed");
+    }
+    ProjectVault::ProjectVaultWidget window(directory.filePath(QStringLiteral("catalog.kdbx")));
+    window.resize(1220, 820);
+    window.show();
+    QApplication::processEvents();
+    button(window, QStringLiteral("Open sample vault"))->click();
+    QApplication::processEvents();
+    QStringList published;
+    Access::setPublisher(window, [&published](const QString& text) {
+        published.append(text);
+        return true;
+    });
+    auto* page = window.findChild<ProjectVault::GeneratorPage*>();
+    if (!page) {
+        qFatal("Generator page missing");
+    }
+    navEntry(window, QStringLiteral("Key generator"))->click();
+    QApplication::processEvents();
+    if (!page->isVisible() || generatorOutput(*page).size() != 32) {
+        qFatal("Opening the Key generator did not show a 32 character password");
+    }
+    button(*page, QStringLiteral("Copy"))->click();
+    if (published.size() != 1 || published.first() != generatorOutput(*page)) {
+        qFatal("Copy did not publish the displayed value");
+    }
+    const auto before = generatorOutput(*page);
+    button(*page, QStringLiteral("Regenerate"))->click();
+    if (generatorOutput(*page) == before || generatorOutput(*page).size() != 32) {
+        qFatal("Regenerate did not produce a new value");
+    }
+    navEntry(window, QStringLiteral("Overview"))->click();
+    QApplication::processEvents();
+    if (!generatorOutput(*page).isEmpty() || !page->value().isEmpty()) {
+        qFatal("Leaving the Key generator kept the value");
+    }
+    navEntry(window, QStringLiteral("Key generator"))->click();
+    QApplication::processEvents();
+    if (generatorOutput(*page).size() != 32) {
+        qFatal("Reopening the Key generator did not generate a value");
+    }
+    button(window, QStringLiteral("Lock vault"))->click();
+    QApplication::processEvents();
+    if (!generatorOutput(*page).isEmpty() || !page->value().isEmpty()) {
+        qFatal("Lock kept the generated value");
+    }
+}
+
 // Run audit on a real catalog: wrong password reads nothing, the right one finds two Standard accounts that share a
 // password (names only), Independent records stay unopened, and lock or a value change forgets the result.
 void testAuditRun()
@@ -1658,7 +1830,9 @@ int main(int argc, char** argv)
     testInspectorLayouts();
     testOverviewPage();
     testAuditPage();
+    testGeneratorPage();
     testRecordDialog();
+    testGeneratorInWindow();
     testAuditRun();
     QTemporaryDir directory;
     if (!directory.isValid()) {

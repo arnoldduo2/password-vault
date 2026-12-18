@@ -8,6 +8,7 @@
 #include "CloudBackup.h"
 #include "AuditEngine.h"
 #include "AuditPage.h"
+#include "GeneratorPage.h"
 #include "DeviceProtection.h"
 #include "EnvLine.h"
 #include "InspectorPane.h"
@@ -1403,9 +1404,9 @@ QWidget* ProjectVaultWidget::createWorkspace()
     m_views->addWidget(m_overviewPage);
     m_auditPage = new AuditPage();
     m_views->addWidget(m_auditPage);
-    // The Key generator is a placeholder until its page is built.
-    m_generatorPage = createPlaceholderPage(tr("Key generator"), tr("Password and passphrase generation will appear here."));
+    m_generatorPage = new GeneratorPage();
     m_views->addWidget(m_generatorPage);
+    connect(m_generatorPage, &GeneratorPage::copyRequested, this, &ProjectVaultWidget::copyGenerated);
 
     connect(m_sidebar, &Sidebar::selected, this, [this](const NavSelection& selection) { navigate(selection); });
     connect(m_overviewPage, &OverviewPage::navigate, this, [this](const NavSelection& selection) { navigate(selection); });
@@ -1508,6 +1509,10 @@ void ProjectVaultWidget::showRecord(const QUuid& id)
 void ProjectVaultWidget::navigate(const NavSelection& selection)
 {
     maskSecret();
+    // A generated value never outlives its page: leaving (or locking) wipes it.
+    if (m_generatorPage) {
+        m_generatorPage->clear();
+    }
     m_selection = selection;
     m_sidebar->setSelection(selection);
     switch (selection.page) {
@@ -1521,6 +1526,7 @@ void ProjectVaultWidget::navigate(const NavSelection& selection)
         m_auditPage->runButton()->setFocus();
         break;
     case Page::Generator:
+        m_generatorPage->regenerate();
         m_views->setCurrentWidget(m_generatorPage);
         break;
     case Page::List:
@@ -1832,6 +1838,23 @@ void ProjectVaultWidget::exportPayload()
 bool ProjectVaultWidget::publishSecret(const QString& text)
 {
     return m_publishOverride ? m_publishOverride(text) : m_clipboard.publish(winId(), text);
+}
+
+// A freshly generated throwaway value, not a stored secret: no approval, same protected clipboard and 20 s expiry.
+void ProjectVaultWidget::copyGenerated(const QString& value)
+{
+#ifdef VAULTWERK_ENABLE_PROTECTED_CLIPBOARD
+    if (!m_publishOverride && QApplication::platformName() != QStringLiteral("windows")) {
+        return;
+    }
+    const auto copied = publishSecret(value);
+    if (copied) {
+        m_clipExpiry->start(20000);
+    }
+    m_generatorPage->setStatus(copied ? tr("Copied for 20 seconds.") : tr("Could not copy the generated value."));
+#else
+    Q_UNUSED(value)
+#endif
 }
 
 void ProjectVaultWidget::copyPayload(bool asEnv)
