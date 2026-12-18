@@ -36,6 +36,11 @@ QString dayCount(int days)
     return days == 1 ? QObject::tr("1 day") : QObject::tr("%1 days").arg(days);
 }
 
+bool isLinkedSeed(const CatalogRecord& record)
+{
+    return !record.linkedId.isNull() && record.type.compare(QStringLiteral("OTP seed"), Qt::CaseInsensitive) == 0;
+}
+
 QFrame* metricCard(const QString& title, const QString& value, const QString& detail, bool wide = false)
 {
     auto* card = new QFrame();
@@ -170,9 +175,10 @@ void OverviewPage::refresh(const QVector<CatalogRecord>& records, const NavCount
     metrics->addWidget(metricCard(tr("Health score"), tr("%1%").arg(healthScore(records, findings)),
                                   tr("Items without findings")),
                        1);
-    metrics->addWidget(metricCard(tr("Needs attention"), QString::number(findings.size()),
+    metrics->addWidget(metricCard(tr("Needs attention"), QString::number(flagged.size()),
                                   findings.isEmpty() ? tr("Nothing needs attention")
-                                                     : tr("Findings across %1 items").arg(flagged.size())),
+                                                     : (flagged.size() == 1 ? tr("Findings across 1 item")
+                                                                     : tr("Findings across %1 items").arg(flagged.size()))),
                        1);
     metrics->addWidget(metricCard(tr("Accounts with 2FA"),
                                   accounts == 0 ? tr("No accounts yet")
@@ -257,7 +263,7 @@ void OverviewPage::refresh(const QVector<CatalogRecord>& records, const NavCount
     const auto today = QDate::currentDate();
     QVector<const CatalogRecord*> due;
     for (const CatalogRecord& record : records) {
-        if (!record.isAccount && record.rotationDays > 0 && nextDue(record).isValid()) {
+        if (!record.isAccount && !isLinkedSeed(record) && nextDue(record).isValid()) {
             due.append(&record);
         }
     }
@@ -282,7 +288,7 @@ void OverviewPage::refresh(const QVector<CatalogRecord>& records, const NavCount
 
     QVector<const CatalogRecord*> recent;
     for (const CatalogRecord& record : records) {
-        if (QDate::fromString(record.updated, Qt::ISODate).isValid()) {
+        if (!isLinkedSeed(record) && QDate::fromString(record.updated, Qt::ISODate).isValid()) {
             recent.append(&record);
         }
     }

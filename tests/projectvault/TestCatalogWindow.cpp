@@ -642,6 +642,57 @@ void testOverviewPage()
         qFatal("New secret prompt did not request a new secret");
     }
 
+    // A legacy record with only a past `due` date (no interval) is listed as overdue, in step with the audit.
+    {
+        CatalogRecord legacy = secret(QStringLiteral("Legacy due"), 0, 0, 1);
+        legacy.rotated.clear();
+        legacy.due = iso(-3);
+        CatalogRecord today0 = secret(QStringLiteral("Due today key"), 30, 30, 2);
+        CatalogRecord future = secret(QStringLiteral("Future rotated"), 30, -10, 3);
+        const QVector<CatalogRecord> set{legacy, today0, future};
+        const auto setFindings = ProjectVault::auditRecords(set, today);
+        page.refresh(set, ProjectVault::countRecords(set), setFindings);
+        QApplication::processEvents();
+        const QStringList expected{QStringLiteral("Legacy due|Overdue by 3 days"), QStringLiteral("Due today key|Due today"),
+                                   QStringLiteral("Future rotated|Due in 40 days")};
+        if (overviewRows(page, "due") != expected) {
+            qFatal("Legacy/today/future due rows wrong: %s", qPrintable(overviewRows(page, "due").join(QStringLiteral(" ; "))));
+        }
+        int overdue = 0;
+        for (const auto& finding : setFindings) {
+            overdue += finding.kind == ProjectVault::FindingKind::RotationOverdue ? 1 : 0;
+        }
+        if (overdue != 2) {
+            qFatal("The audit and the due list disagree about overdue records (%d)", overdue);
+        }
+
+        // One record with two findings counts once.
+        const QVector<ProjectVault::Finding> two{{legacy.id, ProjectVault::FindingKind::RotationOverdue, 3},
+                                                 {legacy.id, ProjectVault::FindingKind::Reused, 0}};
+        page.refresh({legacy}, ProjectVault::countRecords({legacy}), two);
+        if (overviewCardValue(page, QStringLiteral("Needs attention")) != QStringLiteral("1")
+            || overviewCardDetail(page, QStringLiteral("Needs attention")) != QStringLiteral("Findings across 1 item")) {
+            qFatal("Needs attention should count flagged records, not findings");
+        }
+
+        // An orphan OTP seed is not 2FA coverage and is not a due or recent entry.
+        CatalogRecord loginAccount = account(QStringLiteral("Solo login"), 0);
+        CatalogRecord orphan;
+        orphan.id = QUuid::createUuid();
+        orphan.name = QStringLiteral("Orphan seed");
+        orphan.type = QStringLiteral("OTP seed");
+        orphan.linkedId = QUuid::createUuid();
+        orphan.updated = iso(0);
+        orphan.due = iso(-1);
+        const QVector<CatalogRecord> seeds{loginAccount, orphan};
+        page.refresh(seeds, ProjectVault::countRecords(seeds), ProjectVault::auditRecords(seeds, today));
+        QApplication::processEvents();
+        if (overviewCardValue(page, QStringLiteral("Accounts with 2FA")) != QStringLiteral("0 / 1 accounts with 2FA")
+            || anyLabelContains(page, QStringLiteral("Orphan seed"))) {
+            qFatal("An orphan OTP seed was counted or listed");
+        }
+    }
+
     // clear() drops every record name.
     page.refresh(records, counts, findings);
     page.clear();
@@ -1507,6 +1558,10 @@ int main(int argc, char** argv)
         if (!anyLabelContains(*window.findChild<QWidget*>(QStringLiteral("overviewPage")), QStringLiteral("Synthetic catalog record"))) {
             qFatal("Overview did not refresh after saving a record");
         }
+        if (!window.findChild<QWidget*>(QStringLiteral("overviewPage"))->findChildren<QFrame*>(QStringLiteral("overviewEmpty")).isEmpty()
+            || window.findChild<QWidget*>(QStringLiteral("overviewPage"))->findChildren<QFrame*>(QStringLiteral("metricCard")).size() != 3) {
+            qFatal("Overview still showed the empty prompt after the first save");
+        }
         button(window, QStringLiteral("Lock vault"))->click();
         application.processEvents();
         if (credentials(window)->isVisible() || credentials(window)->count() != 0
@@ -1530,6 +1585,7 @@ int main(int argc, char** argv)
         auto* overview = reopened.findChild<QWidget*>(QStringLiteral("overviewPage"));
         if (!overview || !overview->isVisible() || credentials(reopened)->isVisible()
             || !anyLabelContains(*overview, QStringLiteral("Synthetic catalog record"))
+            || !overview->findChildren<QFrame*>(QStringLiteral("overviewEmpty")).isEmpty()
             || overviewCardValue(*overview, QStringLiteral("Accounts with 2FA")) != QStringLiteral("No accounts yet")) {
             qFatal("An unlocked catalog did not open on a populated Overview");
         }
