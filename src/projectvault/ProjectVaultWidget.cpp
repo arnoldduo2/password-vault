@@ -12,6 +12,7 @@
 #include "InspectorPane.h"
 #include "ItemListPane.h"
 #include "Navigation.h"
+#include "OverviewPage.h"
 #include "PayloadStore.h"
 #include "RecordDialog.h"
 #include "Sidebar.h"
@@ -275,8 +276,11 @@ QVector<CatalogRecord> ProjectVaultWidget::sampleRecords() const
     records[6].projects.clear();
     records[6].isAccount = true;
     records[6].username = QStringLiteral("admin@example.test");
+    // Staggered change dates so the Overview shows a sample "Recently changed" list.
+    int age = 0;
     for (auto& record : records) {
         record.id = QUuid::createUuid();
+        record.updated = QDate::currentDate().addDays(-age++).toString(Qt::ISODate);
     }
     return records;
 }
@@ -377,6 +381,9 @@ void ProjectVaultWidget::applyTheme(bool dark, bool persist)
     }
     if (m_list) {
         m_list->setDarkMode(dark);
+    }
+    if (m_overviewPage) {
+        m_overviewPage->setDarkMode(dark);
     }
     if (m_inspector) {
         m_inspector->setDarkMode(dark);
@@ -1260,14 +1267,17 @@ void ProjectVaultWidget::enterWorkspace(bool sample)
         m_backupSchedule->start();
         QTimer::singleShot(0, this, &ProjectVaultWidget::runAutomaticBackup);
     }
-    navigate(NavSelection{});
-    m_list->focusSearch();
+    NavSelection overview;
+    overview.page = Page::Overview;
+    navigate(overview);
 }
 
 void ProjectVaultWidget::refreshSidebar()
 {
     const auto counts = countRecords(m_records);
-    m_sidebar->setCounts(counts, static_cast<int>(auditRecords(m_records, QDate::currentDate()).size()));
+    const auto findings = auditRecords(m_records, QDate::currentDate());
+    m_sidebar->setCounts(counts, static_cast<int>(findings.size()));
+    m_overviewPage->refresh(m_records, counts, findings);
     // A project or app whose last record went away falls back to All items.
     const auto hasTag = [](const QMap<QString, int>& tags, const QString& tag) {
         const auto keys = tags.keys();
@@ -1319,15 +1329,18 @@ QWidget* ProjectVaultWidget::createWorkspace()
     panes->addWidget(m_list);
     panes->addWidget(m_inspector, 1);
     m_views->addWidget(m_listPage);
-    // Overview (Task 7) and Key generator are placeholders until their pages are built.
-    m_overviewPage = createPlaceholderPage(tr("Overview"), tr("A summary of your vault will appear here."));
+    m_overviewPage = new OverviewPage();
     m_views->addWidget(m_overviewPage);
     m_auditPage = createAudit();
     m_views->addWidget(m_auditPage);
+    // The Key generator is a placeholder until its page is built.
     m_generatorPage = createPlaceholderPage(tr("Key generator"), tr("Password and passphrase generation will appear here."));
     m_views->addWidget(m_generatorPage);
 
     connect(m_sidebar, &Sidebar::selected, this, [this](const NavSelection& selection) { navigate(selection); });
+    connect(m_overviewPage, &OverviewPage::navigate, this, [this](const NavSelection& selection) { navigate(selection); });
+    connect(m_overviewPage, &OverviewPage::openRecord, this, &ProjectVaultWidget::showRecord);
+    connect(m_overviewPage, &OverviewPage::newSecretRequested, this, [this] { editMetadata(true); });
     connect(m_sidebar, &Sidebar::lockRequested, this, &ProjectVaultWidget::lock);
     connect(m_sidebar, &Sidebar::settingsRequested, this, &ProjectVaultWidget::openSettingsMenu);
     connect(m_sidebar, &Sidebar::themeToggleRequested, this, &ProjectVaultWidget::toggleTheme);
@@ -1440,6 +1453,12 @@ void ProjectVaultWidget::refreshAudit()
             appendRow(m_audit, static_cast<int>(i), {record.name, record.projects.join(QStringLiteral(", ")), finding});
         }
     }
+}
+
+void ProjectVaultWidget::showRecord(const QUuid& id)
+{
+    navigate(NavSelection{});
+    m_list->selectRecord(id);
 }
 
 void ProjectVaultWidget::navigate(const NavSelection& selection)
@@ -2427,6 +2446,7 @@ void ProjectVaultWidget::lock()
     m_records.clear();
     m_selectedId = {};
     refreshSidebar();
+    m_overviewPage->clear();
     refreshAudit();
     navigate(NavSelection{});
     m_sample = false;

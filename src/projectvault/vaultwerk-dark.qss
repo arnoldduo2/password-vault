@@ -735,6 +735,113 @@ QWidget#pagePlaceholder {
     background-color: #101414;
 }
 
+/* ---- Overview ---- */
+
+QWidget#overviewPage,
+QWidget#overviewBody,
+QWidget#overviewContent,
+QScrollArea#overviewScroll {
+    background-color: #101414;
+    border: none;
+}
+
+QFrame#metricCard,
+QFrame#overviewSection,
+QFrame#overviewEmpty {
+    background-color: #181C1C;
+    border: 1px solid #3E4947;
+    border-radius: 8px;
+}
+
+QLabel#metricTitle,
+QLabel#metricDetail,
+QLabel#overviewEmptyRow {
+    color: #BDC9C6;
+    font-size: 9pt;
+    font-weight: 500;
+}
+
+QLabel#metricValue {
+    color: #E0E3E1;
+    font-family: "Space Grotesk", "Segoe UI", sans-serif;
+    font-size: 20pt;
+    font-weight: 600;
+}
+
+QLabel#metricValue[wide="true"] {
+    font-size: 12pt;
+    padding-top: 8px;
+}
+
+QLabel#overviewSectionTitle,
+QLabel#overviewEmptyTitle {
+    color: #E0E3E1;
+    font-family: "Space Grotesk", "Segoe UI", sans-serif;
+    font-size: 12pt;
+    font-weight: 600;
+}
+
+QPushButton#categoryTile {
+    background-color: #181C1C;
+    border: 1px solid #3E4947;
+    border-radius: 8px;
+    text-align: left;
+    min-height: 88px;
+}
+
+QPushButton#categoryTile:hover {
+    background-color: #262B2A;
+    border-color: #80D5CB;
+}
+
+QPushButton#categoryTile:focus {
+    border-color: #80D5CB;
+}
+
+QLabel#tileName {
+    color: #E0E3E1;
+    font-size: 10.5pt;
+    font-weight: 500;
+}
+
+QLabel#tileCount {
+    color: #BDC9C6;
+    font-family: "Geist Mono", "Cascadia Mono", Consolas, monospace;
+    font-size: 10pt;
+}
+
+QPushButton#overviewRow {
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    text-align: left;
+    min-height: 28px;
+}
+
+QPushButton#overviewRow:hover {
+    background-color: #262B2A;
+}
+
+QPushButton#overviewRow:focus {
+    border-color: #80D5CB;
+}
+
+QLabel#overviewRowName {
+    color: #E0E3E1;
+    font-size: 10.5pt;
+    font-weight: 500;
+}
+
+QLabel#overviewRowDetail {
+    color: #BDC9C6;
+    font-family: "Geist Mono", "Cascadia Mono", Consolas, monospace;
+    font-size: 9pt;
+}
+
+QLabel#overviewRowDetail[overdue="true"] {
+    color: #FFB4AB;
+}
+
 /* ---- Inspector (Stitch "Main Vault" and "Key & Credential Inspector") ---- */
 
 QFrame#inspectorHeader {

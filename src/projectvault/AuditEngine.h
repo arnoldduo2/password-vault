@@ -39,6 +39,7 @@ QVector<Finding> auditRecords(const QVector<CatalogRecord>& records, const QDate
                               const QVector<QVector<QUuid>>& reusedGroups = {});
 
 // Percentage of records with no finding, rounded to the nearest integer; 100 when there are no records.
+// Never 100 while any finding exists (a single finding among many records caps at 99).
 int healthScore(const QVector<CatalogRecord>& records, const QVector<Finding>& findings);
 } // namespace ProjectVault
 

@@ -4,6 +4,8 @@
 
 #include "projectvault/AuditEngine.h"
 #include "projectvault/InspectorPane.h"
+#include "projectvault/Navigation.h"
+#include "projectvault/OverviewPage.h"
 #include "projectvault/PayloadStore.h"
 #include "projectvault/ProjectVaultWidget.h"
 #include "projectvault/RecordDialog.h"
@@ -405,6 +407,248 @@ QStringList labelTexts(QWidget& parent, const QString& objectName)
 QString dateText(const QDate& date)
 {
     return QLocale::c().toString(date, QStringLiteral("MMM d, yyyy"));
+}
+
+// ---- Overview page ----
+
+QString overviewCardValue(QWidget& page, const QString& title)
+{
+    for (auto* card : page.findChildren<QFrame*>(QStringLiteral("metricCard"))) {
+        if (card->accessibleName() == title) {
+            auto* value = card->findChild<QLabel*>(QStringLiteral("metricValue"));
+            return value ? value->text() : QString();
+        }
+    }
+    qFatal("Overview card missing: %s", qPrintable(title));
+    return {};
+}
+
+QString overviewCardDetail(QWidget& page, const QString& title)
+{
+    for (auto* card : page.findChildren<QFrame*>(QStringLiteral("metricCard"))) {
+        if (card->accessibleName() == title) {
+            auto* detail = card->findChild<QLabel*>(QStringLiteral("metricDetail"));
+            return detail ? detail->text() : QString();
+        }
+    }
+    return {};
+}
+
+// Rows of the "due" or "recent" section as "name|detail", in order.
+QStringList overviewRows(QWidget& page, const char* kind)
+{
+    QStringList rows;
+    for (auto* section : page.findChildren<QFrame*>(QStringLiteral("overviewSection"))) {
+        if (section->property("kind").toString() != QString::fromLatin1(kind)) {
+            continue;
+        }
+        for (auto* row : section->findChildren<QPushButton*>(QStringLiteral("overviewRow"))) {
+            const auto* name = row->findChild<QLabel*>(QStringLiteral("overviewRowName"));
+            const auto* detail = row->findChild<QLabel*>(QStringLiteral("overviewRowDetail"));
+            rows.append(name->accessibleName() + QLatin1Char('|') + detail->text());
+        }
+    }
+    return rows;
+}
+
+QString overviewSectionText(QWidget& page, const char* kind)
+{
+    for (auto* section : page.findChildren<QFrame*>(QStringLiteral("overviewSection"))) {
+        if (section->property("kind").toString() == QString::fromLatin1(kind)) {
+            QStringList texts;
+            for (auto* label : section->findChildren<QLabel*>(QStringLiteral("overviewEmptyRow"))) {
+                texts.append(label->text());
+            }
+            return texts.join(QLatin1Char(' '));
+        }
+    }
+    return {};
+}
+
+QPushButton* overviewTile(QWidget& page, const QString& name)
+{
+    for (auto* tile : page.findChildren<QPushButton*>(QStringLiteral("categoryTile"))) {
+        if (tile->accessibleName() == name) {
+            return tile;
+        }
+    }
+    qFatal("Overview tile missing: %s", qPrintable(name));
+    return nullptr;
+}
+
+bool anyLabelContains(QWidget& page, const QString& text)
+{
+    for (auto* label : page.findChildren<QLabel*>()) {
+        if (label->text().contains(text) || label->accessibleName().contains(text)) {
+            return true;
+        }
+    }
+    for (auto* row : page.findChildren<QPushButton*>()) {
+        if (row->accessibleName().contains(text)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void testOverviewPage()
+{
+    using ProjectVault::CatalogRecord;
+    const auto today = QDate::currentDate();
+    const auto iso = [&today](int offset) { return today.addDays(offset).toString(Qt::ISODate); };
+    const auto secret = [&iso](const QString& name, int days, int rotatedAgo, int updatedAgo) {
+        CatalogRecord record;
+        record.id = QUuid::createUuid();
+        record.name = name;
+        record.type = QStringLiteral("API key");
+        record.rotationDays = days;
+        record.rotated = iso(-rotatedAgo);
+        record.updated = iso(-updatedAgo);
+        return record;
+    };
+    const auto account = [&iso](const QString& name, int updatedAgo) {
+        CatalogRecord record;
+        record.id = QUuid::createUuid();
+        record.name = name;
+        record.type = QStringLiteral("Password");
+        record.isAccount = true;
+        record.updated = iso(-updatedAgo);
+        return record;
+    };
+    QVector<CatalogRecord> records;
+    records.append(account(QStringLiteral("Alpha login"), 1));
+    records.append(account(QStringLiteral("Beta login"), 9));
+    CatalogRecord seed;
+    seed.id = QUuid::createUuid();
+    seed.name = QStringLiteral("Alpha 2FA seed");
+    seed.type = QStringLiteral("OTP seed");
+    seed.linkedId = records[0].id;
+    seed.updated = iso(-8);
+    records.append(seed);
+    records.append(secret(QStringLiteral("Key later"), 90, 10, 4));
+    records.append(secret(QStringLiteral("Key overdue"), 30, 40, 2));
+    records.append(secret(QStringLiteral("Key soon"), 30, 25, 3));
+    records.append(secret(QStringLiteral("Key mid"), 60, 30, 5));
+    records.append(secret(QStringLiteral("Key far"), 365, 1, 6));
+    records.append(secret(QStringLiteral("Key farthest"), 730, 0, 7));
+    records.append(secret(QStringLiteral("Overdue most"), 7, 20, 10));
+
+    const auto counts = ProjectVault::countRecords(records);
+    const auto findings = ProjectVault::auditRecords(records, today);
+    ProjectVault::OverviewPage page;
+    QVector<ProjectVault::NavSelection> navigations;
+    QVector<QUuid> opened;
+    int newSecrets = 0;
+    QObject::connect(&page, &ProjectVault::OverviewPage::navigate,
+                     [&navigations](const ProjectVault::NavSelection& selection) { navigations.append(selection); });
+    QObject::connect(&page, &ProjectVault::OverviewPage::openRecord, [&opened](const QUuid& id) { opened.append(id); });
+    QObject::connect(&page, &ProjectVault::OverviewPage::newSecretRequested, [&newSecrets] { ++newSecrets; });
+    page.resize(1000, 800);
+    page.show();
+    page.refresh(records, counts, findings);
+    QApplication::processEvents();
+
+    // Four findings (no 2FA on Beta; overdue x2; due soon) on 4 of 10 records.
+    if (findings.size() != 4 || overviewCardValue(page, QStringLiteral("Health score")) != QStringLiteral("60%")
+        || overviewCardValue(page, QStringLiteral("Needs attention")) != QStringLiteral("4")
+        || !overviewCardDetail(page, QStringLiteral("Needs attention")).contains(QStringLiteral("4 items"))
+        || overviewCardValue(page, QStringLiteral("Accounts with 2FA")) != QStringLiteral("1 / 2 accounts with 2FA")) {
+        qFatal("Overview cards wrong: %s / %s / %s", qPrintable(overviewCardValue(page, QStringLiteral("Health score"))),
+               qPrintable(overviewCardValue(page, QStringLiteral("Needs attention"))),
+               qPrintable(overviewCardValue(page, QStringLiteral("Accounts with 2FA"))));
+    }
+
+    // Next five rotations, overdue first; the sixth and seventh are left out; accounts never appear.
+    const QStringList expectedDue{QStringLiteral("Overdue most|Overdue by 13 days"), QStringLiteral("Key overdue|Overdue by 10 days"),
+                                  QStringLiteral("Key soon|Due in 5 days"), QStringLiteral("Key mid|Due in 30 days"),
+                                  QStringLiteral("Key later|Due in 80 days")};
+    if (overviewRows(page, "due") != expectedDue) {
+        qFatal("Due for rotation wrong: %s", qPrintable(overviewRows(page, "due").join(QStringLiteral(" ; "))));
+    }
+
+    // Last five changes, newest first.
+    const QStringList expectedRecent{QStringLiteral("Alpha login|Updated ") + iso(-1), QStringLiteral("Key overdue|Updated ") + iso(-2),
+                                     QStringLiteral("Key soon|Updated ") + iso(-3), QStringLiteral("Key later|Updated ") + iso(-4),
+                                     QStringLiteral("Key mid|Updated ") + iso(-5)};
+    if (overviewRows(page, "recent") != expectedRecent) {
+        qFatal("Recently changed wrong: %s", qPrintable(overviewRows(page, "recent").join(QStringLiteral(" ; "))));
+    }
+
+    // Category tiles carry the sidebar names and counts, and navigate on click.
+    for (const auto& name : {QStringLiteral("Logins"), QStringLiteral("API keys"), QStringLiteral("SSH & certs"),
+                             QStringLiteral("Env bundles"), QStringLiteral("Recovery codes"), QStringLiteral("Secure notes")}) {
+        overviewTile(page, name);
+    }
+    if (overviewTile(page, QStringLiteral("API keys"))->findChild<QLabel*>(QStringLiteral("tileCount"))->text()
+        != QString::number(counts.categories.value(ProjectVault::Category::ApiKeys))) {
+        qFatal("Tile count differs from the sidebar count");
+    }
+    overviewTile(page, QStringLiteral("API keys"))->click();
+    if (navigations.size() != 1 || navigations[0].page != ProjectVault::Page::List
+        || navigations[0].category != ProjectVault::Category::ApiKeys) {
+        qFatal("Clicking a tile did not navigate to its category");
+    }
+
+    // Rows open their record.
+    for (auto* section : page.findChildren<QFrame*>(QStringLiteral("overviewSection"))) {
+        if (section->property("kind").toString() == QStringLiteral("due")) {
+            section->findChildren<QPushButton*>(QStringLiteral("overviewRow")).first()->click();
+        }
+    }
+    if (opened.size() != 1 || opened[0] != records[9].id) {
+        qFatal("Clicking a due row did not open its record");
+    }
+
+    // Empty sections say so instead of disappearing.
+    page.refresh({records[0], records[1]}, ProjectVault::countRecords({records[0], records[1]}), {});
+    QApplication::processEvents();
+    if (overviewSectionText(page, "due") != QStringLiteral("Nothing due")
+        || overviewCardValue(page, QStringLiteral("Health score")) != QStringLiteral("100%")) {
+        qFatal("Empty due section or clean score wrong");
+    }
+    // No accounts: no ratio.
+    page.refresh({records[3]}, ProjectVault::countRecords({records[3]}), {});
+    if (overviewCardValue(page, QStringLiteral("Accounts with 2FA")) != QStringLiteral("No accounts yet")) {
+        qFatal("No accounts should read 'No accounts yet'");
+    }
+
+    // A very long name elides to its row and keeps the full text for assistive technology.
+    auto longRecord = secret(QString(240, QLatin1Char('N')), 30, 40, 0);
+    page.refresh({longRecord}, ProjectVault::countRecords({longRecord}), ProjectVault::auditRecords({longRecord}, today));
+    page.resize(900, 700);
+    QApplication::processEvents();
+    bool elided = false;
+    for (auto* name : page.findChildren<QLabel*>(QStringLiteral("overviewRowName"))) {
+        elided = elided || (name->text() != name->accessibleName() && name->accessibleName() == longRecord.name
+                            && name->text().endsWith(QChar(0x2026)) && name->width() < page.width());
+    }
+    if (!elided) {
+        qFatal("A long record name was not elided");
+    }
+
+    // Empty vault: one friendly prompt with one New secret button, no metric clutter.
+    page.refresh({}, {}, {});
+    QApplication::processEvents();
+    int prompts = 0;
+    for (auto* candidate : page.findChildren<QPushButton*>()) {
+        prompts += candidate->isVisible() && candidate->text() == QStringLiteral("New secret") ? 1 : 0;
+    }
+    if (prompts != 1 || !page.findChildren<QFrame*>(QStringLiteral("metricCard")).isEmpty()
+        || !page.findChildren<QPushButton*>(QStringLiteral("categoryTile")).isEmpty()) {
+        qFatal("Empty vault should show one New secret prompt and no metrics");
+    }
+    button(page, QStringLiteral("New secret"))->click();
+    if (newSecrets != 1) {
+        qFatal("New secret prompt did not request a new secret");
+    }
+
+    // clear() drops every record name.
+    page.refresh(records, counts, findings);
+    page.clear();
+    QApplication::processEvents();
+    if (anyLabelContains(page, QStringLiteral("Alpha login")) || anyLabelContains(page, QStringLiteral("Key overdue"))) {
+        qFatal("clear() left record names on the page");
+    }
 }
 
 void testInspectorLayouts()
@@ -872,6 +1116,7 @@ int main(int argc, char** argv)
         qFatal("Cryptography initialization failed");
     }
     testInspectorLayouts();
+    testOverviewPage();
     testRecordDialog();
     QTemporaryDir directory;
     if (!directory.isValid()) {
@@ -900,6 +1145,51 @@ int main(int argc, char** argv)
         if (!refused || QFileInfo::exists(backupSettings)) {
             qFatal("Locked vault changed automatic backup settings");
         }
+
+        // The vault opens on the Overview page, not on the list.
+        application.processEvents();
+        {
+            auto* overview = sample.findChild<QWidget*>(QStringLiteral("overviewPage"));
+            const auto& sampleRecords = ProjectVault::ProjectVaultWidgetTestAccess::records(sample);
+            const auto sampleFindings = ProjectVault::auditRecords(sampleRecords, QDate::currentDate());
+            if (!overview || !overview->isVisible() || credentials(sample)->isVisible()
+                || !navEntry(sample, QStringLiteral("Overview"))->isChecked()
+                || overviewCardValue(*overview, QStringLiteral("Health score"))
+                       != QStringLiteral("%1%").arg(ProjectVault::healthScore(sampleRecords, sampleFindings))
+                || overviewCardValue(*overview, QStringLiteral("Needs attention")) != QString::number(sampleFindings.size())) {
+                qFatal("The sample vault did not open on a consistent Overview page");
+            }
+            // A category tile selects that category in the sidebar and lists only its records.
+            overviewTile(*overview, QStringLiteral("Logins"))->click();
+            QSet<QString> expectedLogins;
+            for (const auto& record : sampleRecords) {
+                if (ProjectVault::inSelection(record, {ProjectVault::Page::List, ProjectVault::Category::Logins, {}})) {
+                    expectedLogins.insert(record.name);
+                }
+            }
+            if (!navEntry(sample, QStringLiteral("Logins"))->isChecked() || !credentials(sample)->isVisible()
+                || overview->isVisible() || listedNames(sample) != expectedLogins) {
+                qFatal("A category tile did not select its category");
+            }
+            // A row opens its record under All items in the inspector.
+            navEntry(sample, QStringLiteral("Overview"))->click();
+            const auto recentRows = overviewRows(*overview, "recent");
+            if (!recentRows.isEmpty()) {
+                const auto firstName = recentRows.first().section(QLatin1Char('|'), 0, 0);
+                for (auto* row : overview->findChildren<QPushButton*>(QStringLiteral("overviewRow"))) {
+                    if (row->findChild<QLabel*>(QStringLiteral("overviewRowName"))->accessibleName() == firstName) {
+                        row->click();
+                        break;
+                    }
+                }
+                if (!navEntry(sample, QStringLiteral("All items"))->isChecked()
+                    || sample.findChild<QLabel*>(QStringLiteral("recordTitle"))->text() != firstName) {
+                    qFatal("An Overview row did not open its record");
+                }
+                navEntry(sample, QStringLiteral("Overview"))->click();
+            }
+        }
+        navEntry(sample, QStringLiteral("All items"))->click();
 
         // Three panes: sidebar 240px, item list 360px, inspector fluid.
         application.processEvents();
@@ -1110,9 +1400,20 @@ int main(int argc, char** argv)
             qFatal("Projects header did not expand the sidebar");
         }
 
-        // Lock in sample mode clears the inspector.
+        // Lock in sample mode clears the inspector and the Overview page.
+        navEntry(sample, QStringLiteral("Overview"))->click();
+        const auto lockedNames = ProjectVault::ProjectVaultWidgetTestAccess::records(sample);
+        if (!anyLabelContains(*sample.findChild<QWidget*>(QStringLiteral("overviewPage")), lockedNames.first().name)) {
+            qFatal("Overview did not show record names before lock");
+        }
         navEntry(sample, QStringLiteral("All items"))->click();
         button(sample, QStringLiteral("Lock vault"))->click();
+        application.processEvents();
+        for (const auto& record : lockedNames) {
+            if (anyLabelContains(*sample.findChild<QWidget*>(QStringLiteral("overviewPage")), record.name)) {
+                qFatal("Locking left a record name on the Overview page: %s", qPrintable(record.name));
+            }
+        }
         auto* recordTitle = sample.findChild<QLabel*>(QStringLiteral("recordTitle"));
         bool metadataLeft = false;
         for (auto* candidate : sample.findChildren<QLabel*>()) {
@@ -1132,6 +1433,27 @@ int main(int argc, char** argv)
         passwordField(window, QStringLiteral("Catalog master password"))->setText(password);
         passwordField(window, QStringLiteral("Confirm master password"))->setText(password);
         button(window, QStringLiteral("Create encrypted catalog"))->click();
+        // A new catalog opens on Overview with a single friendly prompt; New secret opens the add dialog.
+        {
+            auto* overview = window.findChild<QWidget*>(QStringLiteral("overviewPage"));
+            int prompts = 0;
+            for (auto* candidate : window.findChildren<QPushButton*>()) {
+                prompts += candidate->isVisible() && candidate->text() == QStringLiteral("New secret") ? 1 : 0;
+            }
+            if (!overview || !overview->isVisible() || prompts != 1) {
+                qFatal("An empty catalog should open on Overview with one New secret prompt (%d)", prompts);
+            }
+            bool dialogOpened = false;
+            QTimer::singleShot(0, [&dialogOpened] {
+                dialogOpened = true;
+                recordDialog()->reject();
+            });
+            button(window, QStringLiteral("New secret"))->click();
+            if (!dialogOpened) {
+                qFatal("The Overview New secret prompt did not open the add dialog");
+            }
+        }
+        navEntry(window, QStringLiteral("All items"))->click();
         if (!credentials(window)->isVisible() || credentials(window)->count() != 0) {
             qFatal("A new catalog should open empty");
         }
@@ -1181,9 +1503,15 @@ int main(int argc, char** argv)
             qFatal("The window contains a date picker");
         }
         button(window, QStringLiteral("Reveal"));
+        navEntry(window, QStringLiteral("Overview"))->click();
+        if (!anyLabelContains(*window.findChild<QWidget*>(QStringLiteral("overviewPage")), QStringLiteral("Synthetic catalog record"))) {
+            qFatal("Overview did not refresh after saving a record");
+        }
         button(window, QStringLiteral("Lock vault"))->click();
-        if (credentials(window)->isVisible() || credentials(window)->count() != 0) {
-            qFatal("Lock did not purge catalog rows");
+        application.processEvents();
+        if (credentials(window)->isVisible() || credentials(window)->count() != 0
+            || anyLabelContains(*window.findChild<QWidget*>(QStringLiteral("overviewPage")), QStringLiteral("Synthetic catalog record"))) {
+            qFatal("Lock did not purge catalog rows and Overview names");
         }
     }
     ProjectVault::ProjectVaultWidget reopened(path);
@@ -1197,6 +1525,16 @@ int main(int argc, char** argv)
     }
     passwordInput->setText(password);
     button(reopened, QStringLiteral("Unlock catalog"))->click();
+    // A real catalog opens on Overview too, showing the saved record by name (metadata only).
+    {
+        auto* overview = reopened.findChild<QWidget*>(QStringLiteral("overviewPage"));
+        if (!overview || !overview->isVisible() || credentials(reopened)->isVisible()
+            || !anyLabelContains(*overview, QStringLiteral("Synthetic catalog record"))
+            || overviewCardValue(*overview, QStringLiteral("Accounts with 2FA")) != QStringLiteral("No accounts yet")) {
+            qFatal("An unlocked catalog did not open on a populated Overview");
+        }
+    }
+    navEntry(reopened, QStringLiteral("All items"))->click();
     auto* rows = credentials(reopened);
     if (!rows->isVisible() || rows->count() != 1 || rowName(rows, 0) != QStringLiteral("Synthetic catalog record")) {
         qFatal("Saved metadata did not survive closing and reopening Vaultwerk");

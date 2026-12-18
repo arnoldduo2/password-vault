@@ -12,6 +12,7 @@ add_library(vaultwerk_ui STATIC
     EnvLine.cpp
     InspectorPane.cpp
     ItemListPane.cpp
+    OverviewPage.cpp
     Navigation.cpp
     PayloadStore.cpp
     ProjectVaultWidget.cpp

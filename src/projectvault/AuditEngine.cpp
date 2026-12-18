@@ -105,6 +105,8 @@ int healthScore(const QVector<CatalogRecord>& records, const QVector<Finding>& f
             ++clean;
         }
     }
-    return qRound(100.0 * clean / records.size());
+    const int score = qRound(100.0 * clean / records.size());
+    // Rounding must not hide a finding: 100 is reserved for a catalog with none.
+    return (!findings.isEmpty() && score > 99) ? 99 : score;
 }
 } // namespace ProjectVault

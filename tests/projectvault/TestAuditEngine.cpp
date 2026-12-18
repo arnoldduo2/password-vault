@@ -184,5 +184,16 @@ int main()
                                      {records[0].id, FindingKind::RotationSoon, 3}};
         require(healthScore(records, multi) == 75, "several findings on one record count once");
     }
+
+    // One finding among 200 records rounds to 100 but must report 99.
+    {
+        QVector<CatalogRecord> records;
+        for (int i = 0; i < 200; ++i) {
+            records.append(secret(QStringLiteral("r%1").arg(i), 0, QString()));
+        }
+        const QVector<Finding> findings{{records[0].id, FindingKind::Reused, 0}};
+        require(healthScore(records, findings) == 99, "199 of 200 clean = 99, never 100 with a finding");
+        require(healthScore(records, {}) == 100, "200 of 200 clean = 100");
+    }
     return 0;
 }

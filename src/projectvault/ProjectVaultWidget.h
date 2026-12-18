@@ -35,6 +35,7 @@ namespace ProjectVault
 {
 class InspectorPane;
 class ItemListPane;
+class OverviewPage;
 class Sidebar;
 
 // Controller: owns the catalog, every secret action (reveal, copy, store, approve, mask) and the pages.
@@ -59,6 +60,8 @@ private:
     void openCatalog();
     void enterWorkspace(bool sample);
     void refreshSidebar();
+    // Shows the record under All items (or clears the page selection) and opens it in the inspector.
+    void showRecord(const QUuid& id);
     void refreshAudit();
     void navigate(const NavSelection& selection);
     QString titleFor(const NavSelection& selection) const;
@@ -155,7 +158,7 @@ private:
     QWidget* m_unlockCard = nullptr;
     QWidget* m_workspace = nullptr;
     QWidget* m_listPage = nullptr;
-    QWidget* m_overviewPage = nullptr;
+    OverviewPage* m_overviewPage = nullptr;
     QWidget* m_auditPage = nullptr;
     QWidget* m_generatorPage = nullptr;
     Sidebar* m_sidebar = nullptr;
