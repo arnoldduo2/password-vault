@@ -778,6 +778,7 @@ void testOverviewPage()
     seed.name = QStringLiteral("Alpha 2FA seed");
     seed.type = QStringLiteral("OTP seed");
     seed.linkedId = records[0].id;
+    seed.hasPayload = true;
     seed.updated = iso(-8);
     records.append(seed);
     records.append(secret(QStringLiteral("Key later"), 90, 10, 4));
@@ -945,6 +946,22 @@ void testOverviewPage()
         if (overviewCardValue(page, QStringLiteral("Accounts with 2FA")) != QStringLiteral("0 / 1 accounts with 2FA")
             || anyLabelContains(page, QStringLiteral("Orphan seed"))) {
             qFatal("An orphan OTP seed was counted or listed");
+        }
+
+        // A linked seed record without a stored value is not 2FA: not counted, and the account keeps No 2FA.
+        CatalogRecord emptySeed = orphan;
+        emptySeed.name = QStringLiteral("Empty seed");
+        emptySeed.linkedId = loginAccount.id;
+        emptySeed.hasPayload = false;
+        const QVector<CatalogRecord> emptySeeds{loginAccount, emptySeed};
+        const auto emptyFindings = ProjectVault::auditRecords(emptySeeds, today);
+        page.refresh(emptySeeds, ProjectVault::countRecords(emptySeeds), emptyFindings);
+        QApplication::processEvents();
+        const bool noTwoFactor = std::any_of(emptyFindings.cbegin(), emptyFindings.cend(), [&](const ProjectVault::Finding& f) {
+            return f.record == loginAccount.id && f.kind == ProjectVault::FindingKind::NoTwoFactor;
+        });
+        if (overviewCardValue(page, QStringLiteral("Accounts with 2FA")) != QStringLiteral("0 / 1 accounts with 2FA") || !noTwoFactor) {
+            qFatal("A linked seed with no stored value counted as 2FA");
         }
     }
 
@@ -1605,6 +1622,27 @@ void testGeneratorInWindow()
     if (generatorOutput(*page).size() != 32) {
         qFatal("Reopening the Key generator did not generate a value");
     }
+    // Minimizing the window or the app going to the background wipes the value too.
+    window.setWindowState(Qt::WindowMinimized);
+    QApplication::processEvents();
+    if (!generatorOutput(*page).isEmpty() || !page->value().isEmpty()) {
+        qFatal("Minimizing kept the generated value");
+    }
+    window.setWindowState(Qt::WindowNoState);
+    navEntry(window, QStringLiteral("Overview"))->click();
+    navEntry(window, QStringLiteral("Key generator"))->click();
+    QApplication::processEvents();
+    if (generatorOutput(*page).size() != 32) {
+        qFatal("Reopening the Key generator after minimize did not generate a value");
+    }
+    QMetaObject::invokeMethod(qApp, "applicationStateChanged", Qt::DirectConnection,
+                              Q_ARG(Qt::ApplicationState, Qt::ApplicationInactive));
+    if (!generatorOutput(*page).isEmpty() || !page->value().isEmpty()) {
+        qFatal("Deactivating the app kept the generated value");
+    }
+    navEntry(window, QStringLiteral("Overview"))->click();
+    navEntry(window, QStringLiteral("Key generator"))->click();
+    QApplication::processEvents();
     button(window, QStringLiteral("Lock vault"))->click();
     QApplication::processEvents();
     if (!generatorOutput(*page).isEmpty() || !page->value().isEmpty()) {

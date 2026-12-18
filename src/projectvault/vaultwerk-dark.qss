@@ -114,12 +114,6 @@ QWidget#unlockCard {
     border-radius: 12px;
 }
 
-QFrame#tableCard {
-    background-color: #181C1C;
-    border: 1px solid #4B5A57;
-    border-radius: 8px;
-}
-
 QFrame#qrCard {
     background-color: #FFFFFF;
     border: 1px solid #4B5A57;
@@ -471,48 +465,6 @@ QPushButton#sidebarToggle:hover {
     border-color: #4B5A57;
 }
 
-QTableWidget {
-    background-color: #181C1C;
-    alternate-background-color: #141818;
-    border: none;
-    border-radius: 8px;
-    gridline-color: #262B2A;
-    selection-background-color: #262B2A;
-    selection-color: #80D5CB;
-    outline: none;
-}
-
-QHeaderView::section {
-    background-color: #1C2020;
-    color: #BDC9C6;
-    font-weight: 600;
-    padding: 9px 10px;
-    border: none;
-    border-bottom: 1px solid #4B5A57;
-}
-
-QHeaderView::section:first {
-    border-top-left-radius: 8px;
-}
-
-QHeaderView::section:last {
-    border-top-right-radius: 8px;
-}
-
-QTableWidget::item {
-    padding: 8px 10px;
-    border-bottom: 1px solid #262B2A;
-}
-
-QTableWidget::item:hover {
-    background-color: #1C2020;
-}
-
-QTableWidget::item:selected {
-    background-color: #262B2A;
-    color: #80D5CB;
-}
-
 QSplitter::handle:horizontal {
     width: 10px;
     background: transparent;
@@ -814,8 +766,7 @@ QLabel#emptyState {
     font-size: 11pt;
 }
 
-QWidget#auditPage,
-QWidget#pagePlaceholder {
+QWidget#auditPage {
     background-color: #101414;
 }
 

@@ -59,7 +59,6 @@ private:
     void setMasterKeyVisible(bool visible);
     void refreshUnlockIcons();
     QWidget* createWorkspace();
-    QWidget* createPlaceholderPage(const QString& title, const QString& text);
     void updateUnlockPage();
     void openCatalog();
     void enterWorkspace(bool sample);

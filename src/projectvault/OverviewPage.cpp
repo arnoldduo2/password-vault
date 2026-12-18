@@ -166,7 +166,8 @@ void OverviewPage::refresh(const QVector<CatalogRecord>& records, const NavCount
         }
         ++accounts;
         const bool seeded = std::any_of(records.cbegin(), records.cend(), [&record](const CatalogRecord& other) {
-            return other.linkedId == record.id && other.type.compare(QStringLiteral("OTP seed"), Qt::CaseInsensitive) == 0;
+            return other.linkedId == record.id && other.hasPayload
+                   && other.type.compare(QStringLiteral("OTP seed"), Qt::CaseInsensitive) == 0;
         });
         withTwoFactor += seeded ? 1 : 0;
     }

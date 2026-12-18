@@ -263,17 +263,18 @@ QVector<CatalogRecord> ProjectVaultWidget::sampleRecords() const
         record.review = review;
         return record;
     };
+    const auto isoDaysAgo = [](int days) { return QDate::currentDate().addDays(-days).toString(Qt::ISODate); };
     QVector<CatalogRecord> records{
         make(tr("Claude API key"), m_projects[0], m_services[0], m_environments[0], m_types[0],
-             QStringLiteral("ANTHROPIC_API_KEY"), tr("Standard"), {}, tr("Nov 18, 2026"), tr("Feb 16, 2027"),
+             QStringLiteral("ANTHROPIC_API_KEY"), tr("Standard"), {}, isoDaysAgo(30), {},
              tr("Production API access for the website."), {}),
         make(tr("ElevenLabs API key"), m_projects[1], m_services[1], m_environments[1], m_types[0],
              QStringLiteral("ELEVENLABS_API_KEY"), tr("Standard"), {}, {}, {}, {}, {}),
         make(tr("VPS sudo login"), m_projects[2], m_services[2], m_environments[0], m_types[1],
-             {}, tr("Standard"), {}, {}, {}, {}, tr("Set a rotation date")),
+             {}, tr("Standard"), {}, {}, {}, {}, tr("Set a rotation interval")),
         make(tr("Deploy key"), m_projects[2], m_services[2], m_environments[0], m_types[3],
              QStringLiteral("DEPLOY_SSH_KEY"), tr("Independent vault"), QStringLiteral("Ed25519"),
-             tr("Sep 15, 2026"), tr("Dec 14, 2026"), tr("Dedicated production deployment key."), tr("Rotation due Dec 14")),
+             isoDaysAgo(94), {}, tr("Dedicated production deployment key."), {}),
         make(tr("Claude dev key"), m_projects[1], m_services[0], m_environments[1], m_types[0],
              QStringLiteral("ANTHROPIC_API_KEY"), tr("Standard"), {}, {}, {}, {}, {}),
         make(tr("GitHub OAuth token"), {}, QStringLiteral("GitHub"), m_environments[1], m_types[2],
@@ -283,6 +284,9 @@ QVector<CatalogRecord> ProjectVaultWidget::sampleRecords() const
              {}, tr("Standard"), {}, {}, {}, {}, {}),
         make(tr("GitHub recovery codes"), m_projects[2], QStringLiteral("GitHub"), {}, m_types[6],
              {}, tr("Standard"), {}, {}, {}, {}, {})};
+    // ISO dates and rotation in days, as real records: Claude API key is due in 60 days, the deploy key is 4 days overdue.
+    records[0].rotationDays = 90;
+    records[3].rotationDays = 90;
     // Claude dev key is also used by an app; the OAuth token belongs to that app only; the login is an account.
     records[4].apps = {QStringLiteral("OpenCode")};
     records[5].projects.clear();
@@ -335,6 +339,10 @@ ProjectVaultWidget::ProjectVaultWidget(const QString& catalogPath, const QString
         if (state != Qt::ApplicationActive) {
             maskSecret(false);
             setMasterKeyVisible(false);
+            // A generated value does not stay on screen while the app is in the background.
+            if (m_generatorPage) {
+                m_generatorPage->clear();
+            }
         }
     });
 
@@ -1650,20 +1658,6 @@ QWidget* ProjectVaultWidget::createWorkspace()
     return workspace;
 }
 
-QWidget* ProjectVaultWidget::createPlaceholderPage(const QString& title, const QString& text)
-{
-    auto* page = new QWidget();
-    page->setObjectName(QStringLiteral("pagePlaceholder"));
-    page->setAttribute(Qt::WA_StyledBackground, true);
-    auto* layout = new QVBoxLayout(page);
-    layout->setContentsMargins(32, 32, 32, 32);
-    layout->setSpacing(8);
-    layout->addWidget(label(title, QStringLiteral("heading")));
-    layout->addWidget(label(text, QStringLiteral("muted")));
-    layout->addStretch(1);
-    return page;
-}
-
 void ProjectVaultWidget::openSettingsMenu()
 {
     QMenu menu(this);
@@ -1693,6 +1687,10 @@ void ProjectVaultWidget::navigate(const NavSelection& selection)
     m_sidebar->setSelection(selection);
     switch (selection.page) {
     case Page::Overview:
+        // Rebuilt on entry, like the audit page, so day-based rows follow the calendar.
+        if (m_sample || m_store->isOpen()) {
+            m_overviewPage->refresh(m_records, countRecords(m_records), currentFindings());
+        }
         m_views->setCurrentWidget(m_overviewPage);
         break;
     case Page::Audit:
@@ -1875,6 +1873,9 @@ void ProjectVaultWidget::changeEvent(QEvent* event)
     QMainWindow::changeEvent(event);
     if (event->type() == QEvent::WindowStateChange && isMinimized() && m_inspector) {
         maskSecret();
+        if (m_generatorPage) {
+            m_generatorPage->clear();
+        }
     }
 }
 
@@ -2393,6 +2394,7 @@ bool ProjectVaultWidget::storeLinkedSeed(const CatalogRecord& account, QString& 
         return record.linkedId == account.id && record.type == m_types[5];
     });
     CatalogRecord record;
+    bool created = false;
     if (linked != m_records.cend()) {
         record = *linked;
         if (record.hasPayload && !record.payloadShared) {
@@ -2412,8 +2414,19 @@ bool ProjectVaultWidget::storeLinkedSeed(const CatalogRecord& account, QString& 
             return false;
         }
         m_records = m_store->records();
+        created = true;
     }
-    return writeSharedValue(record, seed, {}, key);
+    if (writeSharedValue(record, seed, {}, key)) {
+        return true;
+    }
+    if (created) {
+        // Do not leave an empty seed record behind: it would look like 2FA without a value.
+        QString error;
+        if (m_store->removeRecord(record.id, error)) {
+            m_records = m_store->records();
+        }
+    }
+    return false;
 }
 
 bool ProjectVaultWidget::storeIndependentValue(QString& value, const QString& filePath)

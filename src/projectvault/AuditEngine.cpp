@@ -51,7 +51,8 @@ QVector<Finding> auditRecords(const QVector<CatalogRecord>& records, const QDate
     for (const CatalogRecord& record : records) {
         if (record.isAccount) {
             const bool hasOtpSeed = std::any_of(records.cbegin(), records.cend(), [&record](const CatalogRecord& other) {
-                return isOtpSeed(other) && other.linkedId == record.id;
+                // A seed record without a stored value is not working 2FA.
+                return isOtpSeed(other) && other.linkedId == record.id && other.hasPayload;
             });
             if (!hasOtpSeed) {
                 findings.append({record.id, FindingKind::NoTwoFactor, 0});

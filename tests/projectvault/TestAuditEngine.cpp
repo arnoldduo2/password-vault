@@ -53,6 +53,7 @@ CatalogRecord otpSeed(const QUuid& linkedId)
     record.name = QStringLiteral("OTP");
     record.type = QStringLiteral("OTP seed");
     record.linkedId = linkedId;
+    record.hasPayload = true;
     return record;
 }
 
@@ -150,6 +151,13 @@ int main()
         const CatalogRecord covered = account(QStringLiteral("covered"));
         const auto covered_findings = auditRecords({covered, otpSeed(covered.id)}, Today);
         require(countKind(covered_findings, FindingKind::NoTwoFactor) == 0, "account with linked OTP is clean");
+
+        // A linked seed record with no stored value is not 2FA.
+        const CatalogRecord empty = account(QStringLiteral("empty seed"));
+        CatalogRecord emptySeed = otpSeed(empty.id);
+        emptySeed.hasPayload = false;
+        const auto empty_findings = auditRecords({empty, emptySeed}, Today);
+        require(countKind(empty_findings, FindingKind::NoTwoFactor) == 1, "seed without a value = NoTwoFactor");
     }
 
     // Only accounts get NoTwoFactor: a plain secret without an OTP seed does not.
