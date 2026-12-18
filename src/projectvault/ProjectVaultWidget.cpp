@@ -13,6 +13,7 @@
 #include "ItemListPane.h"
 #include "Navigation.h"
 #include "PayloadStore.h"
+#include "RecordDialog.h"
 #include "Sidebar.h"
 #include "VaultIcons.h"
 #include "gui/osutils/ScreenLockListener.h"
@@ -27,7 +28,6 @@
 #include <QCloseEvent>
 #include <QCryptographicHash>
 #include <QDate>
-#include <QDateEdit>
 #include <QDesktopServices>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -42,15 +42,12 @@
 #include <QHeaderView>
 #include <QKeySequence>
 #include <QLabel>
-#include <QRegularExpression>
-#include <QRegularExpressionValidator>
 #include <QInputDialog>
 #include <QLineEdit>
 #include <QLocale>
 #include <QMenu>
 #include <QMessageBox>
 #include <QMenuBar>
-#include <QPlainTextEdit>
 #include <QPropertyAnimation>
 #include <QPushButton>
 #include <QScreen>
@@ -1353,8 +1350,6 @@ QWidget* ProjectVaultWidget::createWorkspace()
             copyPayload(true);
         }
     });
-    connect(m_inspector, &InspectorPane::storeValueRequested, this, [this] { storePayload(false); });
-    connect(m_inspector, &InspectorPane::importFileRequested, this, [this] { storePayload(true); });
     connect(m_inspector, &InspectorPane::exportFileRequested, this, &ProjectVaultWidget::exportPayload);
     connect(m_inspector, &InspectorPane::editRequested, this, [this] { editMetadata(false); });
     connect(m_inspector, &InspectorPane::removeRequested, this, &ProjectVaultWidget::deleteCredential);
@@ -1891,36 +1886,213 @@ void ProjectVaultWidget::deleteCredential()
     }
 }
 
-void ProjectVaultWidget::storePayload(bool importFile)
+void ProjectVaultWidget::storeValues(QString& value, const QString& filePath, QString& otpSeed)
 {
+    const ScopedWipe wipeValue(value);
+    const ScopedWipe wipeSeed(otpSeed);
     const auto index = selectedRecord();
     if (index < 0 || !m_store->isOpen()) {
         return;
     }
     maskSecret();
-    auto record = m_records[index];
+    const auto record = m_records[index];
+    const bool hasValue = !value.isEmpty() || !filePath.isEmpty();
+    const bool hasSeed = !otpSeed.isEmpty();
     // Standard tier (and existing shared values) go to the shared vault. Independent-vault records and
     // legacy per-file values keep their own KDBX file and password.
-    if (record.hasPayload ? record.payloadShared : record.protection != tr("Independent vault")) {
-        storeSharedPayload(importFile);
-        return;
+    const bool shared = record.hasPayload ? record.payloadShared : record.protection != tr("Independent vault");
+    bool valueSaved = !hasValue;
+    QSharedPointer<CompositeKey> key;
+    if (hasValue && !shared) {
+        valueSaved = storeIndependentValue(value, filePath);
+    } else if (hasValue || hasSeed) {
+        key = approveSharedWrite(record);
+        if (key && hasValue) {
+            auto current = m_records[selectedRecord()];
+            valueSaved = writeSharedValue(current, value, filePath, key);
+        }
     }
+    bool seedSaved = !hasSeed;
+    if (hasSeed && valueSaved) {
+        // The seed is a Standard value: one catalog password prompt covers both when the account is Standard.
+        if (!key && selectedRecord() >= 0) {
+            key = approveSharedWrite(m_records[selectedRecord()]);
+        }
+        seedSaved = key && storeLinkedSeed(record, otpSeed, key);
+    }
+    refreshSidebar();
+    refreshList();
+    m_list->selectRecord(record.id);
+    showSelected();
+    if (!valueSaved) {
+        m_inspector->setStatus(record.hasPayload ? tr("The value was not replaced; the previous value is kept.")
+                                                 : tr("Saved without a value. Edit the item to store one."));
+    } else if (!seedSaved) {
+        m_inspector->setStatus(tr("Saved without the 2FA seed. Edit the account to add it."));
+    } else {
+        m_inspector->setStatus(hasSeed ? tr("Account and 2FA seed saved.") : tr("Credential value saved."));
+    }
+}
+
+QSharedPointer<CompositeKey> ProjectVaultWidget::approveSharedWrite(const CatalogRecord& record)
+{
+    const auto id = record.id.toString().toStdString();
+    const auto request = m_access.begin(id, SecretAction::Edit);
+    QDialog dialog(this);
+    dialog.setWindowTitle(record.hasPayload ? tr("Replace credential value") : tr("Store credential value"));
+    auto* form = new QFormLayout(&dialog);
+    form->addRow(label(record.name));
+    auto* password = new QLineEdit();
+    password->setEchoMode(QLineEdit::Password);
+    password->setAccessibleName(tr("Catalog password"));
+    form->addRow(tr("Catalog password"), password);
+    form->addRow(label(tr("Standard: stored in the shared encrypted vault and opened with your catalog password."),
+                       QStringLiteral("muted")));
+    const auto wipeDialog = qScopeGuard([password] { wipeText(password); });
+    auto* error = label({}, QStringLiteral("muted"));
+    form->addRow(error);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
+    form->addRow(buttons);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+        if (password->text().isEmpty()) {
+            error->setText(tr("Enter the catalog password."));
+            return;
+        }
+        dialog.accept();
+    });
+    prepareDialog(dialog, 520, 680);
+    const auto accepted = dialog.exec() == QDialog::Accepted;
+    auto text = password->text();
+    const ScopedWipe wipeTyped(text);
+    wipeText(password);
+    const auto current = selectedRecord();
+    if (!accepted || current < 0 || m_records[current].id != record.id || !m_store->isOpen()
+        || !m_access.consume(request, id, SecretAction::Edit)) {
+        m_access.invalidate();
+        return {};
+    }
+    auto key = payloadKey(text);
+    if (!m_store->usesKey(*key)) {
+        m_inspector->setStatus(tr("Enter the catalog password. Standard credentials are stored with it."));
+        return {};
+    }
+    // Approve the second factor before the shared vault is decrypted.
+    if (!approveAuthenticator(record, SecretAction::Edit)) {
+        return {};
+    }
+    const auto afterAuth = selectedRecord();
+    if (afterAuth != current || m_records[afterAuth].id != record.id || !m_store->isOpen()) {
+        return {};
+    }
+    return key;
+}
+
+bool ProjectVaultWidget::writeSharedValue(CatalogRecord& record, QString& value, const QString& filePath,
+                                          const QSharedPointer<CompositeKey>& key)
+{
+    const ScopedWipe wipeValue(value);
+    const bool importFile = !filePath.isEmpty();
+    const bool replacing = record.hasPayload;
+    if (replacing && record.payloadFile != importFile) {
+        m_inspector->setStatus(record.payloadFile ? tr("This item holds a file. Import a file to replace it.")
+                                                  : tr("This item holds a text value. Enter a value to replace it."));
+        return false;
+    }
+    const auto entryId = payloadForRecord(record).entryId;
+    std::optional<SharedVaultReference> staged;
+    if (importFile) {
+        constexpr qint64 MaxCredentialFile = 16 * 1024 * 1024;
+        QFile input(filePath);
+        if (!QFileInfo(filePath).isFile() || !input.open(QIODevice::ReadOnly)
+            || input.size() <= 0 || input.size() > MaxCredentialFile) {
+            m_inspector->setStatus(tr("Choose a readable credential file between 1 byte and 16 MiB."));
+            return false;
+        }
+        auto bytes = input.read(MaxCredentialFile + 1);
+        if (input.atEnd() && input.error() == QFile::NoError && bytes.size() <= MaxCredentialFile) {
+            staged = stageSharedFile(m_payloadDirectory, m_store->sharedVault(), entryId, key, bytes, replacing);
+        }
+        bytes.fill(0);
+    } else {
+        staged = stageSharedPassword(m_payloadDirectory, m_store->sharedVault(), entryId, key, value, replacing);
+        value.fill(QChar());
+    }
+    if (!staged) {
+        m_inspector->setStatus(tr("Could not save to the shared vault. The previous version was retained."));
+        return false;
+    }
+    auto saved = record;
+    saved.hasPayload = true;
+    saved.payloadShared = true;
+    saved.payloadFile = importFile;
+    saved.payloadDigest.clear();
+    markRotated(saved, QDate::currentDate());
+    QString saveError;
+    // Catalog second: it publishes the staged shared generation, or discards it on failure.
+    if (!m_store->saveRecord(saved, saveError, &*staged)) {
+        m_inspector->setStatus(tr("%1 The previous version was retained; retry the action.").arg(saveError));
+        return false;
+    }
+    record = saved;
+    m_records = m_store->records();
+    return true;
+}
+
+bool ProjectVaultWidget::storeLinkedSeed(const CatalogRecord& account, QString& seed, const QSharedPointer<CompositeKey>& key)
+{
+    const ScopedWipe wipeSeed(seed);
+    // Replace the account's existing seed, or create a linked OTP seed record (Standard tier).
+    const auto linked = std::find_if(m_records.cbegin(), m_records.cend(), [&account, this](const CatalogRecord& record) {
+        return record.linkedId == account.id && record.type == m_types[5];
+    });
+    CatalogRecord record;
+    if (linked != m_records.cend()) {
+        record = *linked;
+        if (record.hasPayload && !record.payloadShared) {
+            m_inspector->setStatus(tr("The linked 2FA seed uses its own password. Edit it from its own item."));
+            return false;
+        }
+    } else {
+        record.name = tr("%1 2FA seed").arg(account.name);
+        record.type = m_types[5];
+        record.protection = tr("Standard");
+        record.linkedId = account.id;
+        record.consoleUrl = account.consoleUrl;
+        QString error;
+        // Metadata first: the shared entry is keyed by the record's id.
+        if (!m_store->saveRecord(record, error)) {
+            m_inspector->setStatus(error);
+            return false;
+        }
+        m_records = m_store->records();
+    }
+    return writeSharedValue(record, seed, {}, key);
+}
+
+bool ProjectVaultWidget::storeIndependentValue(QString& value, const QString& filePath)
+{
+    const ScopedWipe wipeValue(value);
+    const auto index = selectedRecord();
+    if (index < 0 || !m_store->isOpen()) {
+        return false;
+    }
+    auto record = m_records[index];
+    const bool importFile = !filePath.isEmpty();
     const auto previousReference = payloadForRecord(record);
     const auto reference = record.hasPayload
                                ? payloadForRecord(QUuid::createUuidV5(previousReference.vaultId, QByteArrayLiteral("replacement")))
                                : previousReference;
     const QFileInfo file(payloadPath(m_payloadDirectory, reference));
     const bool recover = file.exists();
-    QString sourcePath;
-    if (importFile && !recover) {
-        sourcePath = QFileDialog::getOpenFileName(this, tr("Import credential file"));
-        if (sourcePath.isEmpty()) {
-            return;
-        }
-    }
     if (record.hasPayload && !QFileInfo(payloadPath(m_payloadDirectory, previousReference)).isFile()) {
         m_inspector->setStatus(tr("The credential file is missing. Restore its KDBX file before replacing the value."));
-        return;
+        return false;
+    }
+    if (record.hasPayload && !recover && record.payloadFile != importFile) {
+        m_inspector->setStatus(record.payloadFile ? tr("This item holds a file. Import a file to replace it.")
+                                                  : tr("This item holds a text value. Enter a value to replace it."));
+        return false;
     }
     const auto id = record.id.toString().toStdString();
     const auto request = m_access.begin(id, SecretAction::Edit);
@@ -1956,39 +2128,22 @@ void ProjectVaultWidget::storePayload(bool importFile)
             generatedPassword->show();
             dialog.adjustSize();
         });
-        if (record.protection == tr("Independent vault")) {
-            generate->click();
-        }
+        generate->click();
     } else {
         confirm->hide();
     }
-    auto* value = new QPlainTextEdit(&dialog);
-    value->setUndoRedoEnabled(false);
-    value->setMinimumHeight(120);
-    // Runs before the dialog is destroyed, on every return path including cancel. The text
-    // document's own buffers are released by clear(); Qt offers no way to overwrite them.
-    const auto wipeDialog = qScopeGuard([password, confirm, generatedPassword, value] {
+    // Runs before the dialog is destroyed, on every return path including cancel.
+    const auto wipeDialog = qScopeGuard([password, confirm, generatedPassword] {
         wipeText(password);
         wipeText(confirm);
         wipeText(generatedPassword);
-        value->clear();
     });
-    if (!recover && !importFile) {
-        form->addRow(record.hasPayload ? tr("New value") : tr("Value"), value);
-        if (record.type == m_types[1]) {
-            auto* generate = new QPushButton(tr("Generate password"));
-            form->addRow(generate);
-            connect(generate, &QPushButton::clicked, &dialog, [value] {
-                PasswordGenerator generator;
-                generator.setLength(24);
-                value->setPlainText(generator.generatePassword());
-            });
-        }
-    } else {
-        value->hide();
-        form->addRow(label(recover ? tr("Unlock the credential file to finish linking it to the catalog.")
-                                   : QFileInfo(sourcePath).fileName(),
+    if (recover) {
+        form->addRow(label(tr("A value saved earlier was not linked. Unlock it to finish linking it; save again "
+                              "afterwards to replace it."),
                            QStringLiteral("muted")));
+    } else if (importFile) {
+        form->addRow(label(QFileInfo(filePath).fileName(), QStringLiteral("muted")));
     }
     auto* error = label({}, QStringLiteral("muted"));
     form->addRow(error);
@@ -1996,9 +2151,8 @@ void ProjectVaultWidget::storePayload(bool importFile)
     form->addRow(buttons);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
-        if (password->text().trimmed().isEmpty() || (!recover && !importFile && value->document()->isEmpty())
-            || (!record.hasPayload && !recover && password->text() != confirm->text())) {
-            error->setText(tr("Enter the required value and this credential's own password."));
+        if (password->text().trimmed().isEmpty() || (!record.hasPayload && !recover && password->text() != confirm->text())) {
+            error->setText(tr("Enter this credential's own password and confirm it."));
             return;
         }
         dialog.accept();
@@ -2014,23 +2168,23 @@ void ProjectVaultWidget::storePayload(bool importFile)
     if (!accepted || current < 0 || m_records[current].id != record.id || !m_store->isOpen()
         || !m_access.consume(request, id, SecretAction::Edit)) {
         m_access.invalidate();
-        return;
+        return false;
     }
     const auto key = payloadKey(text);
     if (!record.hasPayload && !recover && m_store->usesKey(*key)) {
         m_inspector->setStatus(tr("Use a credential password different from the catalog password."));
-        return;
+        return false;
     }
     // Approve the second factor before the current credential KDBX is decrypted.
     if (!approveAuthenticator(record, SecretAction::Edit)) {
-        return;
+        return false;
     }
     if (record.hasPayload) {
         QByteArray checksum;
         if (!verifyPayload(m_payloadDirectory, previousReference, key, &checksum)
             || (!record.payloadDigest.isEmpty() && record.payloadDigest != checksum)) {
             m_inspector->setStatus(tr("Could not unlock or verify the current credential file."));
-            return;
+            return false;
         }
     }
     bool saved = false;
@@ -2040,11 +2194,11 @@ void ProjectVaultWidget::storePayload(bool importFile)
         record.payloadFile = isFile.value_or(false);
     } else if (importFile) {
         constexpr qint64 MaxCredentialFile = 16 * 1024 * 1024;
-        QFile input(sourcePath);
-        if (!QFileInfo(sourcePath).isFile() || !input.open(QIODevice::ReadOnly)
+        QFile input(filePath);
+        if (!QFileInfo(filePath).isFile() || !input.open(QIODevice::ReadOnly)
             || input.size() <= 0 || input.size() > MaxCredentialFile) {
             m_inspector->setStatus(tr("Choose a readable credential file between 1 byte and 16 MiB."));
-            return;
+            return false;
         }
         auto bytes = input.read(MaxCredentialFile + 1);
         saved = input.atEnd() && input.error() == QFile::NoError && bytes.size() <= MaxCredentialFile
@@ -2052,157 +2206,27 @@ void ProjectVaultWidget::storePayload(bool importFile)
         bytes.fill(0);
         record.payloadFile = true;
     } else {
-        auto replacement = value->toPlainText();
-        value->clear();
-        saved = writePayloadPassword(m_payloadDirectory, reference, key, replacement, false);
-        replacement.fill(QChar());
+        saved = writePayloadPassword(m_payloadDirectory, reference, key, value, false);
+        value.fill(QChar());
     }
     if (!saved || !verifyPayload(m_payloadDirectory, reference, key, &record.payloadDigest)) {
         m_inspector->setStatus(tr("Could not save or open the credential file. Check its password and try again."));
-        return;
+        return false;
     }
     const bool replacing = record.hasPayload;
     record.hasPayload = true;
     record.payloadId = reference.vaultId;
+    markRotated(record, QDate::currentDate());
     QString saveError;
     if (!m_store->saveRecord(record, saveError)) {
         m_inspector->setStatus(tr("%1 Retry the action to finish linking the staged credential.").arg(saveError));
-        return;
+        return false;
     }
-    m_records[current] = record;
+    m_records = m_store->records();
     if (replacing) {
         QFile::remove(payloadPath(m_payloadDirectory, previousReference));
     }
-    showSelected();
-    m_inspector->setStatus(tr("Credential value saved."));
-}
-
-void ProjectVaultWidget::storeSharedPayload(bool importFile)
-{
-    const auto index = selectedRecord();
-    if (index < 0 || !m_store->isOpen()) {
-        return;
-    }
-    auto record = m_records[index];
-    const bool replacing = record.hasPayload;
-    if (replacing && record.payloadFile != importFile) {
-        return;
-    }
-    QString sourcePath;
-    if (importFile) {
-        sourcePath = QFileDialog::getOpenFileName(this, tr("Import credential file"));
-        if (sourcePath.isEmpty()) {
-            return;
-        }
-    }
-    const auto id = record.id.toString().toStdString();
-    const auto request = m_access.begin(id, SecretAction::Edit);
-    QDialog dialog(this);
-    dialog.setWindowTitle(replacing ? tr("Replace credential value") : tr("Store credential value"));
-    auto* form = new QFormLayout(&dialog);
-    form->addRow(label(record.name));
-    auto* password = new QLineEdit();
-    password->setEchoMode(QLineEdit::Password);
-    password->setAccessibleName(tr("Catalog password"));
-    form->addRow(tr("Catalog password"), password);
-    form->addRow(label(tr("Standard: stored in the shared encrypted vault and opened with your catalog password."),
-                       QStringLiteral("muted")));
-    auto* value = new QPlainTextEdit(&dialog);
-    value->setUndoRedoEnabled(false);
-    value->setMinimumHeight(120);
-    const auto wipeDialog = qScopeGuard([password, value] {
-        wipeText(password);
-        value->clear();
-    });
-    if (!importFile) {
-        form->addRow(replacing ? tr("New value") : tr("Value"), value);
-        if (record.type == m_types[1]) {
-            auto* generate = new QPushButton(tr("Generate password"));
-            form->addRow(generate);
-            connect(generate, &QPushButton::clicked, &dialog, [value] {
-                PasswordGenerator generator;
-                generator.setLength(24);
-                value->setPlainText(generator.generatePassword());
-            });
-        }
-    } else {
-        value->hide();
-        form->addRow(label(QFileInfo(sourcePath).fileName(), QStringLiteral("muted")));
-    }
-    auto* error = label({}, QStringLiteral("muted"));
-    form->addRow(error);
-    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
-    form->addRow(buttons);
-    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
-        if (password->text().isEmpty() || (!importFile && value->document()->isEmpty())) {
-            error->setText(tr("Enter the value and the catalog password."));
-            return;
-        }
-        dialog.accept();
-    });
-    prepareDialog(dialog, 520, 680);
-    const auto accepted = dialog.exec() == QDialog::Accepted;
-    auto text = password->text();
-    const ScopedWipe wipeTyped(text);
-    wipeText(password);
-    const auto current = selectedRecord();
-    if (!accepted || current < 0 || m_records[current].id != record.id || !m_store->isOpen()
-        || !m_access.consume(request, id, SecretAction::Edit)) {
-        m_access.invalidate();
-        return;
-    }
-    const auto key = payloadKey(text);
-    if (!m_store->usesKey(*key)) {
-        m_inspector->setStatus(tr("Enter the catalog password. Standard credentials are stored with it."));
-        return;
-    }
-    // Approve the second factor before the shared vault is decrypted.
-    if (!approveAuthenticator(record, SecretAction::Edit)) {
-        return;
-    }
-    const auto afterAuth = selectedRecord();
-    if (afterAuth != current || m_records[afterAuth].id != record.id || !m_store->isOpen()) {
-        return;
-    }
-    const auto entryId = payloadForRecord(record).entryId;
-    std::optional<SharedVaultReference> staged;
-    if (importFile) {
-        constexpr qint64 MaxCredentialFile = 16 * 1024 * 1024;
-        QFile input(sourcePath);
-        if (!QFileInfo(sourcePath).isFile() || !input.open(QIODevice::ReadOnly)
-            || input.size() <= 0 || input.size() > MaxCredentialFile) {
-            m_inspector->setStatus(tr("Choose a readable credential file between 1 byte and 16 MiB."));
-            return;
-        }
-        auto bytes = input.read(MaxCredentialFile + 1);
-        if (input.atEnd() && input.error() == QFile::NoError && bytes.size() <= MaxCredentialFile) {
-            staged = stageSharedFile(m_payloadDirectory, m_store->sharedVault(), entryId, key, bytes, replacing);
-        }
-        bytes.fill(0);
-    } else {
-        auto replacement = value->toPlainText();
-        value->clear();
-        staged = stageSharedPassword(m_payloadDirectory, m_store->sharedVault(), entryId, key, replacement, replacing);
-        replacement.fill(QChar());
-    }
-    if (!staged) {
-        m_inspector->setStatus(tr("Could not save to the shared vault. The previous version was retained."));
-        return;
-    }
-    record.hasPayload = true;
-    record.payloadShared = true;
-    record.payloadFile = importFile;
-    record.payloadDigest.clear();
-    QString saveError;
-    // Catalog second: it publishes the staged shared generation, or discards it on failure.
-    if (!m_store->saveRecord(record, saveError, &*staged)) {
-        m_inspector->setStatus(tr("%1 The previous version was retained; retry the action.").arg(saveError));
-        return;
-    }
-    m_records[current] = record;
-    showSelected();
-    m_inspector->setStatus(tr("Credential value saved to the shared vault."));
+    return true;
 }
 
 void ProjectVaultWidget::requestSampleAction(bool reveal)
@@ -2250,183 +2274,33 @@ void ProjectVaultWidget::editMetadata(bool add)
     if (!add && index < 0) {
         return;
     }
-    CatalogRecord record = add ? CatalogRecord{} : m_records[index];
-    QDialog dialog(this);
-    dialog.setWindowTitle(add ? tr("Add credential metadata") : tr("Edit credential metadata"));
-    auto* fields = new QFormLayout(&dialog);
-    auto* name = new QLineEdit(record.name);
-    auto* project = new QLineEdit(add && m_selection.category == Category::Project ? m_selection.tag : record.projects.join(QStringLiteral(", ")));
-    auto* service = new QLineEdit(record.service);
-    name->setObjectName(QStringLiteral("recordName"));
-    project->setObjectName(QStringLiteral("recordProject"));
-    service->setObjectName(QStringLiteral("recordService"));
-    auto* environment = combo(tr("Environment"), environmentChoices());
-    environment->setObjectName(QStringLiteral("recordEnvironment"));
-    environment->setEditable(true);
-    environment->setInsertPolicy(QComboBox::NoInsert);
-    environment->lineEdit()->setMaxLength(40);
-    environment->lineEdit()->setPlaceholderText(tr("Production, Staging, or a custom name"));
-    auto* type = combo(tr("Type"), m_types);
-    if (!add) {
-        environment->setCurrentText(record.environment);
-        type->setCurrentText(record.type);
-    }
-    // The tier decides which password opens the stored value. It follows the default rule for a new
-    // record until the user picks one, and it is locked once a value is stored.
-    auto* tier = combo(tr("Protection tier"), {tr("Standard (catalog password)"), tr("Independent vault (own password)")});
-    tier->setObjectName(QStringLiteral("recordTier"));
-    const auto defaultTier = [environment, type] {
-        const auto typeIndex = type->currentIndex();
-        return isProductionEnvironment(environment->currentText()) && (typeIndex == 3 || typeIndex == 4 || typeIndex == 6) ? 1
-                                                                                                                         : 0;
-    };
-    const bool independentTier = record.protection == tr("Independent vault");
-    tier->setCurrentIndex(add ? defaultTier() : record.hasPayload ? (record.payloadShared ? 0 : 1) : (independentTier ? 1 : 0));
-    tier->setEnabled(!record.hasPayload);
-    if (record.hasPayload) {
-        tier->setToolTip(tr("The tier of a stored value cannot change. Delete and re-add the credential to move it."));
-    }
-    bool tierChosen = !add;
-    connect(tier, &QComboBox::activated, &dialog, [&tierChosen] { tierChosen = true; });
-    const auto followDefault = [&tierChosen, tier, defaultTier] {
-        if (!tierChosen && tier->isEnabled()) {
-            tier->setCurrentIndex(defaultTier());
-        }
-    };
-    connect(environment, &QComboBox::currentTextChanged, &dialog, followDefault);
-    connect(type, &QComboBox::currentIndexChanged, &dialog, followDefault);
-    auto* variable = new QLineEdit(record.variable);
-    auto* username = new QLineEdit(record.username);
-    username->setObjectName(QStringLiteral("recordUsername"));
-    auto* account = new QLineEdit(record.account);
-    auto* console = new QLineEdit(record.consoleUrl);
-    auto* notes = new QPlainTextEdit(record.notes);
-    notes->setObjectName(QStringLiteral("recordNotes"));
-    notes->setPlaceholderText(tr("Metadata only. Do not put secrets here."));
-    notes->setTabChangesFocus(true);
-    notes->setFixedHeight(84);
-    for (auto* input : {name, project, service, account}) {
-        input->setMaxLength(100);
-    }
-    username->setMaxLength(200);
-    variable->setMaxLength(80);
-    variable->setObjectName(QStringLiteral("recordVariable"));
-    variable->setValidator(new QRegularExpressionValidator(QRegularExpression(QStringLiteral("[A-Za-z_][A-Za-z0-9_]*")), variable));
-    console->setMaxLength(2048);
-    variable->setPlaceholderText(QStringLiteral("EXAMPLE_API_KEY"));
-    username->setPlaceholderText(tr("Login name or email"));
-    console->setPlaceholderText(QStringLiteral("https://console.example.com/"));
-    // Optional ISO dates: a checkbox leaves the date unset; the picker never stores free text.
-    const auto dateField = [](const QString& stored, const QString& objectName, QCheckBox*& set, QDateEdit*& picker) {
-        auto* row = new QWidget();
-        auto* rowLayout = new QHBoxLayout(row);
-        rowLayout->setContentsMargins(0, 0, 0, 0);
-        rowLayout->setSpacing(8);
-        set = new QCheckBox(tr("Set"));
-        set->setObjectName(objectName + QStringLiteral("Set"));
-        picker = new QDateEdit();
-        picker->setObjectName(objectName);
-        picker->setCalendarPopup(true);
-        picker->setDisplayFormat(QStringLiteral("yyyy-MM-dd"));
-        const auto date = QDate::fromString(stored, Qt::ISODate);
-        const bool valid = date.isValid() && date.toString(Qt::ISODate) == stored;
-        set->setChecked(valid);
-        picker->setDate(valid ? date : QDate::currentDate());
-        picker->setEnabled(valid);
-        QObject::connect(set, &QCheckBox::toggled, picker, &QWidget::setEnabled);
-        rowLayout->addWidget(set);
-        rowLayout->addWidget(picker, 1);
-        return row;
-    };
-    QCheckBox* rotatedSet = nullptr;
-    QDateEdit* rotated = nullptr;
-    QCheckBox* dueSet = nullptr;
-    QDateEdit* due = nullptr;
-    auto* rotatedRow = dateField(record.rotated, QStringLiteral("recordRotated"), rotatedSet, rotated);
-    auto* dueRow = dateField(record.due, QStringLiteral("recordDue"), dueSet, due);
-    fields->addRow(tr("&Name"), name);
-    fields->addRow(tr("&Project"), project);
-    fields->addRow(tr("&Service"), service);
-    fields->addRow(tr("&Environment"), environment);
-    fields->addRow(tr("&Type"), type);
-    fields->addRow(tr("Protection &tier"), tier);
-    fields->addRow(label(tr("Standard values open with the catalog password. Independent vault values get their own "
-                            "file and password."),
-                         QStringLiteral("muted")));
-    fields->addRow(tr("&Variable name"), variable);
-    fields->addRow(tr("&Username / login"), username);
-    fields->addRow(tr("&Account label"), account);
-    fields->addRow(tr("Provider &console"), console);
-    if (!m_sample) {
-        fields->addRow(tr("&Last rotated"), rotatedRow);
-        fields->addRow(tr("&Rotation due"), dueRow);
-    } else {
-        rotatedRow->setParent(&dialog);
-        rotatedRow->hide();
-        dueRow->setParent(&dialog);
-        dueRow->hide();
-    }
-    fields->addRow(tr("N&otes (not for secrets)"), notes);
-    fields->addRow(label(m_sample ? tr("Sample changes are discarded when you lock the vault.")
-                                  : tr("Enter labels and metadata only. Credential values are stored separately."),
-                         QStringLiteral("muted")));
-    auto* errorLabel = label({}, QStringLiteral("muted"));
-    fields->addRow(errorLabel);
-    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
-    fields->addRow(buttons);
-    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
-        record.name = name->text().trimmed();
-        record.projects = project->text().split(QLatin1Char(','), Qt::SkipEmptyParts);
-        record.service = service->text().trimmed();
-        record.environment = environment->currentText().trimmed();
-        record.type = type->currentText();
-        record.variable = variable->text().trimmed();
-        record.username = username->text().trimmed();
-        record.account = account->text().trimmed();
-        record.consoleUrl = console->text().trimmed();
-        record.notes = notes->toPlainText().trimmed();
-        if (!record.hasPayload) {
-            record.protection = tier->currentIndex() == 1 ? tr("Independent vault") : tr("Standard");
-        }
-        if (record.name.isEmpty() || record.projects.join(QString()).trimmed().isEmpty() || record.service.isEmpty()) {
-            errorLabel->setText(tr("Name, project, and service are required."));
-            return;
-        }
-        if (record.environment.isEmpty() || record.environment.size() > 40) {
-            errorLabel->setText(tr("Enter an environment name of up to 40 characters."));
-            return;
-        }
-        if (record.notes.size() > 4000) {
-            errorLabel->setText(tr("Keep notes under 4000 characters."));
-            return;
-        }
-        if (!record.consoleUrl.isEmpty() && !validConsoleUrl(record.consoleUrl)) {
-            errorLabel->setText(tr("Enter an HTTPS console URL without sign-in information, a query, or a fragment."));
-            return;
-        }
-        if (!m_sample) {
-            record.rotated = rotatedSet->isChecked() ? rotated->date().toString(Qt::ISODate) : QString();
-            record.due = dueSet->isChecked() ? due->date().toString(Qt::ISODate) : QString();
-            QString error;
-            if (!m_store->saveRecord(record, error)) {
-                errorLabel->setText(error);
-                return;
-            }
-        }
-        dialog.accept();
-    });
-    prepareDialog(dialog, 540, 680);
-    if (dialog.exec() != QDialog::Accepted) {
+    const std::optional<CatalogRecord> existing = add ? std::nullopt : std::optional<CatalogRecord>(m_records[index]);
+    const auto counts = countRecords(m_records);
+    auto draft = editRecord(this, existing ? &*existing : nullptr, m_selection, counts.projects.keys(), counts.apps.keys(),
+                            environmentChoices(), m_sample);
+    if (!draft) {
         return;
     }
-    if (!m_sample) {
-        m_records = m_store->records();
-    } else if (add) {
-        record.id = QUuid::createUuid();
-        m_records.append(record);
+    const auto wipeSecrets = qScopeGuard([&draft] { wipeDraft(*draft); });
+    auto record = draft->record;
+    if (m_sample) {
+        if (add) {
+            record.id = QUuid::createUuid();
+            m_records.append(record);
+        } else if (const auto current = selectedRecord(); current >= 0 && m_records[current].id == record.id) {
+            m_records[current] = record;
+        }
     } else {
-        m_records[index] = record;
+        // The dialog is modal: only a lock can intervene, and it closes the catalog.
+        if (!m_store->isOpen() || (!add && selectedRecord() < 0)) {
+            return;
+        }
+        QString error;
+        if (!m_store->saveRecord(record, error)) {
+            m_inspector->setStatus(error);
+            return;
+        }
+        m_records = m_store->records();
     }
     refreshSidebar();
     navigate(m_selection);
@@ -2435,6 +2309,12 @@ void ProjectVaultWidget::editMetadata(bool add)
         // The edit moved the record out of the current entry: show it under All items.
         navigate(NavSelection{});
         m_list->selectRecord(record.id);
+    }
+    if (m_sample || (draft->value.isEmpty() && draft->filePath.isEmpty() && draft->otpSeed.isEmpty())) {
+        return;
+    }
+    if (const auto current = selectedRecord(); current >= 0 && m_records[current].id == record.id) {
+        storeValues(draft->value, draft->filePath, draft->otpSeed);
     }
 }
 

@@ -125,7 +125,7 @@ void normalize(CatalogRecord& record)
 bool validRecord(const CatalogRecord& record)
 {
     return !record.name.trimmed().isEmpty() && !record.type.isEmpty()
-           && (record.isAccount || !record.projects.isEmpty() || !record.apps.isEmpty())
+           && (record.isAccount || !record.linkedId.isNull() || !record.projects.isEmpty() || !record.apps.isEmpty())
            && (record.consoleUrl.isEmpty() || validConsoleUrl(record.consoleUrl));
 }
 } // namespace

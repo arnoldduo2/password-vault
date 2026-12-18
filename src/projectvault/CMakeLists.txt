@@ -16,6 +16,7 @@ add_library(vaultwerk_ui STATIC
     PayloadStore.cpp
     ProjectVaultWidget.cpp
     ProtectedClipboard.cpp
+    RecordDialog.cpp
     Sidebar.cpp
     VaultIcons.cpp
     ../gui/osutils/ScreenLockListener.cpp

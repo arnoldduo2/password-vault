@@ -685,6 +685,15 @@ int main(int argc, char** argv)
                     "refused edit leaves the stored record unchanged");
             fresh.close();
             require(fresh.open(schemaPassword, false, error) && fresh.records().size() == 4, "refused edit not persisted");
+
+            // An account's 2FA seed is linked to the account instead of tagged, and loads back.
+            ProjectVault::CatalogRecord linkedSeed;
+            linkedSeed.name = QStringLiteral("Hosting login 2FA seed");
+            linkedSeed.type = QStringLiteral("OTP seed");
+            linkedSeed.linkedId = fresh.records()[0].id;
+            require(fresh.saveRecord(linkedSeed, error), "linkedSeedNeedsNoTag");
+            fresh.close();
+            require(fresh.open(schemaPassword, false, error) && fresh.records().size() == 5, "linked seed loads back");
         }
     }
     return 0;

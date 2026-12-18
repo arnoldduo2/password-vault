@@ -5,6 +5,7 @@
 #include "projectvault/AuditEngine.h"
 #include "projectvault/InspectorPane.h"
 #include "projectvault/ProjectVaultWidget.h"
+#include "projectvault/RecordDialog.h"
 #include "crypto/Crypto.h"
 
 #include <QAction>
@@ -32,6 +33,7 @@
 
 #include <QSet>
 #include <QShortcut>
+#include <QSpinBox>
 
 #include <algorithm>
 #include <functional>
@@ -45,6 +47,20 @@ public:
     static void setPublisher(ProjectVaultWidget& widget, std::function<bool(const QString&)> publisher)
     {
         widget.m_publishOverride = std::move(publisher);
+    }
+    static const QVector<CatalogRecord>& records(const ProjectVaultWidget& widget)
+    {
+        return widget.m_records;
+    }
+    // Saves metadata straight to the catalog (bypassing the dialog's checks) and shows the result.
+    static void saveRecord(ProjectVaultWidget& widget, CatalogRecord record)
+    {
+        QString error;
+        if (!widget.m_store->saveRecord(record, error)) {
+            qFatal("Test record save failed: %s", qPrintable(error));
+        }
+        widget.m_records = widget.m_store->records();
+        widget.showSelected();
     }
 };
 } // namespace ProjectVault
@@ -160,45 +176,96 @@ QWidget* pane(QWidget& parent, const QString& objectName)
     return widget;
 }
 
-// Fills the add-credential dialog. tier: -1 keeps the default rule, 0 Standard, 1 Independent vault.
-void fillMetadata(const QString& name, int typeIndex, const QString& environmentName, int tier,
-                  const QString& projectName = QStringLiteral("New project"), const QString& variableName = {})
+// The open add/edit dialog.
+QDialog* recordDialog()
 {
     auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
-    if (!dialog) {
-        qFatal("Add credential dialog did not open");
+    if (!dialog || dialog->objectName() != QStringLiteral("recordDialog")) {
+        qFatal("Record dialog did not open");
     }
-    dialog->findChild<QLineEdit*>(QStringLiteral("recordName"))->setText(name);
-    dialog->findChild<QLineEdit*>(QStringLiteral("recordProject"))->setText(projectName);
-    dialog->findChild<QLineEdit*>(QStringLiteral("recordService"))->setText(QStringLiteral("New service"));
-    auto* environment = dialog->findChild<QComboBox*>(QStringLiteral("recordEnvironment"));
-    auto* tierBox = dialog->findChild<QComboBox*>(QStringLiteral("recordTier"));
-    auto* username = dialog->findChild<QLineEdit*>(QStringLiteral("recordUsername"));
-    auto* notes = dialog->findChild<QPlainTextEdit*>(QStringLiteral("recordNotes"));
-    auto* rotatedSet = dialog->findChild<QCheckBox*>(QStringLiteral("recordRotatedSet"));
-    auto* rotated = dialog->findChild<QDateEdit*>(QStringLiteral("recordRotated"));
-    if (!environment || !environment->isEditable() || !tierBox || !username || !notes || !rotatedSet || !rotated) {
-        qFatal("Missing metadata fields");
+    return dialog;
+}
+
+template <typename T> T* field(QWidget* dialog, const char* name)
+{
+    auto* widget = dialog->findChild<T*>(QString::fromLatin1(name));
+    if (!widget) {
+        qFatal("Record dialog field missing: %s", name);
+    }
+    return widget;
+}
+
+// Adds a project ("project") or app ("app") tag through the dialog's picker.
+void addTag(QWidget* dialog, const char* kind, const QString& tag)
+{
+    const bool project = qstrcmp(kind, "project") == 0;
+    field<QComboBox>(dialog, project ? "recordProjectInput" : "recordAppInput")->setEditText(tag);
+    field<QPushButton>(dialog, project ? "recordProjectAdd" : "recordAppAdd")->click();
+}
+
+// The tags of one kind shown as chips, in order.
+QStringList chips(QWidget* dialog, const char* kind)
+{
+    QStringList tags;
+    for (auto* chip : dialog->findChildren<QPushButton*>(QStringLiteral("tagChip"))) {
+        if (chip->property("tagKind").toString() == QString::fromLatin1(kind)) {
+            tags.append(chip->property("tag").toString());
+        }
+    }
+    return tags;
+}
+
+// The visible form error of the record dialog, or an empty string.
+QString formError(QWidget* dialog)
+{
+    for (auto* candidate : dialog->findChildren<QLabel*>()) {
+        if (candidate->accessibleName() == QStringLiteral("Form error")) {
+            return candidate->isVisible() ? candidate->text() : QString();
+        }
+    }
+    qFatal("Record dialog has no form error label");
+    return {};
+}
+
+void saveDialog(QWidget* dialog)
+{
+    dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
+}
+
+// Fills the add dialog as a developer secret. tier: -1 keeps the default (Standard), 0 Standard, 1 Independent vault.
+// A non-empty value is saved in the same dialog; the password prompt that follows is answered by answerStore().
+void fillMetadata(const QString& name, const QString& type, const QString& environmentName, int tier,
+                  const QString& projectName = QStringLiteral("New project"), const QString& variableName = {},
+                  const QString& value = {})
+{
+    auto* dialog = recordDialog();
+    button(*dialog, QStringLiteral("Developer secret"))->click();
+    field<QLineEdit>(dialog, "recordName")->setText(name);
+    if (!projectName.isEmpty()) {
+        addTag(dialog, "project", projectName);
+    }
+    field<QLineEdit>(dialog, "recordService")->setText(QStringLiteral("New service"));
+    auto* environment = field<QComboBox>(dialog, "recordEnvironment");
+    auto* typeBox = field<QComboBox>(dialog, "recordType");
+    auto* tierBox = field<QComboBox>(dialog, "recordTier");
+    if (!environment->isEditable() || typeBox->accessibleName() != QStringLiteral("Type") || typeBox->findText(type) < 0) {
+        qFatal("Missing metadata fields or type %s", qPrintable(type));
     }
     if (!environmentName.isEmpty()) {
         environment->setCurrentText(environmentName);
     }
-    for (auto* candidate : dialog->findChildren<QComboBox*>()) {
-        if (candidate->accessibleName() == QStringLiteral("Type")) {
-            candidate->setCurrentIndex(typeIndex);
-        }
-    }
+    typeBox->setCurrentText(type);
     if (tier >= 0) {
         tierBox->setCurrentIndex(tier);
     }
     if (!variableName.isEmpty()) {
-        dialog->findChild<QLineEdit*>(QStringLiteral("recordVariable"))->setText(variableName);
+        field<QLineEdit>(dialog, "recordVariable")->setText(variableName);
     }
-    username->setText(QStringLiteral("synthetic-login@example.test"));
-    notes->setPlainText(QStringLiteral("Synthetic note"));
-    rotatedSet->setChecked(true);
-    rotated->setDate(QDate(2026, 11, 1));
-    dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
+    field<QPlainTextEdit>(dialog, "recordNotes")->setPlainText(QStringLiteral("Synthetic note"));
+    if (!value.isEmpty()) {
+        field<QPlainTextEdit>(dialog, "recordValue")->setPlainText(value);
+    }
+    saveDialog(dialog);
 }
 
 // Polls from inside nested event loops (menus, dialogs) and runs action on the first match.
@@ -222,6 +289,37 @@ std::function<QWidget*()> modal(const QString& title)
         auto* widget = QApplication::activeModalWidget();
         return widget && widget->isVisible() && widget->windowTitle() == title ? widget : nullptr;
     };
+}
+
+bool isStorePrompt(QWidget* widget)
+{
+    return widget && widget->isVisible()
+           && (widget->windowTitle() == QStringLiteral("Store credential value")
+               || widget->windowTitle() == QStringLiteral("Replace credential value"));
+}
+
+// Answers the password prompt that follows saving a value: one catalog password (Standard), or a password and
+// its confirmation (new Independent vault).
+void answerStore(const QStringList& passwords)
+{
+    whenShown(
+        [] {
+            auto* widget = QApplication::activeModalWidget();
+            return isStorePrompt(widget) ? widget : nullptr;
+        },
+        [passwords](QWidget* dialog) {
+            const auto inputs = dialog->findChildren<QLineEdit*>();
+            if (inputs.size() != passwords.size()) {
+                qFatal("Store prompt has %d password fields, expected %d", int(inputs.size()), int(passwords.size()));
+            }
+            if (dialog->findChild<QPlainTextEdit*>()) {
+                qFatal("Store prompt still asks for the value");
+            }
+            for (int i = 0; i < inputs.size(); ++i) {
+                inputs[i]->setText(passwords[i]);
+            }
+            dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
+        });
 }
 
 // Opens Settings > Backup & Restore > Automatic backups, then hands the resulting window to action.
@@ -416,6 +514,212 @@ void testInspectorLayouts()
         qFatal("SSH record lacks its Algorithm or File name card, or the Reveal key button");
     }
 }
+
+void testRecordDialog()
+{
+    using ProjectVault::Category;
+    using ProjectVault::NavSelection;
+    int line = 0;
+    if (ProjectVault::validateJson(QStringLiteral("{\n\"a\":,\n}"), line) || line != 2) {
+        qFatal("validateJson should fail on line 2, got %d", line);
+    }
+    if (!ProjectVault::validateJson(QStringLiteral("{\"a\": [1, 2]}"), line)) {
+        qFatal("validateJson rejected valid JSON");
+    }
+
+    // A value save sets `rotated` and puts the date first in `history` (newest first, at most 20).
+    {
+        ProjectVault::CatalogRecord record;
+        record.history = {QStringLiteral("2026-01-01")};
+        ProjectVault::markRotated(record, QDate(2026, 12, 18));
+        if (record.rotated != QStringLiteral("2026-12-18")
+            || record.history != QStringList{QStringLiteral("2026-12-18"), QStringLiteral("2026-01-01")}) {
+            qFatal("markRotated did not set rotated and prepend history");
+        }
+        for (int day = 1; day <= 25; ++day) {
+            ProjectVault::markRotated(record, QDate(2027, 1, day));
+        }
+        if (record.history.size() != 20 || record.history.first() != QStringLiteral("2027-01-25")) {
+            qFatal("History should keep the 20 newest dates");
+        }
+    }
+
+    const QStringList projects{QStringLiteral("Website"), QStringLiteral("Mobile app")};
+    const QStringList apps{QStringLiteral("OpenCode")};
+    const auto seed = QStringLiteral("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+
+    // New from Logins opens the account form; an account saves without project, service or environment.
+    {
+        QTimer::singleShot(0, [&seed] {
+            auto* dialog = recordDialog();
+            if (!button(*dialog, QStringLiteral("Account"))->isChecked() || !field<QLineEdit>(dialog, "recordUsername")->isVisible()
+                || field<QComboBox>(dialog, "recordType")->isVisible() || field<QSpinBox>(dialog, "recordRotation")->isVisible()
+                || field<QComboBox>(dialog, "recordProjectInput")->isVisible()) {
+                qFatal("New from Logins did not open the account form");
+            }
+            if (!dialog->findChildren<QDateEdit*>().isEmpty()) {
+                qFatal("The record dialog contains a date picker");
+            }
+            auto* value = field<QPlainTextEdit>(dialog, "recordValue");
+            if (value->isUndoRedoEnabled()) {
+                qFatal("The value editor keeps undo history");
+            }
+            field<QLineEdit>(dialog, "recordName")->setText(QStringLiteral("Synthetic account"));
+            field<QLineEdit>(dialog, "recordUsername")->setText(QStringLiteral("someone@example.test"));
+            value->setPlainText(QStringLiteral("dummy account password"));
+            field<QLineEdit>(dialog, "recordOtpSeed")->setText(seed);
+            saveDialog(dialog);
+        });
+        NavSelection logins;
+        logins.category = Category::Logins;
+        auto draft = ProjectVault::editRecord(nullptr, nullptr, logins, projects, apps);
+        if (!draft || !draft->record.isAccount || !draft->record.projects.isEmpty() || !draft->record.apps.isEmpty()
+            || !draft->record.service.isEmpty() || draft->record.username != QStringLiteral("someone@example.test")
+            || draft->value != QStringLiteral("dummy account password") || draft->otpSeed != seed) {
+            qFatal("Account draft is wrong");
+        }
+        ProjectVault::wipeDraft(*draft);
+        if (!draft->value.isEmpty() || !draft->otpSeed.isEmpty()) {
+            qFatal("wipeDraft left the secrets");
+        }
+    }
+
+    // New from a project preselects its tag; rotation is a day count without a date picker.
+    {
+        QTimer::singleShot(0, [] {
+            auto* dialog = recordDialog();
+            if (!button(*dialog, QStringLiteral("Developer secret"))->isChecked()
+                || chips(dialog, "project") != QStringList{QStringLiteral("Website")} || !chips(dialog, "app").isEmpty()) {
+                qFatal("New from a project did not preselect its tag");
+            }
+            auto* rotation = field<QSpinBox>(dialog, "recordRotation");
+            if (rotation->minimum() != 0 || rotation->maximum() != 3650 || rotation->suffix() != QStringLiteral(" days")
+                || rotation->specialValueText() != QStringLiteral("No rotation") || rotation->value() != 0
+                || rotation->text() != QStringLiteral("No rotation")) {
+                qFatal("Rotation field is not a 0-3650 day count with No rotation at 0");
+            }
+            rotation->setValue(90);
+            field<QLineEdit>(dialog, "recordName")->setText(QStringLiteral("Synthetic project key"));
+            saveDialog(dialog);
+        });
+        NavSelection project;
+        project.category = Category::Project;
+        project.tag = QStringLiteral("Website");
+        const auto draft = ProjectVault::editRecord(nullptr, nullptr, project, projects, apps);
+        if (!draft || draft->record.isAccount || draft->record.projects != QStringList{QStringLiteral("Website")}
+            || draft->record.rotationDays != 90 || !draft->record.rotated.isEmpty() || !draft->record.history.isEmpty()
+            || draft->record.protection != QStringLiteral("Standard")) {
+            qFatal("Project draft is wrong");
+        }
+    }
+
+    // New from an app preselects the app tag; API keys and SSH & certs preselect the type.
+    {
+        QTimer::singleShot(0, [] {
+            auto* dialog = recordDialog();
+            if (chips(dialog, "app") != QStringList{QStringLiteral("OpenCode")} || !chips(dialog, "project").isEmpty()) {
+                qFatal("New from an app did not preselect its tag");
+            }
+            field<QLineEdit>(dialog, "recordName")->setText(QStringLiteral("Synthetic app key"));
+            saveDialog(dialog);
+        });
+        NavSelection app;
+        app.category = Category::App;
+        app.tag = QStringLiteral("OpenCode");
+        const auto draft = ProjectVault::editRecord(nullptr, nullptr, app, projects, apps);
+        if (!draft || draft->record.apps != QStringList{QStringLiteral("OpenCode")} || !draft->record.projects.isEmpty()) {
+            qFatal("App draft is wrong");
+        }
+        const QList<QPair<Category, QString>> presets{{Category::ApiKeys, QStringLiteral("API key")},
+                                                      {Category::SshCerts, QStringLiteral("SSH private key")},
+                                                      {Category::EnvBundles, QStringLiteral("Env file")}};
+        for (const auto& preset : presets) {
+            QTimer::singleShot(0, [&preset] {
+                auto* dialog = recordDialog();
+                if (field<QComboBox>(dialog, "recordType")->currentText() != preset.second) {
+                    qFatal("Category did not preselect type %s", qPrintable(preset.second));
+                }
+                dialog->reject();
+            });
+            NavSelection category;
+            category.category = preset.first;
+            if (ProjectVault::editRecord(nullptr, nullptr, category, projects, apps)) {
+                qFatal("A cancelled dialog returned a draft");
+            }
+        }
+    }
+
+    // A developer secret without a tag, with an invalid variable name or with invalid Config (JSON) is refused
+    // with a visible message.
+    {
+        bool checked = false;
+        QTimer::singleShot(0, [&checked] {
+            auto* dialog = recordDialog();
+            field<QLineEdit>(dialog, "recordName")->setText(QStringLiteral("Untagged secret"));
+            saveDialog(dialog);
+            if (!dialog->isVisible() || !formError(dialog).contains(QStringLiteral("project or app tag"))) {
+                qFatal("Untagged developer secret was not refused visibly: %s", qPrintable(formError(dialog)));
+            }
+            addTag(dialog, "project", QStringLiteral("Brand new project"));
+            field<QLineEdit>(dialog, "recordVariable")->setText(QStringLiteral("X=1 EVIL"));
+            saveDialog(dialog);
+            if (!dialog->isVisible() || !formError(dialog).contains(QStringLiteral("variable name"))) {
+                qFatal("Invalid variable name was not refused: %s", qPrintable(formError(dialog)));
+            }
+            field<QLineEdit>(dialog, "recordVariable")->clear();
+            field<QComboBox>(dialog, "recordType")->setCurrentText(QStringLiteral("Config (JSON)"));
+            field<QPlainTextEdit>(dialog, "recordValue")->setPlainText(QStringLiteral("{\n\"a\":,\n}"));
+            saveDialog(dialog);
+            if (!dialog->isVisible() || !formError(dialog).contains(QStringLiteral("line 2"))) {
+                qFatal("Invalid JSON was not refused with its line: %s", qPrintable(formError(dialog)));
+            }
+            checked = true;
+            dialog->reject();
+        });
+        if (ProjectVault::editRecord(nullptr, nullptr, NavSelection{}, projects, apps) || !checked) {
+            qFatal("Refused developer secret returned a draft");
+        }
+    }
+
+    // Editing: a metadata-only change leaves the value and rotation alone; "Mark as rotated today" records one.
+    {
+        ProjectVault::CatalogRecord existing;
+        existing.id = QUuid::createUuid();
+        existing.name = QStringLiteral("Synthetic stored key");
+        existing.type = QStringLiteral("API key");
+        existing.projects = {QStringLiteral("Website")};
+        existing.protection = QStringLiteral("Standard");
+        existing.hasPayload = true;
+        existing.payloadShared = true;
+        existing.rotated = QStringLiteral("2026-01-01");
+        existing.history = {QStringLiteral("2026-01-01")};
+        QTimer::singleShot(0, [] {
+            auto* dialog = recordDialog();
+            if (!field<QPlainTextEdit>(dialog, "recordValue")->toPlainText().isEmpty()
+                || field<QComboBox>(dialog, "recordTier")->isEnabled()) {
+                qFatal("Edit dialog shows a value or lets a stored value change tier");
+            }
+            field<QLineEdit>(dialog, "recordName")->setText(QStringLiteral("Renamed stored key"));
+            saveDialog(dialog);
+        });
+        auto draft = ProjectVault::editRecord(nullptr, &existing, NavSelection{}, projects, apps);
+        if (!draft || draft->record.id != existing.id || draft->record.name != QStringLiteral("Renamed stored key")
+            || !draft->value.isEmpty() || draft->record.rotated != existing.rotated || draft->record.history != existing.history
+            || !draft->record.hasPayload) {
+            qFatal("Metadata-only edit changed the value or the rotation");
+        }
+        QTimer::singleShot(0, [] {
+            auto* dialog = recordDialog();
+            field<QCheckBox>(dialog, "recordMarkRotated")->setChecked(true);
+            saveDialog(dialog);
+        });
+        draft = ProjectVault::editRecord(nullptr, &existing, NavSelection{}, projects, apps);
+        const auto today = QDate::currentDate().toString(Qt::ISODate);
+        if (!draft || draft->record.rotated != today || draft->record.history != QStringList{today, QStringLiteral("2026-01-01")}) {
+            qFatal("Mark as rotated today did not record a rotation");
+        }
+    }
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -425,6 +729,7 @@ int main(int argc, char** argv)
         qFatal("Cryptography initialization failed");
     }
     testInspectorLayouts();
+    testRecordDialog();
     QTemporaryDir directory;
     if (!directory.isValid()) {
         qFatal("Test directory creation failed");
@@ -629,7 +934,7 @@ int main(int argc, char** argv)
         const auto newSecretWidth = newSecret->width();
         const auto longProject = QStringLiteral("P").repeated(100);
         QTimer::singleShot(0, [&] {
-            fillMetadata(QStringLiteral("Long project record"), 0, QStringLiteral("Production"), -1, longProject);
+            fillMetadata(QStringLiteral("Long project record"), QStringLiteral("API key"), QStringLiteral("Production"), -1, longProject);
         });
         newSecret->click();
         application.processEvents();
@@ -691,7 +996,7 @@ int main(int argc, char** argv)
             qFatal("Inspector should show the empty state with nothing selected");
         }
         QTimer::singleShot(0, [] {
-            fillMetadata(QStringLiteral("Synthetic catalog record"), 0, QStringLiteral("QA sandbox"), 1);
+            fillMetadata(QStringLiteral("Synthetic catalog record"), QStringLiteral("API key"), QStringLiteral("QA sandbox"), 1);
         });
         button(window, QStringLiteral("New secret"))->click();
         if (credentials(window)->count() != 1) {
@@ -701,29 +1006,37 @@ int main(int argc, char** argv)
         if (auto* badge = window.findChild<QLabel*>(QStringLiteral("navBadge")); !badge || badge->isVisible()) {
             qFatal("Audit badge should be hidden at 0 findings");
         }
-        button(window, QStringLiteral("Import file"));
+        // The add/edit dialog replaces the separate Store value / Import file buttons.
+        for (const auto* removed : {"Store value", "Replace value", "Import file", "Replace file"}) {
+            if (findButton(window, QString::fromLatin1(removed))) {
+                qFatal("Old %s button still shown", removed);
+            }
+        }
         for (auto* candidate : window.findChildren<QPushButton*>()) {
             if (candidate->isVisible()
                 && (candidate->text() == QStringLiteral("Reveal") || candidate->text() == QStringLiteral("Copy"))) {
                 qFatal("Real catalog exposed sample actions");
             }
         }
+        // Storing a value through Edit: a new Independent vault asks for its own password twice.
+        answerStore({credentialPassword, credentialPassword});
         QTimer::singleShot(0, [&] {
-            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
-            if (!dialog) {
-                qFatal("Store value dialog did not open");
-            }
-            const auto inputs = dialog->findChildren<QLineEdit*>();
-            if (inputs.size() != 2) {
-                qFatal("New credential should confirm its password");
-            }
-            for (auto* input : inputs) {
-                input->setText(credentialPassword);
-            }
-            dialog->findChild<QPlainTextEdit*>()->setPlainText(testValue);
-            dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
+            auto* dialog = recordDialog();
+            field<QPlainTextEdit>(dialog, "recordValue")->setPlainText(testValue);
+            saveDialog(dialog);
         });
-        button(window, QStringLiteral("Store value"))->click();
+        button(window, QStringLiteral("Edit"))->click();
+        {
+            const auto today = QDate::currentDate().toString(Qt::ISODate);
+            const auto& stored = ProjectVault::ProjectVaultWidgetTestAccess::records(window).first();
+            if (!stored.hasPayload || stored.payloadShared || stored.rotated != today || stored.history != QStringList{today}
+                || !labelWithText(window, QStringLiteral("Rotated today"))) {
+                qFatal("Saving a value did not record today's rotation");
+            }
+        }
+        if (!window.findChildren<QDateEdit*>().isEmpty()) {
+            qFatal("The window contains a date picker");
+        }
         button(window, QStringLiteral("Reveal"));
         button(window, QStringLiteral("Lock vault"))->click();
         if (credentials(window)->isVisible() || credentials(window)->count() != 0) {
@@ -799,13 +1112,9 @@ int main(int argc, char** argv)
         qFatal("Hide left the value visible");
     }
 
-    // Username and custom environment: shown in the inspector and the row subtitle, and searchable.
-    bool usernameShown = false;
-    for (auto* candidate : reopened.findChildren<QLabel*>()) {
-        usernameShown = usernameShown || candidate->text() == QStringLiteral("synthetic-login@example.test");
-    }
-    if (!usernameShown || !rowSubtitle(rows, 0).contains(QStringLiteral("QA sandbox"))) {
-        qFatal("Username or custom environment missing from the workspace: %s", qPrintable(rowSubtitle(rows, 0)));
+    // Custom environment: shown in the row subtitle and searchable.
+    if (!rowSubtitle(rows, 0).contains(QStringLiteral("QA sandbox"))) {
+        qFatal("Custom environment missing from the workspace: %s", qPrintable(rowSubtitle(rows, 0)));
     }
     for (auto* candidate : reopened.findChildren<QComboBox*>()) {
         if (candidate->isVisible()) {
@@ -823,31 +1132,31 @@ int main(int argc, char** argv)
     }
     search->clear();
 
-    // Standard tier: stored in the shared vault and opened with the catalog password.
-    const auto storeShared = [&](const QString& name, int typeIndex, const QString& enteredPassword, const QString& value) {
-        QTimer::singleShot(0, [&] { fillMetadata(name, typeIndex, {}, -1); });
+    // Standard tier: the value is saved from the same dialog and stored in the shared vault after the catalog
+    // password prompt; it opens with the catalog password.
+    const auto storeShared = [&](const QString& name, const QString& type, const QString& enteredPassword,
+                                 const QString& value, const QString& variable = {}) {
+        answerStore({enteredPassword});
+        QTimer::singleShot(0, [&] { fillMetadata(name, type, {}, -1, QStringLiteral("New project"), variable, value); });
         button(reopened, QStringLiteral("New secret"))->click();
+    };
+    // Replaces the selected record's value through Edit.
+    const auto replaceValue = [&](const QString& enteredPassword, const QString& value) {
+        answerStore({enteredPassword});
         QTimer::singleShot(0, [&] {
-            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
-            if (!dialog || dialog->findChildren<QLineEdit*>().size() != 1) {
-                qFatal("Standard store dialog should ask only for the catalog password");
-            }
-            dialog->findChild<QLineEdit*>()->setText(enteredPassword);
-            dialog->findChild<QPlainTextEdit*>()->setPlainText(value);
-            dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
+            auto* dialog = recordDialog();
+            field<QPlainTextEdit>(dialog, "recordValue")->setPlainText(value);
+            saveDialog(dialog);
         });
-        button(reopened, QStringLiteral("Store value"))->click();
+        button(reopened, QStringLiteral("Edit"))->click();
     };
     const auto sharedValue = QStringLiteral("dummy shared standard value");
-    storeShared(QStringLiteral("Synthetic standard record"), 0, credentialPassword, sharedValue);
-    button(reopened, QStringLiteral("Store value"));
-    QTimer::singleShot(0, [&] {
-        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
-        dialog->findChild<QLineEdit*>()->setText(password);
-        dialog->findChild<QPlainTextEdit*>()->setPlainText(sharedValue);
-        dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
-    });
-    button(reopened, QStringLiteral("Store value"))->click();
+    // A wrong password keeps the record but stores no value; Edit then stores it.
+    storeShared(QStringLiteral("Synthetic standard record"), QStringLiteral("API key"), credentialPassword, sharedValue);
+    if (findButton(reopened, QStringLiteral("Reveal"))) {
+        qFatal("A value was stored with the wrong catalog password");
+    }
+    replaceValue(password, sharedValue);
     reveal(credentialPassword);
     if (secret->text() == sharedValue) {
         qFatal("Another password opened a Standard credential");
@@ -859,7 +1168,8 @@ int main(int argc, char** argv)
     button(reopened, QStringLiteral("Hide"))->click();
 
     // OTP seed: an approved reveal shows the current code with a countdown.
-    storeShared(QStringLiteral("Synthetic OTP record"), 5, password, QStringLiteral("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"));
+    storeShared(QStringLiteral("Synthetic OTP record"), QStringLiteral("OTP seed"), password,
+                QStringLiteral("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"));
     reveal(password);
     QLabel* otpCode = nullptr;
     for (auto* candidate : reopened.findChildren<QLabel*>()) {
@@ -901,16 +1211,8 @@ int main(int argc, char** argv)
         }
         published.clear();
 
-        QTimer::singleShot(0, [&] { fillMetadata(QStringLiteral("Synthetic env record"), 0, {}, -1,
-                                                 QStringLiteral("New project"), QStringLiteral("SYNTH_ENV_KEY")); });
-        button(reopened, QStringLiteral("New secret"))->click();
-        QTimer::singleShot(0, [&] {
-            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
-            dialog->findChild<QLineEdit*>()->setText(password);
-            dialog->findChild<QPlainTextEdit*>()->setPlainText(QStringLiteral("dummy env value"));
-            dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
-        });
-        button(reopened, QStringLiteral("Store value"))->click();
+        storeShared(QStringLiteral("Synthetic env record"), QStringLiteral("API key"), password,
+                    QStringLiteral("dummy env value"), QStringLiteral("SYNTH_ENV_KEY"));
         answerApproval(credentialPassword, true);
         QMetaObject::invokeMethod(inspectorPane, "copyEnvRequested");
         answerApproval(password, false);
@@ -925,17 +1227,15 @@ int main(int argc, char** argv)
         }
         published.clear();
 
-        // An invalid variable name is refused before any approval prompt.
-        QTimer::singleShot(0, [&] { fillMetadata(QStringLiteral("Synthetic bad name"), 0, {}, -1,
-                                                 QStringLiteral("New project"), QStringLiteral("X=1 EVIL")); });
-        button(reopened, QStringLiteral("New secret"))->click();
-        QTimer::singleShot(0, [&] {
-            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
-            dialog->findChild<QLineEdit*>()->setText(password);
-            dialog->findChild<QPlainTextEdit*>()->setPlainText(QStringLiteral("dummy bad value"));
-            dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
-        });
-        button(reopened, QStringLiteral("Store value"))->click();
+        // An invalid variable name is refused before any approval prompt. The dialog refuses such names, so the
+        // test writes one straight into the catalog.
+        storeShared(QStringLiteral("Synthetic bad name"), QStringLiteral("API key"), password,
+                    QStringLiteral("dummy bad value"), QStringLiteral("BAD_NAME"));
+        {
+            auto bad = ProjectVault::ProjectVaultWidgetTestAccess::records(reopened).last();
+            bad.variable = QStringLiteral("X=1 EVIL");
+            ProjectVault::ProjectVaultWidgetTestAccess::saveRecord(reopened, bad);
+        }
         // A watchdog that is stopped before it can fire during any later dialog.
         QTimer watchdog;
         watchdog.setSingleShot(true);
@@ -953,6 +1253,102 @@ int main(int argc, char** argv)
         }
         ProjectVault::ProjectVaultWidgetTestAccess::setPublisher(reopened, {});
     }
+
+    // Rotation: a metadata-only edit leaves `rotated` alone; a new value sets it to today and prepends history.
+    {
+        const auto today = QDate::currentDate();
+        const auto older = today.addDays(-30).toString(Qt::ISODate);
+        ProjectVault::CatalogRecord env;
+        for (const auto& record : ProjectVault::ProjectVaultWidgetTestAccess::records(reopened)) {
+            if (record.name == QStringLiteral("Synthetic env record")) {
+                env = record;
+            }
+        }
+        env.rotated = older;
+        env.history = {older};
+        ProjectVault::ProjectVaultWidgetTestAccess::saveRecord(reopened, env);
+        navEntry(reopened, QStringLiteral("All items"))->click();
+        auto* list = credentials(reopened);
+        for (int row = 0; row < list->count(); ++row) {
+            if (rowName(list, row) == env.name) {
+                list->setCurrentRow(row);
+            }
+        }
+        const auto current = [&] {
+            for (const auto& record : ProjectVault::ProjectVaultWidgetTestAccess::records(reopened)) {
+                if (record.id == env.id) {
+                    return record;
+                }
+            }
+            qFatal("Env record vanished");
+            return ProjectVault::CatalogRecord{};
+        };
+        bool storePrompted = false;
+        QTimer guard;
+        guard.setInterval(5);
+        QObject::connect(&guard, &QTimer::timeout, [&storePrompted] {
+            if (auto* widget = QApplication::activeModalWidget(); isStorePrompt(widget)) {
+                storePrompted = true;
+                qobject_cast<QDialog*>(widget)->reject();
+            }
+        });
+        guard.start();
+        QTimer::singleShot(0, [] {
+            auto* dialog = recordDialog();
+            field<QPlainTextEdit>(dialog, "recordNotes")->setPlainText(QStringLiteral("Edited synthetic note"));
+            saveDialog(dialog);
+        });
+        button(reopened, QStringLiteral("Edit"))->click();
+        guard.stop();
+        if (storePrompted || current().notes != QStringLiteral("Edited synthetic note") || current().rotated != older
+            || current().history != QStringList{older}) {
+            qFatal("Metadata-only edit prompted for a password or changed the rotation");
+        }
+        replaceValue(password, QStringLiteral("dummy rotated env value"));
+        const auto todayText = today.toString(Qt::ISODate);
+        if (current().rotated != todayText || current().history != QStringList{todayText, older}) {
+            qFatal("A new value did not set rotated to today and prepend history: %s",
+                   qPrintable(current().history.join(QLatin1Char(','))));
+        }
+    }
+
+    // Account from Logins: no project or service needed; the 2FA seed becomes a linked OTP seed record. One
+    // catalog password prompt covers both values.
+    {
+        navEntry(reopened, QStringLiteral("Logins"))->click();
+        answerStore({password});
+        QTimer::singleShot(0, [] {
+            auto* dialog = recordDialog();
+            if (!button(*dialog, QStringLiteral("Account"))->isChecked()) {
+                qFatal("New from Logins did not open the account form");
+            }
+            field<QLineEdit>(dialog, "recordName")->setText(QStringLiteral("Synthetic site login"));
+            field<QLineEdit>(dialog, "recordUsername")->setText(QStringLiteral("synthetic-login@example.test"));
+            field<QPlainTextEdit>(dialog, "recordValue")->setPlainText(QStringLiteral("dummy account password"));
+            field<QLineEdit>(dialog, "recordOtpSeed")->setText(QStringLiteral("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"));
+            saveDialog(dialog);
+        });
+        button(reopened, QStringLiteral("New secret"))->click();
+        const auto& records = ProjectVault::ProjectVaultWidgetTestAccess::records(reopened);
+        const auto account = std::find_if(records.cbegin(), records.cend(), [](const ProjectVault::CatalogRecord& record) {
+            return record.name == QStringLiteral("Synthetic site login");
+        });
+        if (account == records.cend() || !account->isAccount || !account->hasPayload || !account->payloadShared
+            || !account->projects.isEmpty() || !account->service.isEmpty()) {
+            qFatal("Account was not saved with its password and without project or service");
+        }
+        const auto seedRecord = std::find_if(records.cbegin(), records.cend(), [&account](const ProjectVault::CatalogRecord& record) {
+            return record.linkedId == account->id;
+        });
+        if (seedRecord == records.cend() || seedRecord->type != QStringLiteral("OTP seed") || !seedRecord->hasPayload
+            || seedRecord->isAccount) {
+            qFatal("Account 2FA seed did not become a linked OTP seed record");
+        }
+        if (!labelWithText(reopened, QStringLiteral("synthetic-login@example.test"))) {
+            qFatal("Account username missing from the inspector");
+        }
+    }
+    navEntry(reopened, QStringLiteral("All items"))->click();
     credentials(reopened)->setCurrentRow(0);
     reveal(credentialPassword);
     auto* idle = reopened.findChild<QTimer*>(QStringLiteral("vaultIdleTimer"));

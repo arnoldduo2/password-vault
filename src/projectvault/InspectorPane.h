@@ -31,7 +31,7 @@ namespace ProjectVault
 // Layout (Stitch "Main Vault" and "Key & Credential Inspector"): a header (type tile, name, protection pill,
 // environment pill, age of the last rotation, Edit / Copy as .env / Copy), then the tabs Credentials,
 // Rotation history and Notes. Credentials holds a fields card, SSH/certificate spec cards, metadata cards
-// and the secondary actions (store, import, export, delete).
+// and the secondary actions (export, delete). Values are stored through the Edit dialog.
 class InspectorPane final : public QWidget
 {
     Q_OBJECT
@@ -63,8 +63,6 @@ signals:
     void removeRequested();
     void exportFileRequested();
     void openConsoleRequested();
-    void storeValueRequested();
-    void importFileRequested();
     void tabChanged();
 
 private:
@@ -129,8 +127,6 @@ private:
     QLabel* m_policy = nullptr;
     // Secondary actions.
     QLabel* m_status = nullptr;
-    QPushButton* m_storePayload = nullptr;
-    QPushButton* m_import = nullptr;
     QPushButton* m_export = nullptr;
     QPushButton* m_delete = nullptr;
     // Rotation history and notes tabs.

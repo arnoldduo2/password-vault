@@ -858,3 +858,102 @@ QPushButton#linkButton {
 QPushButton#linkButton:hover {
     text-decoration: underline;
 }
+
+/* Add and edit dialog (RecordDialog): dialog radius 12, inputs and buttons radius 6. */
+QDialog#recordDialog {
+    background-color: #FFFFFF;
+    border-radius: 12px;
+}
+
+QDialog#recordDialog QWidget#recordForm,
+QDialog#recordDialog QScrollArea#recordScroll,
+QDialog#recordDialog QWidget#chipHost {
+    background: transparent;
+}
+
+QLabel#dialogTitle {
+    color: #181C1C;
+    font-family: "Space Grotesk", "Segoe UI", sans-serif;
+    font-size: 15pt;
+    font-weight: 600;
+}
+
+QWidget#segmentedControl {
+    background-color: #EBEFED;
+    border: 1px solid #BDC9C6;
+    border-radius: 6px;
+}
+
+QPushButton#segment {
+    background: transparent;
+    color: #3E4947;
+    border: none;
+    border-radius: 6px;
+    padding: 6px 12px;
+    font-weight: 500;
+}
+
+QPushButton#segment:hover {
+    background-color: #E5E9E7;
+    color: #181C1C;
+}
+
+QPushButton#segment:checked {
+    background-color: #005C55;
+    color: #FFFFFF;
+}
+
+QDialog#recordDialog QLineEdit,
+QDialog#recordDialog QPlainTextEdit,
+QDialog#recordDialog QComboBox,
+QDialog#recordDialog QPushButton {
+    border-radius: 6px;
+}
+
+QDialog#recordDialog QSpinBox {
+    background-color: #FFFFFF;
+    color: #181C1C;
+    border: 1px solid #9EB0AC;
+    border-radius: 6px;
+    padding: 6px 10px;
+    min-height: 22px;
+}
+
+QDialog#recordDialog QSpinBox:focus {
+    border: 1.5px solid #005C55;
+}
+
+QPushButton#tagChip {
+    background-color: #EBEFED;
+    color: #181C1C;
+    border: 1px solid #BDC9C6;
+    border-radius: 12px;
+    padding: 2px 10px;
+    min-height: 18px;
+    font-size: 9pt;
+}
+
+QPushButton#tagChip:hover {
+    background-color: #E5E9E7;
+    border-color: #005C55;
+}
+
+QLabel#recordJsonStatus {
+    color: #3E4947;
+    font-size: 9pt;
+    font-weight: 500;
+}
+
+QLabel#recordJsonStatus[valid="true"] {
+    color: #14532D;
+}
+
+QLabel#recordJsonStatus[valid="false"] {
+    color: #BA1A1A;
+}
+
+QLabel#recordFile {
+    color: #3E4947;
+    font-family: "Geist Mono", "Cascadia Mono", Consolas, monospace;
+    font-size: 9pt;
+}

@@ -71,8 +71,15 @@ private:
     void revealPayload();
     void copyPayload(bool asEnv = false);
     bool publishSecret(const QString& text);
-    void storePayload(bool importFile);
-    void storeSharedPayload(bool importFile);
+    // Stores the values from the add/edit dialog for the selected record: its value (text or a file) and, for an
+    // account, a 2FA seed as a linked OTP seed record. Every secret argument is wiped.
+    void storeValues(QString& value, const QString& filePath, QString& otpSeed);
+    // Independent vault: the record's own KDBX file and password. Returns true when the value was saved.
+    bool storeIndependentValue(QString& value, const QString& filePath);
+    // Standard tier: asks for the catalog password (and the Authenticator code) before a shared-vault write.
+    QSharedPointer<CompositeKey> approveSharedWrite(const CatalogRecord& record);
+    bool writeSharedValue(CatalogRecord& record, QString& value, const QString& filePath, const QSharedPointer<CompositeKey>& key);
+    bool storeLinkedSeed(const CatalogRecord& account, QString& seed, const QSharedPointer<CompositeKey>& key);
     std::optional<QString> readTextValue(const CatalogRecord& record, const QSharedPointer<CompositeKey>& key) const;
     void refreshOtpCode();
     QStringList environmentChoices() const;

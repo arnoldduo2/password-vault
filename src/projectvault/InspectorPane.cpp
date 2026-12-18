@@ -382,13 +382,9 @@ InspectorPane::InspectorPane(QWidget* parent)
     fields->addWidget(m_status);
     auto* actions = new QHBoxLayout();
     actions->setSpacing(8);
-    m_storePayload = new QPushButton(tr("Store value"));
-    m_import = new QPushButton(tr("Import file"));
     m_export = new QPushButton(tr("Export file"));
     m_delete = new QPushButton(tr("Delete credential"));
     m_delete->setObjectName(QStringLiteral("destructive"));
-    actions->addWidget(m_storePayload);
-    actions->addWidget(m_import);
     actions->addWidget(m_export);
     actions->addStretch(1);
     actions->addWidget(m_delete);
@@ -443,8 +439,6 @@ InspectorPane::InspectorPane(QWidget* parent)
     connect(m_copy, &QPushButton::clicked, this, &InspectorPane::copyRequested);
     connect(m_copyIcon, &QPushButton::clicked, this, &InspectorPane::copyRequested);
     connect(m_copyEnv, &QPushButton::clicked, this, &InspectorPane::copyEnvRequested);
-    connect(m_storePayload, &QPushButton::clicked, this, &InspectorPane::storeValueRequested);
-    connect(m_import, &QPushButton::clicked, this, &InspectorPane::importFileRequested);
     connect(m_export, &QPushButton::clicked, this, &InspectorPane::exportFileRequested);
     connect(m_edit, &QPushButton::clicked, this, &InspectorPane::editRequested);
     connect(m_delete, &QPushButton::clicked, this, &InspectorPane::removeRequested);
@@ -680,10 +674,6 @@ void InspectorPane::showRecord(const CatalogRecord& record, const QVector<Findin
     m_policy->setText(policyText(record));
 
     // Actions.
-    m_storePayload->setVisible(!m_sample && !record.payloadFile);
-    m_storePayload->setText(record.hasPayload ? tr("Replace value") : tr("Store value"));
-    m_import->setVisible(!m_sample && (!record.hasPayload || record.payloadFile));
-    m_import->setText(record.payloadFile ? tr("Replace file") : tr("Import file"));
     m_export->setVisible(!m_sample && record.payloadFile);
     m_delete->setVisible(!m_sample);
 
