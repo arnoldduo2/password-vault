@@ -70,6 +70,7 @@ QVector<int> itemsFor(const QVector<CatalogRecord>& records, const NavSelection&
                                          record.username,
                                          record.service,
                                          record.variable,
+                                         record.environment,
                                          record.projects.join(QLatin1Char(' ')),
                                          record.apps.join(QLatin1Char(' ')),
                                          record.type};

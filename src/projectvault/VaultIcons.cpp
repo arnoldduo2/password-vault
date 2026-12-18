@@ -16,6 +16,19 @@
 
 namespace ProjectVault
 {
+QColor iconColor(IconTone tone, bool dark)
+{
+    switch (tone) {
+    case IconTone::Accent:
+        return QColor(dark ? QStringLiteral("#80D5CB") : QStringLiteral("#005C55"));
+    case IconTone::OnAccent:
+        return QColor(dark ? QStringLiteral("#003733") : QStringLiteral("#FFFFFF"));
+    case IconTone::Muted:
+        break;
+    }
+    return QColor(dark ? QStringLiteral("#BDC9C6") : QStringLiteral("#3E4947"));
+}
+
 QPixmap renderVaultLogo(int size, bool dark)
 {
     const int scale = 2;
@@ -193,6 +206,140 @@ QIcon renderNavIcon(NavIcon kind, const QColor& color, int size)
     case NavIcon::ChevronRight: {
         p.drawLine(QPointF(s * 0.38, s * 0.28), QPointF(s * 0.62, s * 0.50));
         p.drawLine(QPointF(s * 0.62, s * 0.50), QPointF(s * 0.38, s * 0.72));
+        break;
+    }
+    case NavIcon::Overview: {
+        // Dashboard: four tiles, the top-left one tall.
+        p.drawRoundedRect(QRectF(m, m, w * 0.42, w * 0.58), 1.8, 1.8);
+        p.drawRoundedRect(QRectF(s - m - w * 0.42, m, w * 0.42, w * 0.34), 1.8, 1.8);
+        p.drawRoundedRect(QRectF(m, s - m - w * 0.30, w * 0.42, w * 0.30), 1.8, 1.8);
+        p.drawRoundedRect(QRectF(s - m - w * 0.42, s - m - w * 0.54, w * 0.42, w * 0.54), 1.8, 1.8);
+        break;
+    }
+    case NavIcon::AllItems: {
+        // Stacked layers.
+        QPainterPath top;
+        top.moveTo(s * 0.5, m);
+        top.lineTo(s - m, s * 0.34);
+        top.lineTo(s * 0.5, s * 0.52);
+        top.lineTo(m, s * 0.34);
+        top.closeSubpath();
+        p.drawPath(top);
+        QPainterPath middle;
+        middle.moveTo(m, s * 0.52);
+        middle.lineTo(s * 0.5, s * 0.70);
+        middle.lineTo(s - m, s * 0.52);
+        p.drawPath(middle);
+        QPainterPath bottom;
+        bottom.moveTo(m, s * 0.69);
+        bottom.lineTo(s * 0.5, s - m);
+        bottom.lineTo(s - m, s * 0.69);
+        p.drawPath(bottom);
+        break;
+    }
+    case NavIcon::Login:
+    case NavIcon::Avatar: {
+        // Person: head and shoulders (Avatar adds the surrounding circle).
+        if (kind == NavIcon::Avatar) {
+            p.drawEllipse(QRectF(m * 0.6, m * 0.6, s - m * 1.2, s - m * 1.2));
+        }
+        const qreal head = kind == NavIcon::Avatar ? w * 0.15 : w * 0.20;
+        p.drawEllipse(QPointF(s * 0.5, s * 0.38), head, head);
+        QPainterPath body;
+        body.moveTo(s * (kind == NavIcon::Avatar ? 0.27 : 0.20), s * (kind == NavIcon::Avatar ? 0.76 : 0.84));
+        body.quadTo(s * 0.5, s * 0.44, s * (kind == NavIcon::Avatar ? 0.73 : 0.80), s * (kind == NavIcon::Avatar ? 0.76 : 0.84));
+        p.drawPath(body);
+        break;
+    }
+    case NavIcon::ApiKey: {
+        // Key: ring bow and a bit with two teeth.
+        p.drawEllipse(QPointF(s * 0.33, s * 0.40), w * 0.19, w * 0.19);
+        p.drawLine(QPointF(s * 0.45, s * 0.52), QPointF(s - m, s - m * 1.6));
+        p.drawLine(QPointF(s * 0.66, s * 0.72), QPointF(s * 0.76, s * 0.62));
+        p.drawLine(QPointF(s * 0.74, s * 0.80), QPointF(s * 0.84, s * 0.70));
+        break;
+    }
+    case NavIcon::SshCert: {
+        // Terminal window with a prompt.
+        p.drawRoundedRect(QRectF(m, m + w * 0.08, w, w * 0.84), 2.2, 2.2);
+        QPainterPath prompt;
+        prompt.moveTo(s * 0.30, s * 0.40);
+        prompt.lineTo(s * 0.42, s * 0.51);
+        prompt.lineTo(s * 0.30, s * 0.62);
+        p.drawPath(prompt);
+        p.drawLine(QPointF(s * 0.50, s * 0.64), QPointF(s * 0.68, s * 0.64));
+        break;
+    }
+    case NavIcon::EnvBundle: {
+        // Curly braces.
+        QPainterPath left;
+        left.moveTo(s * 0.40, m);
+        left.quadTo(s * 0.28, m, s * 0.28, s * 0.28);
+        left.lineTo(s * 0.28, s * 0.40);
+        left.quadTo(s * 0.28, s * 0.50, m, s * 0.50);
+        left.quadTo(s * 0.28, s * 0.50, s * 0.28, s * 0.60);
+        left.lineTo(s * 0.28, s * 0.72);
+        left.quadTo(s * 0.28, s - m, s * 0.40, s - m);
+        p.drawPath(left);
+        QPainterPath right;
+        right.moveTo(s * 0.60, m);
+        right.quadTo(s * 0.72, m, s * 0.72, s * 0.28);
+        right.lineTo(s * 0.72, s * 0.40);
+        right.quadTo(s * 0.72, s * 0.50, s - m, s * 0.50);
+        right.quadTo(s * 0.72, s * 0.50, s * 0.72, s * 0.60);
+        right.lineTo(s * 0.72, s * 0.72);
+        right.quadTo(s * 0.72, s - m, s * 0.60, s - m);
+        p.drawPath(right);
+        break;
+    }
+    case NavIcon::RecoveryCodes: {
+        // Numbered list.
+        for (int row = 0; row < 3; ++row) {
+            const qreal y = s * (0.30 + row * 0.20);
+            p.drawPoint(QPointF(s * 0.24, y));
+            p.drawLine(QPointF(s * 0.38, y), QPointF(s - m, y));
+        }
+        break;
+    }
+    case NavIcon::SecureNote: {
+        // Page with folded corner and lines.
+        QPainterPath page;
+        page.moveTo(m + w * 0.10, m);
+        page.lineTo(s * 0.62, m);
+        page.lineTo(s - m - w * 0.10, s * 0.38);
+        page.lineTo(s - m - w * 0.10, s - m);
+        page.lineTo(m + w * 0.10, s - m);
+        page.closeSubpath();
+        p.drawPath(page);
+        p.drawLine(QPointF(s * 0.34, s * 0.56), QPointF(s * 0.64, s * 0.56));
+        p.drawLine(QPointF(s * 0.34, s * 0.70), QPointF(s * 0.58, s * 0.70));
+        break;
+    }
+    case NavIcon::App: {
+        // App window: rounded square with a title bar.
+        p.drawRoundedRect(QRectF(m, m, w, w), 2.6, 2.6);
+        p.drawLine(QPointF(m, s * 0.36), QPointF(s - m, s * 0.36));
+        p.drawPoint(QPointF(s * 0.28, s * 0.25));
+        p.drawPoint(QPointF(s * 0.40, s * 0.25));
+        break;
+    }
+    case NavIcon::KeyGenerator: {
+        // Magic wand with sparkles.
+        p.drawLine(QPointF(m, s - m), QPointF(s * 0.62, s * 0.38));
+        p.drawLine(QPointF(s * 0.70, m), QPointF(s * 0.70, s * 0.30));
+        p.drawLine(QPointF(s * 0.55, s * 0.16), QPointF(s * 0.85, s * 0.16));
+        p.drawLine(QPointF(s - m, s * 0.48), QPointF(s - m, s * 0.62));
+        p.drawLine(QPointF(s * 0.78, s * 0.55), QPointF(s * 0.94, s * 0.55));
+        break;
+    }
+    case NavIcon::Search: {
+        p.drawEllipse(QPointF(s * 0.44, s * 0.44), w * 0.28, w * 0.28);
+        p.drawLine(QPointF(s * 0.64, s * 0.64), QPointF(s - m, s - m));
+        break;
+    }
+    case NavIcon::Plus: {
+        p.drawLine(QPointF(s * 0.5, m + w * 0.12), QPointF(s * 0.5, s - m - w * 0.12));
+        p.drawLine(QPointF(m + w * 0.12, s * 0.5), QPointF(s - m - w * 0.12, s * 0.5));
         break;
     }
     }

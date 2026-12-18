@@ -26,8 +26,31 @@ enum class NavIcon
     CollapseLeft,
     ExpandRight,
     ChevronDown,
-    ChevronRight
+    ChevronRight,
+    Overview,
+    AllItems,
+    Login,
+    ApiKey,
+    SshCert,
+    EnvBundle,
+    RecoveryCodes,
+    SecureNote,
+    App,
+    KeyGenerator,
+    Search,
+    Plus,
+    Avatar
 };
+
+// Icon colours for each theme. Kept here so that no other source file carries colour literals.
+enum class IconTone
+{
+    Muted,    // on-surface-variant
+    Accent,   // primary
+    OnAccent  // text/icon on a primary fill
+};
+
+QColor iconColor(IconTone tone, bool dark);
 
 QPixmap renderVaultLogo(int size, bool dark);
 QIcon renderNavIcon(NavIcon kind, const QColor& color, int size = 18);

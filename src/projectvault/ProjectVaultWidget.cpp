@@ -6,9 +6,13 @@
 #include "Authenticator.h"
 #include "BackupService.h"
 #include "CloudBackup.h"
+#include "AuditEngine.h"
 #include "DeviceProtection.h"
+#include "InspectorPane.h"
+#include "ItemListPane.h"
 #include "Navigation.h"
 #include "PayloadStore.h"
+#include "Sidebar.h"
 #include "VaultIcons.h"
 #include "gui/osutils/ScreenLockListener.h"
 #include "core/PasswordGenerator.h"
@@ -43,9 +47,7 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QMenuBar>
-#include <QParallelAnimationGroup>
 #include <QPlainTextEdit>
-#include <QProgressBar>
 #include <QPropertyAnimation>
 #include <QPushButton>
 #include <QScreen>
@@ -57,15 +59,12 @@
 #include <QSaveFile>
 #include <QSettings>
 #include <QSignalBlocker>
-#include <QSplitter>
 #include <QStackedWidget>
 #include <QStyle>
 #include <QStyleHints>
 #include <QTableWidget>
-#include <QTabWidget>
 #include <QTimer>
 #include <QUrl>
-#include <QVariantAnimation>
 #include <QVBoxLayout>
 
 #ifdef Q_OS_WIN
@@ -236,7 +235,7 @@ QVector<CatalogRecord> ProjectVaultWidget::sampleRecords() const
         record.review = review;
         return record;
     };
-    return {
+    QVector<CatalogRecord> records{
         make(tr("Claude API key"), m_projects[0], m_services[0], m_environments[0], m_types[0],
              QStringLiteral("ANTHROPIC_API_KEY"), tr("Standard"), {}, tr("Nov 18, 2026"), tr("Feb 16, 2027"),
              tr("Production API access for the website."), {}),
@@ -248,7 +247,25 @@ QVector<CatalogRecord> ProjectVaultWidget::sampleRecords() const
              QStringLiteral("DEPLOY_SSH_KEY"), tr("Independent vault"), QStringLiteral("Ed25519"),
              tr("Sep 15, 2026"), tr("Dec 14, 2026"), tr("Dedicated production deployment key."), tr("Rotation due Dec 14")),
         make(tr("Claude dev key"), m_projects[1], m_services[0], m_environments[1], m_types[0],
-             QStringLiteral("ANTHROPIC_API_KEY"), tr("Standard"), {}, {}, {}, {}, {})};
+             QStringLiteral("ANTHROPIC_API_KEY"), tr("Standard"), {}, {}, {}, {}, {}),
+        make(tr("GitHub OAuth token"), {}, QStringLiteral("GitHub"), m_environments[1], m_types[2],
+             QStringLiteral("GITHUB_TOKEN"), tr("Standard"), {}, {}, {}, tr("Token used by the coding agent."), {}),
+        make(tr("Hostinger login"), {}, m_services[2], {}, m_types[1], {}, tr("Standard"), {}, {}, {}, {}, {}),
+        make(tr("Website .env"), m_projects[0], QStringLiteral("Vercel"), m_environments[0], QStringLiteral("Env file"),
+             {}, tr("Standard"), {}, {}, {}, {}, {}),
+        make(tr("GitHub recovery codes"), m_projects[2], QStringLiteral("GitHub"), {}, m_types[6],
+             {}, tr("Standard"), {}, {}, {}, {}, {})};
+    // Claude dev key is also used by an app; the OAuth token belongs to that app only; the login is an account.
+    records[4].apps = {QStringLiteral("OpenCode")};
+    records[5].projects.clear();
+    records[5].apps = {QStringLiteral("OpenCode")};
+    records[6].projects.clear();
+    records[6].isAccount = true;
+    records[6].username = QStringLiteral("admin@example.test");
+    for (auto& record : records) {
+        record.id = QUuid::createUuid();
+    }
+    return records;
 }
 
 ProjectVaultWidget::ProjectVaultWidget(const QString& catalogPath, const QString& storageRoot)
@@ -299,7 +316,7 @@ ProjectVaultWidget::ProjectVaultWidget(const QString& catalogPath, const QString
     settings->addSeparator();
     auto* themeAction = settings->addAction(tr("Toggle light / dark theme"), this, &ProjectVaultWidget::toggleTheme);
     themeAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+T")));
-    navigateView(View::Vault);
+    navigate(NavSelection{});
     updateUnlockPage();
     QSettings uiSettings(QStringLiteral("Vaultwerk"), QStringLiteral("UI"));
     const bool systemDark = QGuiApplication::styleHints()
@@ -317,9 +334,8 @@ ProjectVaultWidget::ProjectVaultWidget(const QString& catalogPath, const QString
 
     auto* searchShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+K")), this);
     connect(searchShortcut, &QShortcut::activated, this, [this] {
-        if (m_pages->currentWidget() == m_workspace && m_view != View::Audit) {
-            m_search->setFocus();
-            m_search->selectAll();
+        if (m_pages->currentWidget() == m_workspace && m_views->currentWidget() == m_listPage) {
+            m_list->focusSearch();
         }
     });
 }
@@ -338,12 +354,12 @@ void ProjectVaultWidget::applyTheme(bool dark, bool persist)
         m_unlockThemeToggle->setText(nextLabel);
         m_unlockThemeToggle->setAccessibleName(nextAccessible);
     }
-    if (m_railThemeToggle) {
-        m_railThemeToggle->setText(m_sidebarCollapsed ? QString() : nextLabel);
-        m_railThemeToggle->setAccessibleName(nextAccessible);
-        m_railThemeToggle->setToolTip(nextAccessible);
+    if (m_sidebar) {
+        m_sidebar->setDarkMode(dark);
     }
-    refreshSidebarIcons();
+    if (m_list) {
+        m_list->setDarkMode(dark);
+    }
     applyTitleBarTheme(this, dark);
     if (persist) {
         QSettings uiSettings(QStringLiteral("Vaultwerk"), QStringLiteral("UI"));
@@ -353,6 +369,7 @@ void ProjectVaultWidget::applyTheme(bool dark, bool persist)
 
 void ProjectVaultWidget::toggleTheme()
 {
+    maskSecret();
     applyTheme(!m_darkMode, true);
     animateReveal(m_pages->currentWidget(), 140);
 }
@@ -392,51 +409,6 @@ void ProjectVaultWidget::animateShake(QWidget* target)
         group->addAnimation(step);
     }
     group->start(QAbstractAnimation::DeleteWhenStopped);
-}
-
-void ProjectVaultWidget::startCountdown(int durationMs)
-{
-    if (!m_countdownBar) {
-        return;
-    }
-    if (m_countdownAnim) {
-        m_countdownAnim->stop();
-        m_countdownAnim->deleteLater();
-        m_countdownAnim = nullptr;
-    }
-    m_countdownBar->setRange(0, 1000);
-    m_countdownBar->setValue(1000);
-    m_countdownBar->setVisible(true);
-    if (!animationsEnabled()) {
-        return;
-    }
-    m_countdownAnim = new QVariantAnimation(this);
-    m_countdownAnim->setDuration(durationMs);
-    m_countdownAnim->setStartValue(1000);
-    m_countdownAnim->setEndValue(0);
-    connect(m_countdownAnim, &QVariantAnimation::valueChanged, this, [this](const QVariant& val) {
-        if (m_countdownBar) {
-            m_countdownBar->setValue(val.toInt());
-        }
-    });
-    connect(m_countdownAnim, &QVariantAnimation::finished, this, [this] {
-        if (m_countdownBar) {
-            m_countdownBar->setVisible(false);
-        }
-    });
-    m_countdownAnim->start();
-}
-
-void ProjectVaultWidget::stopCountdown()
-{
-    if (m_countdownAnim) {
-        m_countdownAnim->stop();
-        m_countdownAnim->deleteLater();
-        m_countdownAnim = nullptr;
-    }
-    if (m_countdownBar) {
-        m_countdownBar->setVisible(false);
-    }
 }
 
 void ProjectVaultWidget::prepareDialog(QDialog& dialog, int minWidth, int maxWidth) const
@@ -1077,13 +1049,13 @@ bool ProjectVaultWidget::approveAuthenticator(const CatalogRecord& record, Secre
     const auto state = m_store->authenticator();
     if (state.isEmpty()) {
         if (BackupService::authenticatorRequired(m_storageRoot)) {
-            m_status->setText(tr("Complete Authenticator enrollment in Settings."));
+            m_inspector->setStatus(tr("Complete Authenticator enrollment in Settings."));
             return false;
         }
         return true;
     }
     if (state.value(QStringLiteral("recoveryRequired")).toBool()) {
-        m_status->setText(tr("Re-enroll Authenticator in Settings with your recovery code."));
+        m_inspector->setStatus(tr("Re-enroll Authenticator in Settings with your recovery code."));
         return false;
     }
     const auto id = record.id.toString().toStdString();
@@ -1108,7 +1080,7 @@ bool ProjectVaultWidget::approveAuthenticator(const CatalogRecord& record, Secre
     const auto approved = Authenticator::approve(*m_store, code, QDateTime::currentSecsSinceEpoch(), error);
     code.fill(QChar());
     if (!approved) {
-        m_status->setText(error);
+        m_inspector->setStatus(error);
     }
     return approved;
 }
@@ -1256,8 +1228,9 @@ void ProjectVaultWidget::enterWorkspace(bool sample)
     m_confirm->setText({});
     m_sample = sample;
     m_records = sample ? sampleRecords() : m_store->records();
-    refreshChoices();
-    m_workspaceStatus->setText(sample ? tr("Sample vault") : tr("Encrypted catalog"));
+    m_inspector->setSampleMode(sample);
+    m_sidebar->setVaultLabel(sample ? tr("Sample vault") : tr("Local vault"));
+    refreshSidebar();
     setWindowTitle(sample ? tr("Vaultwerk - Sample vault") : tr("Vaultwerk"));
     m_pages->setCurrentWidget(m_workspace);
     animateReveal(m_workspace, 200);
@@ -1266,76 +1239,25 @@ void ProjectVaultWidget::enterWorkspace(bool sample)
         m_backupSchedule->start();
         QTimer::singleShot(0, this, &ProjectVaultWidget::runAutomaticBackup);
     }
-    navigateView(View::Vault);
-    m_search->setFocus();
+    navigate(NavSelection{});
+    m_list->focusSearch();
 }
 
-void ProjectVaultWidget::refreshChoices()
+void ProjectVaultWidget::refreshSidebar()
 {
     const auto counts = countRecords(m_records);
-    QStringList services;
-    for (const auto& record : m_records) {
-        services.append(record.service);
+    m_sidebar->setCounts(counts, static_cast<int>(auditRecords(m_records, QDate::currentDate()).size()));
+    // A project or app whose last record went away falls back to All items.
+    const auto hasTag = [](const QMap<QString, int>& tags, const QString& tag) {
+        const auto keys = tags.keys();
+        return keys.contains(tag, Qt::CaseInsensitive);
+    };
+    if (m_selection.page == Page::List
+        && ((m_selection.category == Category::Project && !hasTag(counts.projects, m_selection.tag))
+            || (m_selection.category == Category::App && !hasTag(counts.apps, m_selection.tag)))) {
+        m_selection = NavSelection{};
+        m_sidebar->setSelection(m_selection);
     }
-    QStringList projects = counts.projects.keys();
-    QStringList apps = counts.apps.keys();
-    services.removeDuplicates();
-    projects.sort(Qt::CaseInsensitive);
-    apps.sort(Qt::CaseInsensitive);
-    services.sort(Qt::CaseInsensitive);
-
-    if (m_projectsLayout) {
-        for (auto* btn : m_projectButtons) {
-            m_projectsLayout->removeWidget(btn);
-            btn->deleteLater();
-        }
-        m_projectButtons.clear();
-        const QColor iconColor(m_darkMode ? QStringLiteral("#80D5CB") : QStringLiteral("#005C55"));
-        // Apps are listed after the projects in the same sidebar list until the sidebar is rebuilt.
-        const auto addEntry = [this, &iconColor](const QString& name, int count, bool isApp) {
-            auto* btn = new QPushButton(tr("%1  (%2)").arg(name).arg(count));
-            btn->setObjectName(QStringLiteral("navSubItem"));
-            btn->setCheckable(true);
-            btn->setProperty(isApp ? "appName" : "projectName", name);
-            btn->setToolTip(isApp ? tr("App: %1 (%2)").arg(name).arg(count) : tr("%1 (%2)").arg(name).arg(count));
-            btn->setIcon(renderNavIcon(NavIcon::ProjectItem, iconColor, 14));
-            btn->setIconSize(QSize(14, 14));
-            connect(btn, &QPushButton::clicked, this, [this, name, isApp] {
-                navigateView(isApp ? View::App : View::Project, name);
-            });
-            m_projectsLayout->addWidget(btn);
-            m_projectButtons.append(btn);
-        };
-        for (const auto& proj : projects) {
-            addEntry(proj, counts.projects.value(proj), false);
-        }
-        for (const auto& app : apps) {
-            addEntry(app, counts.apps.value(app), true);
-        }
-        const int entries = static_cast<int>(projects.size() + apps.size());
-        if (m_projectsHeader) {
-            const auto headerLabel = tr("Projects  (%1)").arg(entries);
-            m_projectsHeader->setToolTip(headerLabel);
-            m_projectsHeader->setText(m_sidebarCollapsed ? QString() : headerLabel);
-            m_projectsHeader->setVisible(entries > 0);
-        }
-        if (m_projectsContainer) {
-            m_projectsContainer->setVisible(!m_sidebarCollapsed && m_projectsExpanded && entries > 0);
-        }
-    }
-
-    const QSignalBlocker serviceBlocker(m_service);
-    m_service->clear();
-    m_service->addItem(tr("All services"));
-    m_service->addItems(services);
-
-    const QSignalBlocker environmentBlocker(m_environment);
-    const auto currentEnvironment = m_environment->currentIndex() > 0 ? m_environment->currentText() : QString();
-    m_environment->clear();
-    m_environment->addItem(tr("All environments"));
-    m_environment->addItems(environmentChoices());
-    m_environment->setCurrentIndex(
-        currentEnvironment.isEmpty() ? 0 : std::max(0, m_environment->findText(currentEnvironment)));
 }
 
 QStringList ProjectVaultWidget::environmentChoices() const
@@ -1360,289 +1282,85 @@ QWidget* ProjectVaultWidget::createWorkspace()
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
 
-    auto* rail = new QWidget();
-    rail->setObjectName(QStringLiteral("rail"));
-    rail->setAttribute(Qt::WA_StyledBackground, true);
-    rail->setMinimumWidth(240);
-    rail->setMaximumWidth(240);
-    m_rail = rail;
-    auto* navigation = new QVBoxLayout(rail);
-    navigation->setContentsMargins(12, 18, 12, 14);
-    navigation->setSpacing(6);
-
-    auto* brandRow = new QHBoxLayout();
-    brandRow->setContentsMargins(2, 0, 2, 4);
-    brandRow->setSpacing(8);
-    m_railLogo = new QLabel();
-    const QPixmap logoPix(QStringLiteral(":/vaultwerk/vaultwerk-logo.png"));
-    m_railLogo->setPixmap(logoPix.isNull() ? renderVaultLogo(26, m_darkMode)
-                                           : logoPix.scaled(26, 26, Qt::KeepAspectRatio, Qt::SmoothTransformation));
-    m_railLogo->setFixedSize(26, 26);
-    m_railBrand = label(tr("VAULTWERK"), QStringLiteral("brand"));
-    m_railBrand->setWordWrap(false);
-    m_sidebarToggle = new QPushButton();
-    m_sidebarToggle->setObjectName(QStringLiteral("sidebarToggle"));
-    m_sidebarToggle->setFixedSize(28, 28);
-    m_sidebarToggle->setToolTip(tr("Collapse sidebar"));
-    m_sidebarToggle->setAccessibleName(tr("Collapse sidebar"));
-    brandRow->addWidget(m_railLogo);
-    brandRow->addWidget(m_railBrand, 1);
-    brandRow->addWidget(m_sidebarToggle);
-    navigation->addLayout(brandRow);
-
-    m_workspaceStatus = label({}, QStringLiteral("muted"));
-    m_workspaceStatus->setContentsMargins(4, 0, 4, 6);
-    navigation->addWidget(m_workspaceStatus);
-
-    auto makeNavBtn = [](const QString& text, const QString& role = QStringLiteral("navItem")) {
-        auto* btn = new QPushButton(text);
-        btn->setObjectName(role);
-        btn->setCheckable(true);
-        btn->setToolTip(text);
-        btn->setAccessibleName(text);
-        btn->setIconSize(QSize(18, 18));
-        return btn;
-    };
-    m_navVault = makeNavBtn(tr("Vault"));
-    m_navServices = makeNavBtn(tr("Services"));
-    m_navAudit = makeNavBtn(tr("Security audit"));
-    navigation->addWidget(m_navVault);
-    navigation->addWidget(m_navServices);
-    navigation->addWidget(m_navAudit);
-
-    m_projectsHeader = new QPushButton(tr("Projects  (0)"));
-    m_projectsHeader->setObjectName(QStringLiteral("navSection"));
-    m_projectsHeader->setToolTip(tr("Projects"));
-    m_projectsHeader->setAccessibleName(tr("Toggle projects list"));
-    m_projectsHeader->setIconSize(QSize(16, 16));
-    navigation->addWidget(m_projectsHeader);
-
-    auto* projectsScroll = new QScrollArea();
-    projectsScroll->setWidgetResizable(true);
-    projectsScroll->setFrameShape(QFrame::NoFrame);
-    projectsScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    m_projectsContainer = new QWidget();
-    m_projectsContainer->setStyleSheet(QStringLiteral("background: transparent;"));
-    m_projectsLayout = new QVBoxLayout(m_projectsContainer);
-    m_projectsLayout->setContentsMargins(16, 2, 0, 4);
-    m_projectsLayout->setSpacing(3);
-    m_projectsLayout->setAlignment(Qt::AlignTop);
-    projectsScroll->setWidget(m_projectsContainer);
-    navigation->addWidget(projectsScroll, 1);
-
-    m_railThemeToggle = new QPushButton(tr("Dark mode"));
-    m_railThemeToggle->setObjectName(QStringLiteral("navFooter"));
-    m_railThemeToggle->setIconSize(QSize(18, 18));
-    m_railThemeToggle->setToolTip(tr("Toggle light or dark theme"));
-    m_railThemeToggle->setAccessibleName(tr("Toggle light or dark theme"));
-    navigation->addWidget(m_railThemeToggle);
-
-    m_settingsButton = new QPushButton(tr("Settings"));
-    m_settingsButton->setObjectName(QStringLiteral("navFooter"));
-    m_settingsButton->setIconSize(QSize(18, 18));
-    m_settingsButton->setToolTip(tr("Settings"));
-    m_settingsButton->setAccessibleName(tr("Settings"));
-    navigation->addWidget(m_settingsButton);
-
-    m_lockButton = new QPushButton(tr("Lock vault"));
-    m_lockButton->setObjectName(QStringLiteral("navFooter"));
-    m_lockButton->setIconSize(QSize(18, 18));
-    m_lockButton->setToolTip(tr("Lock vault"));
-    m_lockButton->setAccessibleName(tr("Lock vault"));
-    navigation->addWidget(m_lockButton);
-
-    connect(m_sidebarToggle, &QPushButton::clicked, this, [this] {
-        setSidebarCollapsed(!m_sidebarCollapsed, true);
-    });
-    connect(m_navVault, &QPushButton::clicked, this, [this] { navigateView(View::Vault); });
-    connect(m_navServices, &QPushButton::clicked, this, [this] { navigateView(View::Services); });
-    connect(m_navAudit, &QPushButton::clicked, this, [this] { navigateView(View::Audit); });
-    connect(m_projectsHeader, &QPushButton::clicked, this, [this] {
-        if (m_sidebarCollapsed) {
-            setSidebarCollapsed(false, true);
-            setProjectsExpanded(true);
-        } else {
-            setProjectsExpanded(!m_projectsExpanded);
-        }
-    });
-    connect(m_railThemeToggle, &QPushButton::clicked, this, &ProjectVaultWidget::toggleTheme);
-    connect(m_settingsButton, &QPushButton::clicked, this, &ProjectVaultWidget::openSettingsMenu);
-    connect(m_lockButton, &QPushButton::clicked, this, &ProjectVaultWidget::lock);
-    layout->addWidget(rail);
-
-    auto* body = new QVBoxLayout();
-    body->setContentsMargins(24, 20, 24, 18);
-    body->setSpacing(14);
-    auto* top = new QHBoxLayout();
-    m_title = label(tr("All credentials"), QStringLiteral("heading"));
-    top->addWidget(m_title, 1);
-    auto* views = combo(tr("Catalog layout"), {tr("Inspector"), tr("Wide catalog")});
-    top->addWidget(views);
-    m_add = new QPushButton(tr("Add credential"));
-    m_add->setObjectName(QStringLiteral("primary"));
-    top->addWidget(m_add);
-    body->addLayout(top);
-
-    m_filters = new QWidget();
-    auto* filters = new QHBoxLayout(m_filters);
-    filters->setContentsMargins(0, 0, 0, 0);
-    filters->setSpacing(8);
-    m_search = new QLineEdit();
-    m_search->setAccessibleName(tr("Search catalog metadata"));
-    m_search->setPlaceholderText(tr("Search names or variables    Ctrl+K"));
-    m_search->setClearButtonEnabled(true);
-    filters->addWidget(m_search, 1);
-    m_service = combo(tr("Service"), QStringList{tr("All services")} + m_services);
-    m_environment = combo(tr("Environment"), QStringList{tr("All environments")} + m_environments);
-    m_type = combo(tr("Credential type"), QStringList{tr("All types")} + m_types);
-    for (auto* filter : {m_service, m_environment, m_type}) {
-        filters->addWidget(filter);
-        connect(filter, &QComboBox::currentIndexChanged, this, &ProjectVaultWidget::refreshCatalog);
-    }
-    body->addWidget(m_filters);
+    m_sidebar = new Sidebar();
+    layout->addWidget(m_sidebar);
     m_views = new QStackedWidget();
-    body->addWidget(m_views, 1);
-    layout->addLayout(body, 1);
+    m_views->setObjectName(QStringLiteral("workspaceViews"));
+    layout->addWidget(m_views, 1);
 
-    m_splitter = new QSplitter(Qt::Horizontal);
-    m_splitter->setChildrenCollapsible(false);
-    auto* results = new QWidget();
-    auto* resultsLayout = new QVBoxLayout(results);
-    resultsLayout->setContentsMargins(0, 0, 0, 0);
-    resultsLayout->setSpacing(8);
-    auto* tableCard = new QFrame();
-    tableCard->setObjectName(QStringLiteral("tableCard"));
-    auto* tableCardLayout = new QVBoxLayout(tableCard);
-    tableCardLayout->setContentsMargins(1, 1, 1, 1);
-    m_catalog = table(tr("Credentials"), {tr("Credential"), tr("Project"), tr("Environment"), tr("Service")});
-    tableCardLayout->addWidget(m_catalog);
-    resultsLayout->addWidget(tableCard, 1);
-    m_count = label({}, QStringLiteral("muted"));
-    resultsLayout->addWidget(m_count);
-    m_splitter->addWidget(results);
-    m_splitter->addWidget(createInspector());
-    m_splitter->setStretchFactor(0, 2);
-    m_splitter->setStretchFactor(1, 1);
-    m_splitter->setSizes({620, 360});
-    m_views->addWidget(m_splitter);
+    m_listPage = new QWidget();
+    m_listPage->setObjectName(QStringLiteral("listPage"));
+    auto* panes = new QHBoxLayout(m_listPage);
+    panes->setContentsMargins(0, 0, 0, 0);
+    panes->setSpacing(0);
+    m_list = new ItemListPane();
+    m_inspector = new InspectorPane();
+    panes->addWidget(m_list);
+    panes->addWidget(m_inspector, 1);
+    m_views->addWidget(m_listPage);
+    // Overview (Task 7) and Key generator are placeholders until their pages are built.
+    m_overviewPage = createPlaceholderPage(tr("Overview"), tr("A summary of your vault will appear here."));
+    m_views->addWidget(m_overviewPage);
     m_auditPage = createAudit();
     m_views->addWidget(m_auditPage);
+    m_generatorPage = createPlaceholderPage(tr("Key generator"), tr("Password and passphrase generation will appear here."));
+    m_views->addWidget(m_generatorPage);
 
-    connect(views, &QComboBox::currentIndexChanged, this, [this](int index) { setWideCatalog(index == 1); });
-    connect(m_search, &QLineEdit::textChanged, this, &ProjectVaultWidget::refreshCatalog);
-    connect(m_catalog, &QTableWidget::currentCellChanged, this, [this] { showSelected(); });
-    connect(m_add, &QPushButton::clicked, this, [this] { editMetadata(true); });
+    connect(m_sidebar, &Sidebar::selected, this, [this](const NavSelection& selection) { navigate(selection); });
+    connect(m_sidebar, &Sidebar::lockRequested, this, &ProjectVaultWidget::lock);
+    connect(m_sidebar, &Sidebar::settingsRequested, this, &ProjectVaultWidget::openSettingsMenu);
+    connect(m_sidebar, &Sidebar::themeToggleRequested, this, &ProjectVaultWidget::toggleTheme);
+    connect(m_list, &ItemListPane::recordSelected, this, [this](const QUuid& id) {
+        m_selectedId = id;
+        showSelected();
+    });
+    connect(m_list, &ItemListPane::queryChanged, this, &ProjectVaultWidget::refreshList);
+    connect(m_list, &ItemListPane::filterChanged, this, [this](Category category) {
+        m_filter = category;
+        refreshList();
+    });
+    connect(m_list, &ItemListPane::newSecretRequested, this, [this] { editMetadata(true); });
+    connect(m_inspector, &InspectorPane::tabChanged, this, [this] { maskSecret(); });
+    connect(m_inspector, &InspectorPane::revealRequested, this, [this] {
+        if (m_sample) {
+            requestSampleAction(true);
+        } else {
+            revealPayload();
+        }
+    });
+    connect(m_inspector, &InspectorPane::copyRequested, this, [this] {
+        if (m_sample) {
+            requestSampleAction(false);
+        } else {
+            copyPayload();
+        }
+    });
+    connect(m_inspector, &InspectorPane::storeValueRequested, this, [this] { storePayload(false); });
+    connect(m_inspector, &InspectorPane::importFileRequested, this, [this] { storePayload(true); });
+    connect(m_inspector, &InspectorPane::exportFileRequested, this, &ProjectVaultWidget::exportPayload);
+    connect(m_inspector, &InspectorPane::editRequested, this, [this] { editMetadata(false); });
+    connect(m_inspector, &InspectorPane::removeRequested, this, &ProjectVaultWidget::deleteCredential);
+    connect(m_inspector, &InspectorPane::openConsoleRequested, this, [this] {
+        const auto index = selectedRecord();
+        if (index >= 0 && validConsoleUrl(m_records[index].consoleUrl)) {
+            QDesktopServices::openUrl(QUrl(m_records[index].consoleUrl, QUrl::StrictMode));
+        }
+    });
     return workspace;
 }
 
-void ProjectVaultWidget::setSidebarCollapsed(bool collapsed, bool animate)
+QWidget* ProjectVaultWidget::createPlaceholderPage(const QString& title, const QString& text)
 {
-    m_sidebarCollapsed = collapsed;
-    const int targetW = collapsed ? 68 : 240;
-    if (m_rail) {
-        if (animate && animationsEnabled()) {
-            auto* group = new QParallelAnimationGroup(m_rail);
-            auto* minAnim = new QPropertyAnimation(m_rail, "minimumWidth", group);
-            minAnim->setDuration(180);
-            minAnim->setEndValue(targetW);
-            minAnim->setEasingCurve(QEasingCurve::OutCubic);
-            auto* maxAnim = new QPropertyAnimation(m_rail, "maximumWidth", group);
-            maxAnim->setDuration(180);
-            maxAnim->setEndValue(targetW);
-            maxAnim->setEasingCurve(QEasingCurve::OutCubic);
-            group->addAnimation(minAnim);
-            group->addAnimation(maxAnim);
-            group->start(QAbstractAnimation::DeleteWhenStopped);
-        } else {
-            m_rail->setMinimumWidth(targetW);
-            m_rail->setMaximumWidth(targetW);
-        }
-    }
-    if (m_railBrand) {
-        m_railBrand->setVisible(!collapsed);
-    }
-    if (m_workspaceStatus) {
-        m_workspaceStatus->setVisible(!collapsed);
-    }
-    if (m_projectsContainer) {
-        m_projectsContainer->setVisible(!collapsed && m_projectsExpanded && !m_projectButtons.isEmpty());
-    }
-    if (m_navVault) {
-        m_navVault->setText(collapsed ? QString() : tr("Vault"));
-    }
-    if (m_navServices) {
-        m_navServices->setText(collapsed ? QString() : tr("Services"));
-    }
-    if (m_navAudit) {
-        m_navAudit->setText(collapsed ? QString() : tr("Security audit"));
-    }
-    if (m_projectsHeader) {
-        m_projectsHeader->setText(collapsed ? QString() : tr("Projects  (%1)").arg(m_projectButtons.size()));
-    }
-    if (m_railThemeToggle) {
-        m_railThemeToggle->setText(collapsed ? QString() : (m_darkMode ? tr("Light mode") : tr("Dark mode")));
-    }
-    if (m_settingsButton) {
-        m_settingsButton->setText(collapsed ? QString() : tr("Settings"));
-    }
-    if (m_lockButton) {
-        m_lockButton->setText(collapsed ? QString() : tr("Lock vault"));
-    }
-    if (m_sidebarToggle) {
-        const auto tip = collapsed ? tr("Expand sidebar") : tr("Collapse sidebar");
-        m_sidebarToggle->setToolTip(tip);
-        m_sidebarToggle->setAccessibleName(tip);
-    }
-    refreshSidebarIcons();
-}
-
-void ProjectVaultWidget::setProjectsExpanded(bool expanded)
-{
-    m_projectsExpanded = expanded;
-    if (m_projectsContainer) {
-        m_projectsContainer->setVisible(!m_sidebarCollapsed && m_projectsExpanded && !m_projectButtons.isEmpty());
-        if (m_projectsContainer->isVisible()) {
-            animateReveal(m_projectsContainer, 120);
-        }
-    }
-    refreshSidebarIcons();
-}
-
-void ProjectVaultWidget::refreshSidebarIcons()
-{
-    const QColor muted(m_darkMode ? QStringLiteral("#BDC9C6") : QStringLiteral("#3E4947"));
-    const QColor accent(m_darkMode ? QStringLiteral("#80D5CB") : QStringLiteral("#005C55"));
-    if (m_navVault) {
-        m_navVault->setIcon(renderNavIcon(NavIcon::Vault, m_view == View::Vault ? accent : muted));
-    }
-    if (m_navServices) {
-        m_navServices->setIcon(renderNavIcon(NavIcon::Services, m_view == View::Services ? accent : muted));
-    }
-    if (m_navAudit) {
-        m_navAudit->setIcon(renderNavIcon(NavIcon::Audit, m_view == View::Audit ? accent : muted));
-    }
-    if (m_projectsHeader) {
-        const auto kind = m_sidebarCollapsed ? NavIcon::Projects
-                                             : (m_projectsExpanded ? NavIcon::ChevronDown : NavIcon::ChevronRight);
-        m_projectsHeader->setIcon(renderNavIcon(kind, muted, 16));
-    }
-    for (auto* btn : m_projectButtons) {
-        const bool active = (m_view == View::Project && btn->property("projectName").toString() == m_project)
-                            || (m_view == View::App && btn->property("appName").toString() == m_app);
-        btn->setIcon(renderNavIcon(NavIcon::ProjectItem, active ? accent : muted, 14));
-    }
-    if (m_railThemeToggle) {
-        m_railThemeToggle->setIcon(renderNavIcon(m_darkMode ? NavIcon::ThemeSun : NavIcon::ThemeMoon, muted));
-    }
-    if (m_settingsButton) {
-        m_settingsButton->setIcon(renderNavIcon(NavIcon::Settings, muted));
-    }
-    if (m_lockButton) {
-        m_lockButton->setIcon(renderNavIcon(NavIcon::Lock, muted));
-    }
-    if (m_sidebarToggle) {
-        m_sidebarToggle->setIcon(renderNavIcon(m_sidebarCollapsed ? NavIcon::ExpandRight : NavIcon::CollapseLeft, muted, 16));
-    }
+    auto* page = new QWidget();
+    page->setObjectName(QStringLiteral("pagePlaceholder"));
+    page->setAttribute(Qt::WA_StyledBackground, true);
+    auto* layout = new QVBoxLayout(page);
+    layout->setContentsMargins(32, 32, 32, 32);
+    layout->setSpacing(8);
+    layout->addWidget(label(title, QStringLiteral("heading")));
+    layout->addWidget(label(text, QStringLiteral("muted")));
+    layout->addStretch(1);
+    return page;
 }
 
 void ProjectVaultWidget::openSettingsMenu()
@@ -1654,139 +1372,18 @@ void ProjectVaultWidget::openSettingsMenu()
     menu.addAction(m_darkMode ? tr("Switch to light mode") : tr("Switch to dark mode"),
                    this,
                    &ProjectVaultWidget::toggleTheme);
-    if (m_settingsButton) {
-        menu.exec(m_settingsButton->mapToGlobal(QPoint(m_settingsButton->width() + 4, 0)));
-    } else {
-        menu.exec(QCursor::pos());
-    }
-}
-
-QWidget* ProjectVaultWidget::createInspector()
-{
-    auto* inspector = new QWidget();
-    inspector->setObjectName(QStringLiteral("inspector"));
-    inspector->setAttribute(Qt::WA_StyledBackground, true);
-    inspector->setMinimumWidth(340);
-    m_inspector = inspector;
-    auto* layout = new QVBoxLayout(inspector);
-    layout->setContentsMargins(18, 16, 18, 16);
-    layout->setSpacing(10);
-    m_recordTitle = label({}, QStringLiteral("recordTitle"));
-    m_recordSubtitle = label({}, QStringLiteral("muted"));
-    layout->addWidget(m_recordTitle);
-    layout->addWidget(m_recordSubtitle);
-    auto* badgeRow = new QHBoxLayout();
-    badgeRow->setContentsMargins(0, 0, 0, 2);
-    badgeRow->setSpacing(6);
-    m_envBadge = label({}, QStringLiteral("badge"));
-    m_envBadge->setWordWrap(false);
-    m_envBadge->hide();
-    m_protectionBadge = label({}, QStringLiteral("badgeAccent"));
-    m_protectionBadge->setWordWrap(false);
-    m_protectionBadge->hide();
-    badgeRow->addWidget(m_envBadge);
-    badgeRow->addWidget(m_protectionBadge);
-    badgeRow->addStretch(1);
-    layout->addLayout(badgeRow);
-    m_tabs = new QTabWidget();
-    auto* credentials = new QWidget();
-    auto* fields = new QVBoxLayout(credentials);
-    fields->setContentsMargins(12, 12, 12, 12);
-    fields->setSpacing(10);
-    m_metadata = label({});
-    fields->addWidget(m_metadata);
-    m_secret = label({}, QStringLiteral("secret"));
-    m_secret->setAccessibleName(tr("Credential value"));
-    auto* scroll = new QScrollArea();
-    scroll->setWidgetResizable(true);
-    scroll->setWidget(m_secret);
-    scroll->setFixedHeight(74);
-    m_secretPanel = scroll;
-    m_otpCode = label({}, QStringLiteral("mono"));
-    m_otpCode->setAccessibleName(tr("Current one-time code"));
-    m_otpCode->hide();
-    fields->addWidget(m_otpCode);
-    fields->addWidget(scroll);
-    m_countdownBar = new QProgressBar();
-    m_countdownBar->setObjectName(QStringLiteral("countdownBar"));
-    m_countdownBar->setTextVisible(false);
-    m_countdownBar->setRange(0, 1000);
-    m_countdownBar->setValue(0);
-    m_countdownBar->hide();
-    fields->addWidget(m_countdownBar);
-    auto* actions = new QHBoxLayout();
-    actions->setSpacing(8);
-    m_reveal = new QPushButton(tr("Reveal"));
-    m_reveal->setObjectName(QStringLiteral("primary"));
-    m_copy = new QPushButton(tr("Copy"));
-    m_storePayload = new QPushButton(tr("Store value"));
-    m_import = new QPushButton(tr("Import file"));
-    m_export = new QPushButton(tr("Export file"));
-    actions->addWidget(m_reveal);
-    actions->addWidget(m_copy);
-    actions->addWidget(m_storePayload);
-    actions->addWidget(m_import);
-    actions->addWidget(m_export);
-    actions->addStretch(1);
-    fields->addLayout(actions);
-    m_status = label({}, QStringLiteral("muted"));
-    fields->addWidget(m_status);
-    m_edit = new QPushButton(tr("Edit metadata"));
-    m_delete = new QPushButton(tr("Delete credential"));
-    m_delete->setObjectName(QStringLiteral("destructive"));
-    m_console = new QPushButton(tr("Open provider console"));
-    auto* metadataActions = new QHBoxLayout();
-    metadataActions->setSpacing(8);
-    metadataActions->addWidget(m_edit);
-    metadataActions->addWidget(m_console);
-    metadataActions->addStretch();
-    fields->addLayout(metadataActions);
-    fields->addWidget(m_delete, 0, Qt::AlignLeft);
-    fields->addStretch();
-    m_tabs->addTab(credentials, tr("Credentials"));
-    m_rotation = label({});
-    m_rotation->setMargin(10);
-    m_rotation->setAlignment(Qt::AlignTop);
-    m_tabs->addTab(m_rotation, tr("Rotation"));
-    m_notes = label({});
-    m_notes->setMargin(10);
-    m_notes->setAlignment(Qt::AlignTop);
-    m_tabs->addTab(m_notes, tr("Notes"));
-    layout->addWidget(m_tabs, 1);
-    connect(m_tabs, &QTabWidget::currentChanged, this, [this] { maskSecret(); });
-    connect(m_reveal, &QPushButton::clicked, this, [this] {
-        if (m_sample) {
-            requestSampleAction(true);
-        } else {
-            revealPayload();
-        }
-    });
-    connect(m_copy, &QPushButton::clicked, this, [this] {
-        if (m_sample) {
-            requestSampleAction(false);
-        } else {
-            copyPayload();
-        }
-    });
-    connect(m_storePayload, &QPushButton::clicked, this, [this] { storePayload(false); });
-    connect(m_import, &QPushButton::clicked, this, [this] { storePayload(true); });
-    connect(m_export, &QPushButton::clicked, this, &ProjectVaultWidget::exportPayload);
-    connect(m_edit, &QPushButton::clicked, this, [this] { editMetadata(false); });
-    connect(m_delete, &QPushButton::clicked, this, &ProjectVaultWidget::deleteCredential);
-    connect(m_console, &QPushButton::clicked, this, [this] {
-        const auto index = selectedRecord();
-        if (index >= 0 && validConsoleUrl(m_records[index].consoleUrl)) {
-            QDesktopServices::openUrl(QUrl(m_records[index].consoleUrl, QUrl::StrictMode));
-        }
-    });
-    return inspector;
+    menu.exec(m_sidebar->settingsMenuPosition());
 }
 
 QWidget* ProjectVaultWidget::createAudit()
 {
     auto* page = new QWidget();
+    page->setObjectName(QStringLiteral("auditPage"));
+    page->setAttribute(Qt::WA_StyledBackground, true);
     auto* layout = new QVBoxLayout(page);
-    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setContentsMargins(32, 32, 32, 32);
+    layout->setSpacing(12);
+    layout->addWidget(label(tr("Security audit"), QStringLiteral("heading")));
     layout->addWidget(label(tr("Review missing or overdue rotation dates"), QStringLiteral("muted")));
     m_audit = table(tr("Rotation findings"), {tr("Credential"), tr("Project"), tr("Finding")});
     layout->addWidget(m_audit, 1);
@@ -1819,212 +1416,103 @@ void ProjectVaultWidget::refreshAudit()
     }
 }
 
-void ProjectVaultWidget::setWideCatalog(bool wide)
-{
-    m_splitter->setOrientation(wide ? Qt::Vertical : Qt::Horizontal);
-    m_splitter->setSizes(wide ? QList<int>{275, 290} : QList<int>{560, 330});
-}
-
-void ProjectVaultWidget::navigateView(View view, const QString& project)
+void ProjectVaultWidget::navigate(const NavSelection& selection)
 {
     maskSecret();
-    m_view = view;
-    m_project = view == View::Project ? project : QString();
-    m_app = view == View::App ? project : QString();
-    if (m_navVault) {
-        m_navVault->setChecked(view == View::Vault);
-    }
-    if (m_navServices) {
-        m_navServices->setChecked(view == View::Services);
-    }
-    if (m_navAudit) {
-        m_navAudit->setChecked(view == View::Audit);
-    }
-    for (auto* btn : m_projectButtons) {
-        btn->setChecked((view == View::Project && btn->property("projectName").toString() == m_project)
-                        || (view == View::App && btn->property("appName").toString() == m_app));
-    }
-    refreshSidebarIcons();
-
-    const bool audit = m_view == View::Audit;
-    m_add->setVisible(!audit);
-    m_filters->setVisible(!audit);
-    m_views->setCurrentWidget(audit ? m_auditPage : m_splitter);
-    animateReveal(m_views->currentWidget(), 150);
-    if (audit) {
-        m_title->setText(tr("Security audit"));
+    m_selection = selection;
+    m_sidebar->setSelection(selection);
+    switch (selection.page) {
+    case Page::Overview:
+        m_views->setCurrentWidget(m_overviewPage);
+        break;
+    case Page::Audit:
+        m_views->setCurrentWidget(m_auditPage);
         refreshAudit();
         m_audit->setFocus();
-        return;
+        break;
+    case Page::Generator:
+        m_views->setCurrentWidget(m_generatorPage);
+        break;
+    case Page::List:
+        m_views->setCurrentWidget(m_listPage);
+        m_filter = Category::All;
+        m_list->resetFilter();
+        m_list->clearQuery();
+        m_list->setFiltersVisible(selection.category == Category::All);
+        refreshList();
+        break;
     }
-    m_title->setText(m_view == View::Services ? tr("Connected services")
-                                             : m_view == View::Project ? m_project
-                                             : m_view == View::App ? m_app : tr("All credentials"));
-    const QSignalBlocker searchBlocker(m_search);
-    const QSignalBlocker serviceBlocker(m_service);
-    const QSignalBlocker environmentBlocker(m_environment);
-    const QSignalBlocker typeBlocker(m_type);
-    m_search->clear();
-    m_service->setCurrentIndex(0);
-    m_environment->setCurrentIndex(0);
-    m_type->setCurrentIndex(0);
-    refreshCatalog();
+    animateReveal(m_views->currentWidget(), 150);
+}
+
+QString ProjectVaultWidget::titleFor(const NavSelection& selection) const
+{
+    switch (selection.category) {
+    case Category::All:
+        return tr("All items");
+    case Category::Logins:
+        return tr("Logins");
+    case Category::ApiKeys:
+        return tr("API keys");
+    case Category::SshCerts:
+        return tr("SSH & certs");
+    case Category::EnvBundles:
+        return tr("Env bundles");
+    case Category::RecoveryCodes:
+        return tr("Recovery codes");
+    case Category::Notes:
+        return tr("Secure notes");
+    case Category::Project:
+    case Category::App:
+        return selection.tag;
+    }
+    return {};
+}
+
+void ProjectVaultWidget::refreshList()
+{
+    auto effective = m_selection;
+    effective.page = Page::List;
+    if (effective.category == Category::All && m_filter != Category::All) {
+        effective.category = m_filter;
+    }
+    // setItems() reports the resulting selection through recordSelected, which masks and shows it.
+    m_list->setItems(titleFor(m_selection), m_records, itemsFor(m_records, effective, m_list->query()));
 }
 
 int ProjectVaultWidget::selectedRecord() const
 {
-    const auto* item = m_catalog->item(m_catalog->currentRow(), 0);
-    return item ? item->data(Qt::UserRole).toInt() : -1;
-}
-
-void ProjectVaultWidget::refreshCatalog()
-{
-    const auto selected = selectedRecord();
-    NavSelection selection;
-    if (m_view == View::Project) {
-        selection.category = Category::Project;
-        selection.tag = m_project;
-    } else if (m_view == View::App) {
-        selection.category = Category::App;
-        selection.tag = m_app;
+    if (m_selectedId.isNull()) {
+        return -1;
     }
-    auto matches = itemsFor(m_records, selection, m_search->text());
-    // The service, environment and type combo filters stay until the sidebar and list are rebuilt.
-    const auto service = m_service->currentIndex() ? m_service->currentText() : QString();
-    const auto environment = m_environment->currentIndex() ? m_environment->currentText() : QString();
-    const auto type = m_type->currentIndex() ? m_type->currentText() : QString();
-    matches.erase(std::remove_if(matches.begin(),
-                                 matches.end(),
-                                 [&](int index) {
-                                     const auto& record = m_records[index];
-                                     return (!service.isEmpty() && record.service != service)
-                                            || (!environment.isEmpty()
-                                                && record.environment.compare(environment, Qt::CaseInsensitive) != 0)
-                                            || (!type.isEmpty() && record.type != type);
-                                 }),
-                  matches.end());
-    const bool services = m_view == View::Services;
-    if (services) {
-        std::stable_sort(matches.begin(), matches.end(), [this](int left, int right) {
-            return m_records[left].service.localeAwareCompare(m_records[right].service) < 0;
-        });
-    }
-
-    const QSignalBlocker blocker(m_catalog);
-    m_catalog->setHorizontalHeaderLabels(services ? QStringList{tr("Service"), tr("Project"), tr("Environment"), tr("Credential")}
-                                                  : QStringList{tr("Credential"), tr("Project"), tr("Environment"), tr("Service")});
-    m_catalog->setRowCount(0);
-    int rowToSelect = 0;
-    for (const auto index : matches) {
-        const auto& record = m_records[index];
-        if (index == selected) {
-            rowToSelect = m_catalog->rowCount();
+    for (qsizetype i = 0; i < m_records.size(); ++i) {
+        if (m_records[i].id == m_selectedId) {
+            return static_cast<int>(i);
         }
-        appendRow(m_catalog,
-                  index,
-                  {services ? record.service : record.name, record.projects.join(QStringLiteral(", ")), record.environment,
-                   services ? record.name : record.service});
     }
-    if (!matches.isEmpty()) {
-        m_catalog->setCurrentCell(rowToSelect, 0);
-    }
-    m_count->setText(matches.isEmpty() ? tr("No credentials match your search.")
-                                        : tr("%n credential(s)", nullptr, matches.size()));
-    showSelected();
+    return -1;
 }
 
 void ProjectVaultWidget::showSelected()
 {
     maskSecret();
-    m_tabs->setCurrentIndex(0);
     const auto index = selectedRecord();
-    m_tabs->setVisible(index >= 0);
     if (index < 0) {
-        m_recordTitle->setText(tr("No credential selected"));
-        m_recordSubtitle->clear();
-        m_envBadge->hide();
-        m_protectionBadge->hide();
-        m_metadata->clear();
-        m_rotation->clear();
-        m_notes->clear();
+        m_inspector->showEmpty();
         return;
     }
-    const auto& record = m_records[index];
-    m_recordTitle->setText(record.name);
-    m_recordSubtitle->setText(tr("%1 / %2").arg(record.service, record.type));
-    m_envBadge->setText(record.environment);
-    m_envBadge->setObjectName(isProductionEnvironment(record.environment) ? QStringLiteral("badgeWarn")
-                                                                           : QStringLiteral("badge"));
-    m_envBadge->show();
-    const bool independentTier = record.protection == tr("Independent vault");
-    const auto protText = m_sample                ? record.protection
-                          : record.payloadShared ? tr("Catalog password")
-                          : record.hasPayload    ? tr("Own password")
-                                                 : tr("Metadata only");
-    m_protectionBadge->setText(protText);
-    m_protectionBadge->setObjectName(record.hasPayload || m_sample ? QStringLiteral("badgeAccent")
-                                                                   : QStringLiteral("badge"));
-    m_protectionBadge->show();
-    m_envBadge->style()->unpolish(m_envBadge);
-    m_envBadge->style()->polish(m_envBadge);
-    m_protectionBadge->style()->unpolish(m_protectionBadge);
-    m_protectionBadge->style()->polish(m_protectionBadge);
-    const auto protection = m_sample                ? record.protection
-                            : record.payloadShared ? tr("Standard: shared vault, opens with the catalog password")
-                            : record.hasPayload && independentTier
-                                ? tr("Independent vault: own file and password")
-                            : record.hasPayload ? tr("Separate file with its own password")
-                            : independentTier   ? tr("Metadata only (Independent vault tier)")
-                                                : tr("Metadata only (Standard tier)");
-    QStringList facts{tr("Project   %1").arg(record.projects.join(QStringLiteral(", "))),
-                      tr("Environment   %1").arg(record.environment),
-                      tr("Protection   %1").arg(protection)};
-    if (!record.username.isEmpty()) {
-        facts.append(tr("Username   %1").arg(record.username));
-    }
-    if (!record.algorithm.isEmpty()) {
-        facts.append(tr("Algorithm   %1").arg(record.algorithm));
-    }
-    if (!record.variable.isEmpty()) {
-        facts.append(tr("Variable   %1").arg(record.variable));
-    }
-    if (!record.account.isEmpty()) {
-        facts.append(tr("Account   %1").arg(record.account));
-    }
-    m_secretPanel->setVisible(m_sample || (record.hasPayload && !record.payloadFile));
-    m_copy->setVisible(m_sample);
-#ifdef VAULTWERK_ENABLE_PROTECTED_CLIPBOARD
-    m_copy->setVisible(m_sample || (record.hasPayload && !record.payloadFile
-                                    && QApplication::platformName() == QStringLiteral("windows")));
-#endif
-    m_reveal->setVisible(m_sample || (record.hasPayload && !record.payloadFile));
-    m_storePayload->setVisible(!m_sample && !record.payloadFile);
-    m_storePayload->setText(record.hasPayload ? tr("Replace value") : tr("Store value"));
-    m_import->setVisible(!m_sample && (!record.hasPayload || record.payloadFile));
-    m_import->setText(record.payloadFile ? tr("Replace file") : tr("Import file"));
-    m_export->setVisible(!m_sample && record.payloadFile);
-    m_delete->setVisible(!m_sample);
-    m_console->setVisible(validConsoleUrl(record.consoleUrl));
-    m_metadata->setText(facts.join(QLatin1Char('\n')));
-    m_rotation->setText(tr("Last rotated   %1\nNext due   %2")
-                            .arg(record.rotated.isEmpty() ? tr("No date recorded") : record.rotated,
-                                 record.due.isEmpty() ? tr("No date set") : record.due));
-    m_notes->setText(record.notes.isEmpty() ? tr("No notes for this credential.") : record.notes);
+    m_inspector->showRecord(m_records[index], auditRecords(m_records, QDate::currentDate()));
     animateReveal(m_inspector, 100);
 }
 
 void ProjectVaultWidget::maskSecret(bool clearClipboard)
 {
     m_expiry->stop();
-    stopCountdown();
     m_access.invalidate();
     if (clearClipboard) {
         revokeClipboard();
     }
     m_revealed = false;
-    // The label holds the only reference to a revealed value (see revealPayload), so this
-    // overwrites that buffer in place rather than just releasing it.
-    wipeText(m_secret, QString(8, QChar(0x2022)));
     if (m_otpTimer) {
         m_otpTimer->stop();
     }
@@ -2032,20 +1520,21 @@ void ProjectVaultWidget::maskSecret(bool clearClipboard)
         code.code.fill(QChar());
     }
     m_otpCodes.clear();
-    if (m_otpCode) {
-        wipeText(m_otpCode);
-        m_otpCode->hide();
+    if (!m_inspector) {
+        return;
     }
-    m_reveal->setText(tr("Reveal"));
+    // The inspector's value label holds the only reference to a revealed value (see revealPayload),
+    // so mask() overwrites that buffer in place rather than just releasing it.
+    m_inspector->mask();
     const auto index = selectedRecord();
     const auto* record = index >= 0 && index < m_records.size() ? &m_records[index] : nullptr;
-    m_status->setText(m_sample                    ? tr("Reveal and copy each require sample approval.")
-                      : !record                   ? tr("Store a value or import a credential file.")
-                      : record->payloadShared     ? tr("Each reveal, copy, or change asks for the catalog password.")
-                      : record->hasPayload        ? tr("Each reveal, copy, or change asks for this credential's own password.")
-                      : record->protection == tr("Independent vault")
-                          ? tr("Store a value or import a file. It gets its own password (Independent vault).")
-                          : tr("Store a value or import a file. It opens with the catalog password (Standard)."));
+    m_inspector->setStatus(m_sample                    ? tr("Reveal and copy each require sample approval.")
+                           : !record                   ? tr("Store a value or import a credential file.")
+                           : record->payloadShared     ? tr("Each reveal, copy, or change asks for the catalog password.")
+                           : record->hasPayload        ? tr("Each reveal, copy, or change asks for this credential's own password.")
+                           : record->protection == tr("Independent vault")
+                               ? tr("Store a value or import a file. It gets its own password (Independent vault).")
+                               : tr("Store a value or import a file. It opens with the catalog password (Standard)."));
 }
 
 void ProjectVaultWidget::refreshOtpCode()
@@ -2054,8 +1543,7 @@ void ProjectVaultWidget::refreshOtpCode()
     for (const auto& code : m_otpCodes) {
         if (now >= code.validFrom && now < code.validUntil) {
             const auto half = code.code.size() / 2;
-            wipeText(m_otpCode,
-                     tr("Code  %1 %2    %n s left", nullptr, static_cast<int>(code.validUntil - now))
+            m_inspector->setOtpText(tr("Code  %1 %2    %n s left", nullptr, static_cast<int>(code.validUntil - now))
                          .arg(code.code.left(half), code.code.mid(half)));
             return;
         }
@@ -2082,7 +1570,7 @@ void ProjectVaultWidget::revokeClipboard()
 
 void ProjectVaultWidget::closeEvent(QCloseEvent* event)
 {
-    if (m_secret) {
+    if (m_inspector) {
         maskSecret(false);
     }
     if (QApplication::platformName() == QStringLiteral("windows") && !m_clipboard.revoke(winId())) {
@@ -2105,7 +1593,7 @@ bool ProjectVaultWidget::eventFilter(QObject* object, QEvent* event)
 void ProjectVaultWidget::changeEvent(QEvent* event)
 {
     QMainWindow::changeEvent(event);
-    if (event->type() == QEvent::WindowStateChange && isMinimized() && m_secret) {
+    if (event->type() == QEvent::WindowStateChange && isMinimized() && m_inspector) {
         maskSecret();
     }
 }
@@ -2127,7 +1615,7 @@ void ProjectVaultWidget::revealPayload()
     }
     auto value = readTextValue(m_records[index], key);
     if (!value) {
-        m_status->setText(record.payloadShared
+        m_inspector->setStatus(record.payloadShared
                               ? tr("Could not open the value from the shared vault, or the shared vault does not match the catalog.")
                               : tr("Could not open the value. Check its password and confirm its KDBX file is present."));
         return;
@@ -2139,7 +1627,6 @@ void ProjectVaultWidget::revealPayload()
     if (otp) {
         m_otpCodes = Authenticator::websiteCodes(*value, QDateTime::currentSecsSinceEpoch(), 15);
         if (!m_otpCodes.isEmpty()) {
-            m_otpCode->show();
             refreshOtpCode();
             m_otpTimer->start();
         }
@@ -2147,14 +1634,13 @@ void ProjectVaultWidget::revealPayload()
     // Hand the buffer to the label and drop our reference without detaching: fill() here would
     // copy the plaintext and wipe only the copy. maskSecret() wipes the label's buffer in place.
     // Residual: Qt's text layout makes transient copies while painting that are freed unwiped.
-    m_secret->setText(*value);
+    m_inspector->setRevealed(*value);
     value.reset();
-    m_reveal->setText(tr("Hide"));
-    m_status->setText(!otp                    ? tr("Value visible for 15 seconds.")
+    m_inspector->setStatus(!otp                    ? tr("Value visible for 15 seconds.")
                       : m_otpCodes.isEmpty() ? tr("Seed visible for 15 seconds. It is not a usable TOTP seed, so no code is shown.")
                                              : tr("Current code and seed visible for 15 seconds."));
     m_expiry->start(15000);
-    startCountdown(15000);
+    m_inspector->startCountdown(15000);
 }
 
 QSharedPointer<CompositeKey>
@@ -2183,7 +1669,7 @@ ProjectVaultWidget::approvePayload(const CatalogRecord& record, SecretAction act
     // but approve the second factor before the credential's KDBX is decrypted.
     auto key = payloadKey(password);
     if (record.payloadShared && !m_store->usesKey(*key)) {
-        m_status->setText(tr("Enter the catalog password. Standard credentials open with it."));
+        m_inspector->setStatus(tr("Enter the catalog password. Standard credentials open with it."));
         return {};
     }
     if (!approveAuthenticator(record, action)) {
@@ -2202,7 +1688,7 @@ ProjectVaultWidget::approvePayload(const CatalogRecord& record, SecretAction act
     QByteArray checksum;
     if (!verifyPayload(m_payloadDirectory, payloadForRecord(record), key, &checksum)
         || (!record.payloadDigest.isEmpty() && record.payloadDigest != checksum)) {
-        m_status->setText(tr("Could not unlock the credential file or verify its saved identity."));
+        m_inspector->setStatus(tr("Could not unlock the credential file or verify its saved identity."));
         return {};
     }
     if (record.payloadDigest.isEmpty()) {
@@ -2210,7 +1696,7 @@ ProjectVaultWidget::approvePayload(const CatalogRecord& record, SecretAction act
         verified.payloadDigest = checksum;
         QString error;
         if (!m_store->saveRecord(verified, error)) {
-            m_status->setText(error);
+            m_inspector->setStatus(error);
             return {};
         }
         m_records[current] = verified;
@@ -2231,7 +1717,7 @@ void ProjectVaultWidget::exportPayload()
     }
     const QFileInfo target(path);
     if (target.exists() || target.isSymLink()) {
-        m_status->setText(tr("Choose a new filename for the exported credential."));
+        m_inspector->setStatus(tr("Choose a new filename for the exported credential."));
         return;
     }
     const auto key = approvePayload(record, SecretAction::Export, tr("Approve file export"));
@@ -2242,7 +1728,7 @@ void ProjectVaultWidget::exportPayload()
                      ? readSharedFile(m_payloadDirectory, m_store->sharedVault(), payloadForRecord(record).entryId, key)
                      : readPayloadFile(m_payloadDirectory, payloadForRecord(record), key, m_records[index].payloadDigest);
     if (!bytes) {
-        m_status->setText(tr("Could not unlock the credential file."));
+        m_inspector->setStatus(tr("Could not unlock the credential file."));
         return;
     }
     QSaveFile file(path);
@@ -2250,7 +1736,7 @@ void ProjectVaultWidget::exportPayload()
     const auto written = file.open(QIODevice::WriteOnly) && file.write(*bytes) == bytes->size()
                          && !QFileInfo::exists(path) && !QFileInfo(path).isSymLink() && file.commit();
     bytes->fill(0);
-    m_status->setText(written ? tr("Credential file exported.") : tr("Could not write the exported credential file."));
+    m_inspector->setStatus(written ? tr("Credential file exported.") : tr("Could not write the exported credential file."));
 }
 
 void ProjectVaultWidget::copyPayload()
@@ -2289,9 +1775,9 @@ void ProjectVaultWidget::copyPayload()
     code.fill(QChar());
     if (copied) {
         m_clipExpiry->start(20000);
-        startCountdown(20000);
+        m_inspector->startCountdown(20000);
     }
-    m_status->setText(copied ? (otp ? tr("Current code copied for 20 seconds.") : tr("Copied for 20 seconds."))
+    m_inspector->setStatus(copied ? (otp ? tr("Current code copied for 20 seconds.") : tr("Copied for 20 seconds."))
                       : otp  ? tr("Could not unlock the seed or compute a code from it.")
                              : tr("Could not unlock or copy the credential."));
 #endif
@@ -2346,20 +1832,21 @@ void ProjectVaultWidget::deleteCredential()
         // Shared vault first: a new generation without this entry. The catalog commit publishes it.
         staged = stageSharedRemoval(m_payloadDirectory, m_store->sharedVault(), payloadForRecord(record).entryId, sharedKey);
         if (!staged) {
-            m_status->setText(tr("Could not update the shared vault. The credential was not deleted."));
+            m_inspector->setStatus(tr("Could not update the shared vault. The credential was not deleted."));
             return;
         }
     }
     QString error;
     if (!m_store->removeRecord(record.id, error, staged ? &*staged : nullptr)) {
-        m_status->setText(error);
+        m_inspector->setStatus(error);
         return;
     }
     const bool removed = !record.hasPayload || record.payloadShared
                          || QFile::remove(payloadPath(m_payloadDirectory, payloadForRecord(record)));
     m_records = m_store->records();
-    refreshChoices();
-    navigateView(View::Vault);
+    m_selectedId = {};
+    refreshSidebar();
+    navigate(m_selection);
     if (!removed) {
         QMessageBox::warning(this, tr("Credential deleted"), tr("The encrypted file could not be removed from local storage."));
     }
@@ -2393,7 +1880,7 @@ void ProjectVaultWidget::storePayload(bool importFile)
         }
     }
     if (record.hasPayload && !QFileInfo(payloadPath(m_payloadDirectory, previousReference)).isFile()) {
-        m_status->setText(tr("The credential file is missing. Restore its KDBX file before replacing the value."));
+        m_inspector->setStatus(tr("The credential file is missing. Restore its KDBX file before replacing the value."));
         return;
     }
     const auto id = record.id.toString().toStdString();
@@ -2492,7 +1979,7 @@ void ProjectVaultWidget::storePayload(bool importFile)
     }
     const auto key = payloadKey(text);
     if (!record.hasPayload && !recover && m_store->usesKey(*key)) {
-        m_status->setText(tr("Use a credential password different from the catalog password."));
+        m_inspector->setStatus(tr("Use a credential password different from the catalog password."));
         return;
     }
     // Approve the second factor before the current credential KDBX is decrypted.
@@ -2503,7 +1990,7 @@ void ProjectVaultWidget::storePayload(bool importFile)
         QByteArray checksum;
         if (!verifyPayload(m_payloadDirectory, previousReference, key, &checksum)
             || (!record.payloadDigest.isEmpty() && record.payloadDigest != checksum)) {
-            m_status->setText(tr("Could not unlock or verify the current credential file."));
+            m_inspector->setStatus(tr("Could not unlock or verify the current credential file."));
             return;
         }
     }
@@ -2517,7 +2004,7 @@ void ProjectVaultWidget::storePayload(bool importFile)
         QFile input(sourcePath);
         if (!QFileInfo(sourcePath).isFile() || !input.open(QIODevice::ReadOnly)
             || input.size() <= 0 || input.size() > MaxCredentialFile) {
-            m_status->setText(tr("Choose a readable credential file between 1 byte and 16 MiB."));
+            m_inspector->setStatus(tr("Choose a readable credential file between 1 byte and 16 MiB."));
             return;
         }
         auto bytes = input.read(MaxCredentialFile + 1);
@@ -2532,7 +2019,7 @@ void ProjectVaultWidget::storePayload(bool importFile)
         replacement.fill(QChar());
     }
     if (!saved || !verifyPayload(m_payloadDirectory, reference, key, &record.payloadDigest)) {
-        m_status->setText(tr("Could not save or open the credential file. Check its password and try again."));
+        m_inspector->setStatus(tr("Could not save or open the credential file. Check its password and try again."));
         return;
     }
     const bool replacing = record.hasPayload;
@@ -2540,7 +2027,7 @@ void ProjectVaultWidget::storePayload(bool importFile)
     record.payloadId = reference.vaultId;
     QString saveError;
     if (!m_store->saveRecord(record, saveError)) {
-        m_status->setText(tr("%1 Retry the action to finish linking the staged credential.").arg(saveError));
+        m_inspector->setStatus(tr("%1 Retry the action to finish linking the staged credential.").arg(saveError));
         return;
     }
     m_records[current] = record;
@@ -2548,7 +2035,7 @@ void ProjectVaultWidget::storePayload(bool importFile)
         QFile::remove(payloadPath(m_payloadDirectory, previousReference));
     }
     showSelected();
-    m_status->setText(tr("Credential value saved."));
+    m_inspector->setStatus(tr("Credential value saved."));
 }
 
 void ProjectVaultWidget::storeSharedPayload(bool importFile)
@@ -2628,7 +2115,7 @@ void ProjectVaultWidget::storeSharedPayload(bool importFile)
     }
     const auto key = payloadKey(text);
     if (!m_store->usesKey(*key)) {
-        m_status->setText(tr("Enter the catalog password. Standard credentials are stored with it."));
+        m_inspector->setStatus(tr("Enter the catalog password. Standard credentials are stored with it."));
         return;
     }
     // Approve the second factor before the shared vault is decrypted.
@@ -2646,7 +2133,7 @@ void ProjectVaultWidget::storeSharedPayload(bool importFile)
         QFile input(sourcePath);
         if (!QFileInfo(sourcePath).isFile() || !input.open(QIODevice::ReadOnly)
             || input.size() <= 0 || input.size() > MaxCredentialFile) {
-            m_status->setText(tr("Choose a readable credential file between 1 byte and 16 MiB."));
+            m_inspector->setStatus(tr("Choose a readable credential file between 1 byte and 16 MiB."));
             return;
         }
         auto bytes = input.read(MaxCredentialFile + 1);
@@ -2661,7 +2148,7 @@ void ProjectVaultWidget::storeSharedPayload(bool importFile)
         replacement.fill(QChar());
     }
     if (!staged) {
-        m_status->setText(tr("Could not save to the shared vault. The previous version was retained."));
+        m_inspector->setStatus(tr("Could not save to the shared vault. The previous version was retained."));
         return;
     }
     record.hasPayload = true;
@@ -2671,12 +2158,12 @@ void ProjectVaultWidget::storeSharedPayload(bool importFile)
     QString saveError;
     // Catalog second: it publishes the staged shared generation, or discards it on failure.
     if (!m_store->saveRecord(record, saveError, &*staged)) {
-        m_status->setText(tr("%1 The previous version was retained; retry the action.").arg(saveError));
+        m_inspector->setStatus(tr("%1 The previous version was retained; retry the action.").arg(saveError));
         return;
     }
     m_records[current] = record;
     showSelected();
-    m_status->setText(tr("Credential value saved to the shared vault."));
+    m_inspector->setStatus(tr("Credential value saved to the shared vault."));
 }
 
 void ProjectVaultWidget::requestSampleAction(bool reveal)
@@ -2706,15 +2193,14 @@ void ProjectVaultWidget::requestSampleAction(bool reveal)
     }
     if (reveal) {
         m_revealed = true;
-        m_secret->setText(tr("sample-value-%1").arg(index + 1));
-        m_reveal->setText(tr("Hide"));
-        m_status->setText(tr("Sample value visible for 15 seconds."));
+        m_inspector->setRevealed(tr("sample-value-%1").arg(index + 1));
+        m_inspector->setStatus(tr("Sample value visible for 15 seconds."));
         m_expiry->start(15000);
-        startCountdown(15000);
+        m_inspector->startCountdown(15000);
     } else {
-        m_status->setText(tr("Copy simulated. Clipboard untouched."));
+        m_inspector->setStatus(tr("Copy simulated. Clipboard untouched."));
         m_expiry->start(5000);
-        startCountdown(5000);
+        m_inspector->startCountdown(5000);
     }
 }
 
@@ -2730,7 +2216,7 @@ void ProjectVaultWidget::editMetadata(bool add)
     dialog.setWindowTitle(add ? tr("Add credential metadata") : tr("Edit credential metadata"));
     auto* fields = new QFormLayout(&dialog);
     auto* name = new QLineEdit(record.name);
-    auto* project = new QLineEdit(add ? m_project : record.projects.join(QStringLiteral(", ")));
+    auto* project = new QLineEdit(add && m_selection.category == Category::Project ? m_selection.tag : record.projects.join(QStringLiteral(", ")));
     auto* service = new QLineEdit(record.service);
     name->setObjectName(QStringLiteral("recordName"));
     project->setObjectName(QStringLiteral("recordProject"));
@@ -2896,14 +2382,19 @@ void ProjectVaultWidget::editMetadata(bool add)
     if (!m_sample) {
         m_records = m_store->records();
     } else if (add) {
+        record.id = QUuid::createUuid();
         m_records.append(record);
     } else {
         m_records[index] = record;
     }
-    refreshChoices();
-    navigateView(View::Vault);
-    m_catalog->setCurrentCell(add ? m_catalog->rowCount() - 1 : index, 0);
-    m_catalog->setFocus();
+    refreshSidebar();
+    navigate(m_selection);
+    m_list->selectRecord(record.id);
+    if (m_list->currentRecord() != record.id) {
+        // The edit moved the record out of the current entry: show it under All items.
+        navigate(NavSelection{});
+        m_list->selectRecord(record.id);
+    }
 }
 
 void ProjectVaultWidget::openAuditRecord()
@@ -2913,10 +2404,12 @@ void ProjectVaultWidget::openAuditRecord()
         return;
     }
     const int index = finding->data(Qt::UserRole).toInt();
-    navigateView(View::Vault);
-    m_catalog->setCurrentCell(index, 0);
-    m_tabs->setCurrentIndex(1);
-    m_tabs->setFocus();
+    if (index < 0 || index >= m_records.size()) {
+        return;
+    }
+    navigate(NavSelection{});
+    m_list->selectRecord(m_records[index].id);
+    m_inspector->showRotationTab();
 }
 
 void ProjectVaultWidget::lock()
@@ -2935,9 +2428,10 @@ void ProjectVaultWidget::lock()
     }
     m_store->close();
     m_records.clear();
-    refreshChoices();
+    m_selectedId = {};
+    refreshSidebar();
     refreshAudit();
-    navigateView(View::Vault);
+    navigate(NavSelection{});
     m_sample = false;
     m_password->setText({});
     m_confirm->setText({});

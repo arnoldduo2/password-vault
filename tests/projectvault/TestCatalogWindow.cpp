@@ -17,28 +17,39 @@
 #include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QSettings>
-#include <QTableWidget>
 #include <QTemporaryDir>
 #include <QTimer>
+
+#include <QSet>
 
 #include <functional>
 
 namespace
 {
-QPushButton* button(QWidget& parent, const QString& text)
+// A visible button whose text or accessible name (icon-only buttons) matches, or nullptr.
+QPushButton* findButton(QWidget& parent, const QString& text)
 {
     for (auto* candidate : parent.findChildren<QPushButton*>()) {
-        if (candidate->isVisible() && candidate->text() == text) {
+        if (candidate->isVisible() && (candidate->text() == text || candidate->accessibleName() == text)) {
             return candidate;
         }
     }
-    qFatal("Visible button missing: %s", qPrintable(text));
     return nullptr;
+}
+
+QPushButton* button(QWidget& parent, const QString& text)
+{
+    auto* found = findButton(parent, text);
+    if (!found) {
+        qFatal("Visible button missing: %s", qPrintable(text));
+    }
+    return found;
 }
 
 QLineEdit* passwordField(QWidget& parent, const QString& name)
@@ -52,15 +63,82 @@ QLineEdit* passwordField(QWidget& parent, const QString& name)
     return nullptr;
 }
 
-QTableWidget* credentials(QWidget& parent)
+QListWidget* credentials(QWidget& parent)
 {
-    for (auto* candidate : parent.findChildren<QTableWidget*>()) {
+    for (auto* candidate : parent.findChildren<QListWidget*>()) {
         if (candidate->accessibleName() == QStringLiteral("Credentials")) {
             return candidate;
         }
     }
-    qFatal("Credential table missing");
+    qFatal("Credential list missing");
     return nullptr;
+}
+
+QString rowName(QListWidget* list, int row)
+{
+    return list->item(row)->data(Qt::AccessibleTextRole).toString();
+}
+
+QSet<QString> listedNames(QWidget& parent)
+{
+    QSet<QString> names;
+    auto* list = credentials(parent);
+    for (int row = 0; row < list->count(); ++row) {
+        names.insert(rowName(list, row));
+    }
+    return names;
+}
+
+QString rowSubtitle(QListWidget* list, int row)
+{
+    auto* widget = list->itemWidget(list->item(row));
+    auto* subtitle = widget ? widget->findChild<QLabel*>(QStringLiteral("itemSubtitle")) : nullptr;
+    // The label may elide; its accessible name holds the full subtitle.
+    return subtitle ? subtitle->accessibleName() : QString();
+}
+
+// A sidebar category entry (Overview, All items, API keys, Security audit ...) by its accessible name.
+QPushButton* navEntry(QWidget& parent, const QString& name)
+{
+    for (auto* candidate : parent.findChildren<QPushButton*>()) {
+        if (candidate->isVisible() && candidate->objectName() == QStringLiteral("navItem")
+            && candidate->accessibleName() == name) {
+            return candidate;
+        }
+    }
+    qFatal("Sidebar entry missing: %s", qPrintable(name));
+    return nullptr;
+}
+
+// A sidebar project or app entry: kind is "projectName" or "appName".
+QPushButton* tagEntry(QWidget& parent, const char* kind, const QString& name)
+{
+    for (auto* candidate : parent.findChildren<QPushButton*>()) {
+        if (candidate->isVisible() && candidate->objectName() == QStringLiteral("navSubItem")
+            && candidate->property(kind).toString() == name) {
+            return candidate;
+        }
+    }
+    qFatal("Sidebar tag entry missing: %s", qPrintable(name));
+    return nullptr;
+}
+
+int navCount(QPushButton* entry)
+{
+    auto* count = entry->findChild<QLabel*>(QStringLiteral("navCount"));
+    if (!count) {
+        qFatal("Sidebar entry has no count: %s", qPrintable(entry->accessibleName()));
+    }
+    return count->text().toInt();
+}
+
+QWidget* pane(QWidget& parent, const QString& objectName)
+{
+    auto* widget = parent.findChild<QWidget*>(objectName);
+    if (!widget) {
+        qFatal("Pane missing: %s", qPrintable(objectName));
+    }
+    return widget;
 }
 
 // Fills the add-credential dialog. tier: -1 keeps the default rule, 0 Standard, 1 Independent vault.
@@ -184,6 +262,93 @@ int main(int argc, char** argv)
         if (!refused || QFileInfo::exists(backupSettings)) {
             qFatal("Locked vault changed automatic backup settings");
         }
+
+        // Three panes: sidebar 240px, item list 360px, inspector fluid.
+        application.processEvents();
+        if (pane(sample, QStringLiteral("sidebar"))->width() != 240 || pane(sample, QStringLiteral("itemList"))->width() != 360
+            || !pane(sample, QStringLiteral("inspector"))->isVisible()) {
+            qFatal("Pane widths: sidebar %d, list %d",
+                   pane(sample, QStringLiteral("sidebar"))->width(),
+                   pane(sample, QStringLiteral("itemList"))->width());
+        }
+        if (findButton(sample, QStringLiteral("Services")) || findButton(sample, QStringLiteral("Add credential"))) {
+            qFatal("Removed Services view or old add button still shown");
+        }
+        button(sample, QStringLiteral("New secret"));
+        navEntry(sample, QStringLiteral("Overview"));
+        navEntry(sample, QStringLiteral("Key generator"));
+
+        // Filter pills show only on All items.
+        navEntry(sample, QStringLiteral("All items"))->click();
+        if (!findButton(sample, QStringLiteral("SSH"))) {
+            qFatal("Filter pills missing on All items");
+        }
+
+        // Sidebar "API keys" lists only API keys and OAuth tokens.
+        navEntry(sample, QStringLiteral("API keys"))->click();
+        const QSet<QString> apiKeys{QStringLiteral("Claude API key"), QStringLiteral("ElevenLabs API key"),
+                                    QStringLiteral("Claude dev key"), QStringLiteral("GitHub OAuth token")};
+        if (listedNames(sample) != apiKeys) {
+            qFatal("API keys entry listed the wrong records: %s",
+                   qPrintable(QStringList(listedNames(sample).values()).join(QStringLiteral(", "))));
+        }
+        if (findButton(sample, QStringLiteral("SSH"))) {
+            qFatal("Filter pills shown outside All items");
+        }
+
+        // A project lists its records; an app lists its records (app-only records included).
+        tagEntry(sample, "projectName", QStringLiteral("Mobile app"))->click();
+        if (listedNames(sample) != QSet<QString>{QStringLiteral("ElevenLabs API key"), QStringLiteral("Claude dev key")}) {
+            qFatal("Project entry listed the wrong records");
+        }
+        tagEntry(sample, "appName", QStringLiteral("OpenCode"))->click();
+        if (listedNames(sample) != QSet<QString>{QStringLiteral("Claude dev key"), QStringLiteral("GitHub OAuth token")}) {
+            qFatal("App entry listed the wrong records");
+        }
+
+        // Every sidebar count equals the number of rows its entry lists.
+        for (auto* entry : sample.findChildren<QPushButton*>()) {
+            const bool category = entry->objectName() == QStringLiteral("navItem") && entry->property("category").isValid();
+            const bool tag = entry->objectName() == QStringLiteral("navSubItem");
+            if (!entry->isVisible() || (!category && !tag)) {
+                continue;
+            }
+            entry->click();
+            if (navCount(entry) != credentials(sample)->count()) {
+                qFatal("Sidebar count %d differs from %d listed rows for %s",
+                       navCount(entry),
+                       credentials(sample)->count(),
+                       qPrintable(entry->accessibleName()));
+            }
+        }
+
+        // Switching selection, sidebar entry or page while a value is revealed masks it.
+        const auto revealSample = [&] {
+            whenShown(modal(QStringLiteral("Reveal credential")),
+                      [](QWidget* box) { button(*box, QStringLiteral("Approve sample action"))->click(); });
+            button(sample, QStringLiteral("Reveal"))->click();
+        };
+        auto* sampleSecret = sample.findChild<QLabel*>(QStringLiteral("secret"));
+        navEntry(sample, QStringLiteral("All items"))->click();
+        credentials(sample)->setCurrentRow(0);
+        revealSample();
+        if (!sampleSecret->text().startsWith(QStringLiteral("sample-value-"))) {
+            qFatal("Sample reveal did not show the value");
+        }
+        credentials(sample)->setCurrentRow(1);
+        if (sampleSecret->text().startsWith(QStringLiteral("sample-value-"))) {
+            qFatal("Changing the list selection left the value revealed");
+        }
+        revealSample();
+        navEntry(sample, QStringLiteral("API keys"))->click();
+        if (sampleSecret->text().startsWith(QStringLiteral("sample-value-"))) {
+            qFatal("Changing the sidebar entry left the value revealed");
+        }
+        revealSample();
+        navEntry(sample, QStringLiteral("Security audit"))->click();
+        if (sampleSecret->text().startsWith(QStringLiteral("sample-value-"))) {
+            qFatal("Changing the page left the value revealed");
+        }
     }
     {
         ProjectVault::ProjectVaultWidget window(path);
@@ -192,14 +357,17 @@ int main(int argc, char** argv)
         passwordField(window, QStringLiteral("Catalog master password"))->setText(password);
         passwordField(window, QStringLiteral("Confirm master password"))->setText(password);
         button(window, QStringLiteral("Create encrypted catalog"))->click();
-        if (!credentials(window)->isVisible() || credentials(window)->rowCount() != 0) {
+        if (!credentials(window)->isVisible() || credentials(window)->count() != 0) {
             qFatal("A new catalog should open empty");
+        }
+        if (!pane(window, QStringLiteral("emptyState"))->isVisible()) {
+            qFatal("Inspector should show the empty state with nothing selected");
         }
         QTimer::singleShot(0, [] {
             fillMetadata(QStringLiteral("Synthetic catalog record"), 0, QStringLiteral("QA sandbox"), 1);
         });
-        button(window, QStringLiteral("Add credential"))->click();
-        if (credentials(window)->rowCount() != 1) {
+        button(window, QStringLiteral("New secret"))->click();
+        if (credentials(window)->count() != 1) {
             qFatal("Saved record did not appear");
         }
         button(window, QStringLiteral("Import file"));
@@ -227,7 +395,7 @@ int main(int argc, char** argv)
         button(window, QStringLiteral("Store value"))->click();
         button(window, QStringLiteral("Reveal"));
         button(window, QStringLiteral("Lock vault"))->click();
-        if (credentials(window)->isVisible() || credentials(window)->rowCount() != 0) {
+        if (credentials(window)->isVisible() || credentials(window)->count() != 0) {
             qFatal("Lock did not purge catalog rows");
         }
     }
@@ -243,8 +411,7 @@ int main(int argc, char** argv)
     passwordInput->setText(password);
     button(reopened, QStringLiteral("Unlock catalog"))->click();
     auto* rows = credentials(reopened);
-    if (!rows->isVisible() || rows->rowCount() != 1
-        || rows->item(0, 0)->text() != QStringLiteral("Synthetic catalog record")) {
+    if (!rows->isVisible() || rows->count() != 1 || rowName(rows, 0) != QStringLiteral("Synthetic catalog record")) {
         qFatal("Saved metadata did not survive closing and reopening Vaultwerk");
     }
     bool settingsSaved = false;
@@ -301,26 +468,34 @@ int main(int argc, char** argv)
         qFatal("Hide left the value visible");
     }
 
-    // Username, custom environment, and the environment filter list.
+    // Username and custom environment: shown in the inspector and the row subtitle, and searchable.
     bool usernameShown = false;
     for (auto* candidate : reopened.findChildren<QLabel*>()) {
         usernameShown = usernameShown || candidate->text().contains(QStringLiteral("Username   synthetic-login@example.test"));
     }
-    QComboBox* environmentFilter = nullptr;
+    if (!usernameShown || !rowSubtitle(rows, 0).contains(QStringLiteral("QA sandbox"))) {
+        qFatal("Username or custom environment missing from the workspace: %s", qPrintable(rowSubtitle(rows, 0)));
+    }
     for (auto* candidate : reopened.findChildren<QComboBox*>()) {
-        if (candidate->accessibleName() == QStringLiteral("Environment")) {
-            environmentFilter = candidate;
+        if (candidate->isVisible()) {
+            qFatal("Service, environment or type filter combo still shown");
         }
     }
-    if (!usernameShown || !environmentFilter || environmentFilter->findText(QStringLiteral("QA sandbox")) < 0
-        || environmentFilter->findText(QStringLiteral("Production")) < 0) {
-        qFatal("Username or custom environment missing from the workspace");
+    auto* search = passwordField(reopened, QStringLiteral("Search catalog metadata"));
+    search->setText(QStringLiteral("qa SANDBOX"));
+    if (rows->count() != 1) {
+        qFatal("Search did not match the environment");
     }
+    search->setText(QStringLiteral("no such environment"));
+    if (rows->count() != 0) {
+        qFatal("Search matched an unrelated record");
+    }
+    search->clear();
 
     // Standard tier: stored in the shared vault and opened with the catalog password.
     const auto storeShared = [&](const QString& name, int typeIndex, const QString& enteredPassword, const QString& value) {
         QTimer::singleShot(0, [&] { fillMetadata(name, typeIndex, {}, -1); });
-        button(reopened, QStringLiteral("Add credential"))->click();
+        button(reopened, QStringLiteral("New secret"))->click();
         QTimer::singleShot(0, [&] {
             auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
             if (!dialog || dialog->findChildren<QLineEdit*>().size() != 1) {
@@ -369,7 +544,7 @@ int main(int argc, char** argv)
     if (otpCode->isVisible() || !otpCode->text().isEmpty()) {
         qFatal("Hide left the one-time code visible");
     }
-    credentials(reopened)->setCurrentCell(0, 0);
+    credentials(reopened)->setCurrentRow(0);
     reveal(credentialPassword);
     auto* idle = reopened.findChild<QTimer*>(QStringLiteral("vaultIdleTimer"));
     if (!idle || !idle->isActive() || !QMetaObject::invokeMethod(idle, "timeout", Qt::DirectConnection)) {

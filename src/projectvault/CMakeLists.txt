@@ -9,10 +9,13 @@ add_library(vaultwerk_ui STATIC
     CloudBackup.cpp
     CloudBackupTransfer.cpp
     DeviceProtection.cpp
+    InspectorPane.cpp
+    ItemListPane.cpp
     Navigation.cpp
     PayloadStore.cpp
     ProjectVaultWidget.cpp
     ProtectedClipboard.cpp
+    Sidebar.cpp
     VaultIcons.cpp
     ../gui/osutils/ScreenLockListener.cpp
     ../gui/osutils/ScreenLockListenerPrivate.cpp

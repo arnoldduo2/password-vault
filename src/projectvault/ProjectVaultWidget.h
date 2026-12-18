@@ -8,34 +8,36 @@
 #include "AccessController.h"
 #include "Authenticator.h"
 #include "CatalogStore.h"
+#include "Navigation.h"
 #include "ProtectedClipboard.h"
 
 #include <QDir>
 #include <QMainWindow>
 #include <QStringList>
+#include <QUuid>
 #include <QVector>
 
 #include <memory>
 #include <optional>
 
-class QButtonGroup;
 class QComboBox;
 class QCloseEvent;
 class QDialog;
 class QLabel;
 class QLineEdit;
-class QProgressBar;
 class QPushButton;
-class QSplitter;
 class QStackedWidget;
 class QTableWidget;
-class QTabWidget;
 class QTimer;
-class QVariantAnimation;
-class QVBoxLayout;
 
 namespace ProjectVault
 {
+class InspectorPane;
+class ItemListPane;
+class Sidebar;
+
+// Controller: owns the catalog, every secret action (reveal, copy, store, approve, mask) and the pages.
+// The Sidebar, ItemListPane and InspectorPane views only show metadata and emit requests.
 class ProjectVaultWidget final : public QMainWindow
 {
 public:
@@ -45,31 +47,21 @@ private:
     void closeEvent(QCloseEvent* event) override;
     void changeEvent(QEvent* event) override;
     bool eventFilter(QObject* object, QEvent* event) override;
-    enum class View
-    {
-        Vault,
-        Services,
-        Audit,
-        Project,
-        App
-    };
 
     QVector<CatalogRecord> sampleRecords() const;
     QWidget* createUnlockPage();
     QWidget* createWorkspace();
-    QWidget* createInspector();
     QWidget* createAudit();
+    QWidget* createPlaceholderPage(const QString& title, const QString& text);
     void updateUnlockPage();
     void openCatalog();
     void enterWorkspace(bool sample);
-    void refreshChoices();
+    void refreshSidebar();
     void refreshAudit();
-    void navigateView(View view, const QString& project = {});
-    void setSidebarCollapsed(bool collapsed, bool animate = true);
-    void setProjectsExpanded(bool expanded);
-    void refreshSidebarIcons();
+    void navigate(const NavSelection& selection);
+    QString titleFor(const NavSelection& selection) const;
+    void refreshList();
     void openSettingsMenu();
-    void refreshCatalog();
     void showSelected();
     void maskSecret(bool clearClipboard = true);
     void revokeClipboard();
@@ -98,14 +90,11 @@ private:
     void editMetadata(bool add);
     void openAuditRecord();
     void lock();
-    void setWideCatalog(bool wide);
     int selectedRecord() const;
     void applyTheme(bool dark, bool persist = true);
     void toggleTheme();
     void animateReveal(QWidget* target, int durationMs = 180);
     void animateShake(QWidget* target);
-    void startCountdown(int durationMs);
-    void stopCountdown();
     void prepareDialog(QDialog& dialog, int minWidth, int maxWidth = 720) const;
     QString promptText(QWidget* parent,
                        const QString& title,
@@ -141,76 +130,33 @@ private:
     ProtectedClipboard m_clipboard;
     QVector<CatalogRecord> m_records;
     QVector<OtpCode> m_otpCodes;
-    View m_view = View::Vault;
-    QString m_project;
-    QString m_app;
+    NavSelection m_selection;
+    // Filter pill on All items; Category::All when no pill narrows the list.
+    Category m_filter = Category::All;
+    QUuid m_selectedId;
     bool m_revealed = false;
     bool m_sample = false;
     bool m_createCatalog = false;
     bool m_runningBackup = false;
     bool m_darkMode = false;
-    bool m_sidebarCollapsed = false;
-    bool m_projectsExpanded = true;
     QStackedWidget* m_pages = nullptr;
     QStackedWidget* m_views = nullptr;
     QWidget* m_unlockCard = nullptr;
     QWidget* m_workspace = nullptr;
-    QWidget* m_rail = nullptr;
-    QLabel* m_railBrand = nullptr;
-    QLabel* m_railLogo = nullptr;
-    QPushButton* m_sidebarToggle = nullptr;
-    QPushButton* m_navVault = nullptr;
-    QPushButton* m_navServices = nullptr;
-    QPushButton* m_navAudit = nullptr;
-    QPushButton* m_projectsHeader = nullptr;
-    QWidget* m_projectsContainer = nullptr;
-    QVBoxLayout* m_projectsLayout = nullptr;
-    QVector<QPushButton*> m_projectButtons;
-    QPushButton* m_settingsButton = nullptr;
-    QPushButton* m_lockButton = nullptr;
-    QWidget* m_inspector = nullptr;
+    QWidget* m_listPage = nullptr;
+    QWidget* m_overviewPage = nullptr;
     QWidget* m_auditPage = nullptr;
-    QWidget* m_filters = nullptr;
-    QLabel* m_title = nullptr;
+    QWidget* m_generatorPage = nullptr;
+    Sidebar* m_sidebar = nullptr;
+    ItemListPane* m_list = nullptr;
+    InspectorPane* m_inspector = nullptr;
     QLabel* m_unlockTitle = nullptr;
     QLabel* m_unlockStatus = nullptr;
-    QLabel* m_workspaceStatus = nullptr;
     QLineEdit* m_password = nullptr;
     QLineEdit* m_confirm = nullptr;
-    QLineEdit* m_search = nullptr;
-    QComboBox* m_service = nullptr;
-    QComboBox* m_environment = nullptr;
-    QComboBox* m_type = nullptr;
-    QSplitter* m_splitter = nullptr;
-    QTableWidget* m_catalog = nullptr;
     QTableWidget* m_audit = nullptr;
-    QLabel* m_count = nullptr;
-    QPushButton* m_add = nullptr;
-    QPushButton* m_edit = nullptr;
     QPushButton* m_open = nullptr;
-    QPushButton* m_console = nullptr;
     QPushButton* m_unlockThemeToggle = nullptr;
-    QPushButton* m_railThemeToggle = nullptr;
-    QTabWidget* m_tabs = nullptr;
-    QLabel* m_recordTitle = nullptr;
-    QLabel* m_recordSubtitle = nullptr;
-    QLabel* m_envBadge = nullptr;
-    QLabel* m_protectionBadge = nullptr;
-    QLabel* m_metadata = nullptr;
-    QLabel* m_secret = nullptr;
-    QLabel* m_otpCode = nullptr;
-    QWidget* m_secretPanel = nullptr;
-    QProgressBar* m_countdownBar = nullptr;
-    QVariantAnimation* m_countdownAnim = nullptr;
-    QLabel* m_status = nullptr;
-    QLabel* m_rotation = nullptr;
-    QLabel* m_notes = nullptr;
-    QPushButton* m_reveal = nullptr;
-    QPushButton* m_copy = nullptr;
-    QPushButton* m_storePayload = nullptr;
-    QPushButton* m_import = nullptr;
-    QPushButton* m_export = nullptr;
-    QPushButton* m_delete = nullptr;
     QTimer* m_expiry = nullptr;
     QTimer* m_idle = nullptr;
     QTimer* m_clipExpiry = nullptr;

@@ -152,6 +152,7 @@ int main()
         require(itemsFor(records, all, QStringLiteral("atlas")) == QVector<int>{0}, "project tag");
         require(itemsFor(records, all, QStringLiteral("TERRAFORM")) == QVector<int>{0}, "app tag");
         require(itemsFor(records, all, QStringLiteral("env file")) == QVector<int>{1}, "type");
+        require(itemsFor(records, all, QStringLiteral("staging")) == QVector<int>{0}, "environment");
         require(itemsFor(records, all, QStringLiteral("hunter2")).isEmpty(), "notes never searched");
         require(itemsFor(records, all, QStringLiteral("  ")).size() == 2, "blank query matches all");
         require(itemsFor(records, select(Category::EnvBundles), QStringLiteral("deploy")).isEmpty(),
@@ -159,6 +160,45 @@ int main()
         require(itemsFor(records, select(Category::App, QStringLiteral("terraform")), QStringLiteral("deploy"))
                     == QVector<int>{0},
                 "query within an app");
+    }
+
+    // Invariant: every sidebar count equals the size of the list its entry shows.
+    {
+        auto tagged = account(QStringLiteral("Tagged account"), QStringLiteral("a@example.test"));
+        tagged.projects = {QStringLiteral("Web")};
+        tagged.apps = {QStringLiteral("Docker")};
+        auto dupes = secret(QStringLiteral("Case dupes"), QStringLiteral("API key"), {QStringLiteral("web"), QStringLiteral("WEB")},
+                            {QStringLiteral("docker"), QStringLiteral("Docker")});
+        const QVector<CatalogRecord> records{
+            tagged,
+            dupes,
+            account(QStringLiteral("Plain account"), QStringLiteral("b@example.test")),
+            secret(QStringLiteral("Legacy password"), QStringLiteral("Password"), {QStringLiteral("Web")}),
+            secret(QStringLiteral("Token"), QStringLiteral("OAuth token"), {}, {QStringLiteral("OpenCode")}),
+            secret(QStringLiteral("Deploy"), QStringLiteral("SSH private key"), {QStringLiteral("Ops")}),
+            secret(QStringLiteral("Cert"), QStringLiteral("Certificate"), {QStringLiteral("Ops")}, {QStringLiteral("Nginx")}),
+            secret(QStringLiteral("Config"), QStringLiteral("Config (JSON)"), {QStringLiteral("Web")}),
+            secret(QStringLiteral(".env"), QStringLiteral("Env file"), {}, {QStringLiteral("Docker")}),
+            secret(QStringLiteral("Codes"), QStringLiteral("Recovery codes"), {QStringLiteral("Ops")}),
+            secret(QStringLiteral("Seed"), QStringLiteral("OTP seed"), {QStringLiteral("Web")}),
+            secret(QStringLiteral("Note"), QStringLiteral("Secure note"), {QStringLiteral("Ops")}),
+            secret(QStringLiteral("Unknown type"), QStringLiteral("Something else"), {QStringLiteral("Misc")}),
+            secret(QStringLiteral("Same name"), QStringLiteral("API key"), {QStringLiteral("Vaultwerk")}),
+            secret(QStringLiteral("Same name app"), QStringLiteral("API key"), {}, {QStringLiteral("Vaultwerk")})};
+        const auto counts = countRecords(records);
+        for (auto category : {Category::All, Category::Logins, Category::ApiKeys, Category::SshCerts, Category::EnvBundles,
+                              Category::RecoveryCodes, Category::Notes}) {
+            require(counts.categories.value(category) == itemsFor(records, select(category), {}).size(),
+                    "category count equals list size");
+        }
+        for (auto it = counts.projects.cbegin(); it != counts.projects.cend(); ++it) {
+            require(it.value() == itemsFor(records, select(Category::Project, it.key()), {}).size(),
+                    "project count equals list size");
+        }
+        for (auto it = counts.apps.cbegin(); it != counts.apps.cend(); ++it) {
+            require(it.value() == itemsFor(records, select(Category::App, it.key()), {}).size(), "app count equals list size");
+        }
+        require(counts.projects.size() == 4 && counts.apps.size() == 4, "every tag has an entry");
     }
     return 0;
 }

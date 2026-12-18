@@ -15,15 +15,14 @@ QWidget#unlockPage {
     background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #F1F6F4, stop:1 #E6EFEA);
 }
 
-QWidget#rail {
+QWidget#sidebar {
     background-color: #F1F4F3;
-    border-right: 1px solid #9EB0AC;
+    border-right: 1px solid #BDC9C6;
 }
 
 QWidget#inspector {
     background-color: #FFFFFF;
-    border: 1px solid #9EB0AC;
-    border-radius: 10px;
+    border: none;
 }
 
 QWidget#unlockCard {
@@ -316,9 +315,10 @@ QPushButton#navFooter {
     background-color: transparent;
     color: #3E4947;
     border: 1px solid transparent;
-    border-radius: 7px;
+    border-radius: 6px;
     padding: 8px 10px;
     text-align: left;
+    font-size: 10pt;
     font-weight: 500;
 }
 
@@ -331,7 +331,6 @@ QPushButton#navFooter:hover {
 QPushButton#navItem:checked {
     background-color: #D9E5E2;
     color: #005C55;
-    border-left: 3px solid #005C55;
     font-weight: 600;
 }
 
@@ -514,4 +513,223 @@ QScrollBar::handle:vertical:hover {
 QScrollBar::add-line:vertical,
 QScrollBar::sub-line:vertical {
     height: 0px;
+}
+
+/* ---- Three-pane shell (Stitch "Main Vault & Secrets") ---- */
+
+QWidget#sidebarBrand,
+QWidget#sidebarContent,
+QWidget#sidebarTags,
+QWidget#filterPills,
+QWidget#inspectorContent,
+QStackedWidget#inspectorStack,
+QWidget#listPage {
+    background: transparent;
+}
+
+QScrollArea#sidebarScroll,
+QScrollArea#sidebarScroll QWidget#qt_scrollarea_viewport {
+    background: transparent;
+    border: none;
+}
+
+QLabel#brandName {
+    color: #181C1C;
+    font-family: "Space Grotesk", "Segoe UI", sans-serif;
+    font-size: 12pt;
+    font-weight: 600;
+}
+
+QLabel#brandVersion {
+    color: #3E4947;
+    font-family: "Geist Mono", "Cascadia Mono", Consolas, monospace;
+    font-size: 9pt;
+}
+
+QLabel#navSectionLabel {
+    color: #3E4947;
+    font-size: 9pt;
+    font-weight: 500;
+    padding: 4px 10px;
+}
+
+QLabel#navCount,
+QLabel#navSectionCount {
+    color: #3E4947;
+    font-family: "Geist Mono", "Cascadia Mono", Consolas, monospace;
+    font-size: 9pt;
+}
+
+QLabel#navBadge {
+    background-color: #FEF3C7;
+    color: #78350F;
+    border-radius: 8px;
+    padding: 0px 7px;
+    font-family: "Geist Mono", "Cascadia Mono", Consolas, monospace;
+    font-size: 8.5pt;
+    font-weight: 600;
+}
+
+QWidget#sidebarFooter {
+    background-color: #F1F4F3;
+    border-top: 1px solid #BDC9C6;
+}
+
+QLabel#avatar {
+    background-color: #D9E5E2;
+    border-radius: 14px;
+}
+
+QLabel#vaultLabel {
+    color: #181C1C;
+    font-weight: 500;
+}
+
+QPushButton#lockButton {
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 0px;
+    min-height: 24px;
+}
+
+QPushButton#lockButton:hover {
+    background-color: #EBEFED;
+    border-color: #BDC9C6;
+}
+
+QWidget#itemList {
+    background-color: #F7FAF8;
+    border-right: 1px solid #BDC9C6;
+}
+
+QWidget#listHeader {
+    background-color: #F7FAF8;
+    border-bottom: 1px solid #BDC9C6;
+}
+
+QLabel#listTitle {
+    color: #181C1C;
+    font-family: "Space Grotesk", "Segoe UI", sans-serif;
+    font-size: 15pt;
+    font-weight: 600;
+}
+
+QPushButton#newSecret {
+    color: #FFFFFF;
+    background-color: #005C55;
+    border: 1px solid #005C55;
+    border-radius: 6px;
+    padding: 6px 12px;
+    min-height: 16px;
+    font-size: 9pt;
+    font-weight: 500;
+}
+
+QPushButton#newSecret:hover {
+    background-color: #0F766E;
+    border-color: #0F766E;
+}
+
+QLineEdit#listSearch {
+    background-color: #FFFFFF;
+    border: 1px solid #BDC9C6;
+    border-radius: 6px;
+    padding: 6px 8px;
+}
+
+QLineEdit#listSearch:focus {
+    border: 1.5px solid #005C55;
+}
+
+QLabel#kbdChip {
+    background-color: #EBEFED;
+    color: #3E4947;
+    border: 1px solid #BDC9C6;
+    border-radius: 4px;
+    padding: 1px 6px;
+    font-family: "Geist Mono", "Cascadia Mono", Consolas, monospace;
+    font-size: 8pt;
+}
+
+QPushButton#filterPill {
+    background-color: #EBEFED;
+    color: #3E4947;
+    border: none;
+    border-radius: 12px;
+    padding: 4px 12px;
+    min-height: 16px;
+    font-size: 9pt;
+    font-weight: 500;
+}
+
+QPushButton#filterPill:hover {
+    background-color: #E5E9E7;
+    color: #181C1C;
+}
+
+QPushButton#filterPill:checked {
+    background-color: #005C55;
+    color: #FFFFFF;
+}
+
+QListWidget#itemRows {
+    background-color: #F7FAF8;
+    border: none;
+    padding: 8px;
+}
+
+QListWidget#itemRows::item,
+QListWidget#itemRows::item:selected {
+    background: transparent;
+    border: none;
+    padding: 0px;
+    margin: 0px;
+}
+
+QListWidget#itemRows::item:hover {
+    background-color: #EBEFED;
+    border-radius: 6px;
+}
+
+QFrame#itemRow {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+}
+
+QFrame#itemRow[selected="true"] {
+    background-color: #D9E5E2;
+    border: 1px solid #BDC9C6;
+}
+
+QLabel#itemIcon {
+    background-color: #EBEFED;
+    border-radius: 6px;
+}
+
+QFrame#itemRow[selected="true"] QLabel#itemIcon {
+    background-color: #005C55;
+}
+
+QLabel#itemName {
+    color: #181C1C;
+    font-size: 10.5pt;
+    font-weight: 500;
+}
+
+QLabel#itemSubtitle {
+    color: #3E4947;
+    font-family: "Geist Mono", "Cascadia Mono", Consolas, monospace;
+    font-size: 9pt;
+}
+
+QLabel#emptyState {
+    color: #3E4947;
+    font-size: 11pt;
+}
+
+QWidget#auditPage,
+QWidget#pagePlaceholder {
+    background-color: #F7FAF8;
 }

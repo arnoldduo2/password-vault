@@ -45,7 +45,7 @@ struct NavSelection
 // True when the record is listed under the selected category, project or app.
 bool inSelection(const CatalogRecord& record, const NavSelection& selection);
 // Indexes of the records in the selection that match the query (empty query matches all).
-// The query searches name, username, service, variable, project/app tags and type; never notes.
+// The query searches name, username, service, variable, environment, project/app tags and type; never notes.
 QVector<int> itemsFor(const QVector<CatalogRecord>& records, const NavSelection& selection, const QString& query);
 
 struct NavCounts
