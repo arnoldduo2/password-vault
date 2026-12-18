@@ -18,7 +18,9 @@ enum class SecretAction
     Copy,
     Edit,
     Export,
-    Delete
+    Delete,
+    // Security audit "Run audit": one approval covers comparing every Standard account password.
+    Audit
 };
 
 // Owned by the UI thread. Call consume only from the trusted unlock result handler.

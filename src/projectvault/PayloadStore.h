@@ -80,6 +80,14 @@ std::optional<bool> sharedEntryIsFile(const QDir& directory,
                                       const SharedVaultReference& vault,
                                       const QUuid& entryId,
                                       const QSharedPointer<const CompositeKey>& key);
+// Security audit, the one approved bulk read: opens the live generation once and returns the groups (two or more)
+// of record ids whose text values are equal. Each value is reduced to HMAC-SHA-256 under a fresh random per-run
+// key; every plaintext copy this function makes, every MAC and the key are overwritten before it returns, and only
+// record ids leave it. File entries and missing entries are skipped. nullopt when the vault cannot be opened.
+[[nodiscard]] std::optional<QVector<QVector<QUuid>>> sharedReuseGroups(const QDir& directory,
+                                                                      const SharedVaultReference& vault,
+                                                                      const QVector<QUuid>& recordIds,
+                                                                      const QSharedPointer<const CompositeKey>& key);
 // vault may be empty (no generation yet) only when creating the first entry.
 std::optional<SharedVaultReference> stageSharedPassword(const QDir& directory,
                                                         const SharedVaultReference& vault,

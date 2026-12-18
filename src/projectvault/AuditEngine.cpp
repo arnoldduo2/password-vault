@@ -4,6 +4,7 @@
 
 #include "AuditEngine.h"
 
+#include <QHash>
 #include <QSet>
 #include <QString>
 
@@ -70,19 +71,33 @@ QVector<Finding> auditRecords(const QVector<CatalogRecord>& records, const QDate
         }
     }
 
-    // A record reused across several groups still gets a single Reused finding.
-    QSet<QUuid> reported;
+    // A record reused across several groups still gets a single Reused finding, naming every other record once.
+    QVector<QUuid> order;
+    QHash<QUuid, QVector<QUuid>> others;
     for (const QVector<QUuid>& group : reusedGroups) {
-        const QSet<QUuid> unique(group.cbegin(), group.cend());
+        QVector<QUuid> unique;
+        for (const QUuid& id : group) {
+            if (!id.isNull() && !unique.contains(id)) {
+                unique.append(id);
+            }
+        }
         if (unique.size() < 2) {
             continue;
         }
-        for (const QUuid& id : group) {
-            if (!reported.contains(id)) {
-                reported.insert(id);
-                findings.append({id, FindingKind::Reused, 0});
+        for (const QUuid& id : unique) {
+            if (!others.contains(id)) {
+                order.append(id);
+            }
+            auto& names = others[id];
+            for (const QUuid& other : unique) {
+                if (other != id && !names.contains(other)) {
+                    names.append(other);
+                }
             }
         }
+    }
+    for (const QUuid& id : order) {
+        findings.append({id, FindingKind::Reused, 0, others.value(id)});
     }
 
     return findings;

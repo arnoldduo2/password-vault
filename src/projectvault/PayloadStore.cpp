@@ -12,15 +12,19 @@
 #include "format/KeePass2.h"
 #include "format/KeePass2Reader.h"
 #include "format/KeePass2Writer.h"
+#include "crypto/Random.h"
 #include "keys/CompositeKey.h"
 
 #include <QDir>
 #include <QBuffer>
 #include <QCryptographicHash>
 #include <QFileInfo>
+#include <QMessageAuthenticationCode>
 #include <QSaveFile>
 
 #include <algorithm>
+#include <utility>
+#include <vector>
 
 namespace ProjectVault
 {
@@ -409,6 +413,59 @@ std::optional<bool> sharedEntryIsFile(const QDir& directory,
     Database db;
     const auto* entry = sharedEntry(db, directory, vault, entryId, key);
     return entry ? std::optional<bool>(entry->attachments()->hasKey(AttachmentName)) : std::nullopt;
+}
+
+std::optional<QVector<QVector<QUuid>>> sharedReuseGroups(const QDir& directory,
+                                                       const SharedVaultReference& vault,
+                                                       const QVector<QUuid>& recordIds,
+                                                       const QSharedPointer<const CompositeKey>& key)
+{
+    if (recordIds.isEmpty()) {
+        return QVector<QVector<QUuid>>{};
+    }
+    Database db;
+    if (!loadShared(db, directory, vault, key)) {
+        return std::nullopt;
+    }
+    // A CSPRNG key per run: the MACs cannot be compared with any other run or precomputed for guessing.
+    QByteArray salt = randomGen()->randomArray(32);
+    std::vector<std::pair<QByteArray, QUuid>> macs;
+    macs.reserve(static_cast<std::size_t>(recordIds.size()));
+    for (const auto& recordId : recordIds) {
+        const auto* entry = db.rootGroup()->findEntryByUuid(payloadForRecord(recordId).entryId);
+        if (!entry || entry->attachments()->hasKey(AttachmentName)) {
+            continue;
+        }
+        // password() shares the entry's buffer (released with the database); only our UTF-8 copy is ours to wipe.
+        QByteArray plain = entry->password().toUtf8();
+        if (!plain.isEmpty()) {
+            QMessageAuthenticationCode mac(QCryptographicHash::Sha256, salt);
+            mac.addData(plain);
+            macs.emplace_back(mac.result(), recordId);
+        }
+        plain.fill('\0');
+    }
+    salt.fill('\0');
+    std::sort(macs.begin(), macs.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    QVector<QVector<QUuid>> groups;
+    for (std::size_t i = 0; i < macs.size();) {
+        std::size_t end = i + 1;
+        while (end < macs.size() && macs[end].first == macs[i].first) {
+            ++end;
+        }
+        if (end - i > 1) {
+            QVector<QUuid> group;
+            for (std::size_t j = i; j < end; ++j) {
+                group.append(macs[j].second);
+            }
+            groups.append(group);
+        }
+        i = end;
+    }
+    for (auto& item : macs) {
+        item.first.fill('\0');
+    }
+    return groups;
 }
 
 std::optional<SharedVaultReference> stageSharedPassword(const QDir& directory,

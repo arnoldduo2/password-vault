@@ -166,6 +166,20 @@ int main()
         const auto findings = auditRecords({first, second}, Today, groups);
         require(countKind(findings, FindingKind::Reused) == 2, "reused group of 2 yields 2 findings");
         require(findings.size() == 2 && findings[0].days == 0 && findings[1].days == 0, "reused days 0");
+        require(findings[0].others == QVector<QUuid>{second.id} && findings[1].others == QVector<QUuid>{first.id},
+                "a Reused finding names the other records of its group");
+    }
+
+    // A group of one (or a duplicated id) is not reuse; a record in two groups gets one finding naming both others.
+    {
+        const CatalogRecord a = secret(QStringLiteral("a"), 0, QString());
+        const CatalogRecord b = secret(QStringLiteral("b"), 0, QString());
+        const CatalogRecord c = secret(QStringLiteral("c"), 0, QString());
+        require(auditRecords({a}, Today, {{a.id}, {a.id, a.id}}).isEmpty(), "single-member group is not reuse");
+        const auto findings = auditRecords({a, b, c}, Today, {{a.id, b.id}, {a.id, c.id}});
+        require(countKind(findings, FindingKind::Reused) == 3, "three records reused");
+        require(findings[0].record == a.id && findings[0].others == QVector<QUuid>({b.id, c.id}),
+                "record in two groups names every other record once");
     }
 
     // Health score: 3 of 4 records without any finding = 75.

@@ -13,6 +13,7 @@
 
 #include <QDir>
 #include <QFile>
+#include <QSet>
 #include <QTemporaryDir>
 #include <QTest>
 
@@ -24,6 +25,7 @@ private slots:
     void initTestCase();
     void readsOnlyTheExpectedVaultAndEntry();
     void sharedVaultChecksDigestAndGeneration();
+    void reuseGroupsHoldOnlyRecordIds();
 };
 
 void TestPayloadStore::initTestCase()
@@ -104,6 +106,45 @@ void TestPayloadStore::sharedVaultChecksDigestAndGeneration()
     ProjectVault::removeStaleSharedVaults(directory, staged->generation);
     QVERIFY(!QFile::exists(ProjectVault::sharedVaultPath(directory, swapped.generation)));
     QVERIFY(QFile::exists(ProjectVault::sharedVaultPath(directory, staged->generation)));
+}
+
+void TestPayloadStore::reuseGroupsHoldOnlyRecordIds()
+{
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const QDir directory(temporary.path());
+    auto key = QSharedPointer<CompositeKey>::create();
+    key->addKey(QSharedPointer<PasswordKey>::create(QStringLiteral("synthetic-catalog-passphrase")));
+    auto wrongKey = QSharedPointer<CompositeKey>::create();
+    wrongKey->addKey(QSharedPointer<PasswordKey>::create(QStringLiteral("synthetic-wrong-passphrase")));
+
+    // a and b share a value, c differs, d is a file, e has no entry.
+    const auto a = QUuid::createUuid();
+    const auto b = QUuid::createUuid();
+    const auto c = QUuid::createUuid();
+    const auto d = QUuid::createUuid();
+    const auto e = QUuid::createUuid();
+    auto vault = ProjectVault::stageSharedPassword(directory, {}, ProjectVault::payloadForRecord(a).entryId, key,
+                                                   QStringLiteral("synthetic-same"), false);
+    QVERIFY(vault.has_value());
+    vault = ProjectVault::stageSharedPassword(directory, *vault, ProjectVault::payloadForRecord(b).entryId, key,
+                                              QStringLiteral("synthetic-same"), false);
+    QVERIFY(vault.has_value());
+    vault = ProjectVault::stageSharedPassword(directory, *vault, ProjectVault::payloadForRecord(c).entryId, key,
+                                              QStringLiteral("synthetic-other"), false);
+    QVERIFY(vault.has_value());
+    vault = ProjectVault::stageSharedFile(directory, *vault, ProjectVault::payloadForRecord(d).entryId, key,
+                                          QByteArrayLiteral("synthetic-same"), false);
+    QVERIFY(vault.has_value());
+
+    const auto groups = ProjectVault::sharedReuseGroups(directory, *vault, {a, b, c, d, e}, key);
+    QVERIFY(groups.has_value());
+    QCOMPARE(groups->size(), 1);
+    QCOMPARE(QSet<QUuid>(groups->first().cbegin(), groups->first().cend()), (QSet<QUuid>{a, b}));
+    // Two runs on the same data agree; a wrong key reads nothing; no ids means no vault access at all.
+    QCOMPARE(ProjectVault::sharedReuseGroups(directory, *vault, {c, a, b}, key)->size(), 1);
+    QVERIFY(!ProjectVault::sharedReuseGroups(directory, *vault, {a, b}, wrongKey).has_value());
+    QVERIFY(ProjectVault::sharedReuseGroups(directory, {}, {}, wrongKey)->isEmpty());
 }
 
 QTEST_GUILESS_MAIN(TestPayloadStore)
