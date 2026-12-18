@@ -53,15 +53,23 @@ QWidget* optionRow(const QString& text, QWidget* control)
     return row;
 }
 
-// Size of the character pool for the chosen classes (matches PasswordGenerator's groups).
-int poolSize(bool lower, bool upper, bool numbers, bool symbols, bool lookAlike)
+// Sizes of the enabled character groups, matching PasswordGenerator's groups (symbols are six groups).
+QVector<int> groupSizes(bool lower, bool upper, bool numbers, bool symbols, bool lookAlike)
 {
-    int size = 0;
-    size += lower ? (lookAlike ? 25 : 26) : 0;
-    size += upper ? (lookAlike ? 22 : 26) : 0;
-    size += numbers ? (lookAlike ? 6 : 10) : 0;
-    size += symbols ? (lookAlike ? 31 : 32) : 0;
-    return size;
+    QVector<int> sizes;
+    if (lower) {
+        sizes.append(lookAlike ? 25 : 26);
+    }
+    if (upper) {
+        sizes.append(lookAlike ? 22 : 26);
+    }
+    if (numbers) {
+        sizes.append(lookAlike ? 6 : 10);
+    }
+    if (symbols) {
+        sizes.append({6, 4, 2, lookAlike ? 4 : 5, 7, 8});
+    }
+    return sizes;
 }
 
 void repolish(QWidget* widget)
@@ -123,7 +131,8 @@ GeneratorPage::GeneratorPage(QWidget* parent)
     m_output->setAccessibleName(tr("Generated value"));
     m_output->setTextFormat(Qt::PlainText);
     m_output->setWordWrap(true);
-    m_output->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    // No selection, Ctrl+C or context menu: the value leaves only through the protected Copy button.
+    m_output->setTextInteractionFlags(Qt::NoTextInteraction);
     m_output->setMinimumHeight(48);
     outputLayout->addWidget(m_output);
     m_strength = plainLabel({}, QStringLiteral("generatorStrength"));
@@ -159,6 +168,7 @@ GeneratorPage::GeneratorPage(QWidget* parent)
     m_length->setObjectName(QStringLiteral("generatorLength"));
     m_length->setAccessibleName(tr("Length"));
     m_length->setRange(8, 128);
+    // The minimum follows the enabled classes (see updateMinimum).
     m_length->setValue(32);
     passwordLayout->addWidget(optionRow(tr("Length"), m_length));
     m_lower = option(tr("Lowercase"), QStringLiteral("generatorLower"), true);
@@ -210,10 +220,14 @@ GeneratorPage::GeneratorPage(QWidget* parent)
     connect(m_words, &QSpinBox::valueChanged, this, &GeneratorPage::regenerate);
     connect(m_separator, &QComboBox::currentIndexChanged, this, &GeneratorPage::regenerate);
     connect(m_capitalise, &QCheckBox::toggled, this, &GeneratorPage::regenerate);
-    connect(m_lookAlike, &QCheckBox::toggled, this, &GeneratorPage::regenerate);
+    connect(m_lookAlike, &QCheckBox::toggled, this, [this] {
+        updateMinimum();
+        this->regenerate();
+    });
     for (auto* box : {m_lower, m_upper, m_numbers, m_symbols}) {
         connect(box, &QCheckBox::toggled, this, [this, box] { ensureOneClass(box); });
     }
+    updateMinimum();
     // Nothing is generated until the page is opened.
     clear();
 }
@@ -238,41 +252,65 @@ void GeneratorPage::ensureOneClass(QCheckBox* changed)
         changed->setChecked(true);
         return;
     }
+    updateMinimum();
     regenerate();
+}
+
+// The shortest password that still holds a character from every enabled group; the current length is raised to it.
+void GeneratorPage::updateMinimum()
+{
+    auto generator = configuredGenerator(128);
+    m_length->setMinimum(qMax(8, generator.getMinLength()));
+}
+
+PasswordGenerator GeneratorPage::configuredGenerator(int length) const
+{
+    PasswordGenerator generator;
+    generator.setLength(length);
+    PasswordGenerator::CharClasses classes;
+    if (m_lower->isChecked()) {
+        classes |= PasswordGenerator::LowerLetters;
+    }
+    if (m_upper->isChecked()) {
+        classes |= PasswordGenerator::UpperLetters;
+    }
+    if (m_numbers->isChecked()) {
+        classes |= PasswordGenerator::Numbers;
+    }
+    if (m_symbols->isChecked()) {
+        classes |= PasswordGenerator::SpecialCharacters;
+    }
+    generator.setCharClasses(classes);
+    PasswordGenerator::GeneratorFlags flags = PasswordGenerator::CharFromEveryGroup;
+    if (m_lookAlike->isChecked()) {
+        flags |= PasswordGenerator::ExcludeLookAlike;
+    }
+    generator.setFlags(flags);
+    return generator;
 }
 
 void GeneratorPage::regenerate()
 {
     setStatus({});
     if (m_mode == Mode::Password) {
-        PasswordGenerator generator;
-        generator.setLength(m_length->value());
-        PasswordGenerator::CharClasses classes;
-        if (m_lower->isChecked()) {
-            classes |= PasswordGenerator::LowerLetters;
-        }
-        if (m_upper->isChecked()) {
-            classes |= PasswordGenerator::UpperLetters;
-        }
-        if (m_numbers->isChecked()) {
-            classes |= PasswordGenerator::Numbers;
-        }
-        if (m_symbols->isChecked()) {
-            classes |= PasswordGenerator::SpecialCharacters;
-        }
-        generator.setCharClasses(classes);
-        PasswordGenerator::GeneratorFlags flags = PasswordGenerator::CharFromEveryGroup;
-        if (m_lookAlike->isChecked()) {
-            flags |= PasswordGenerator::ExcludeLookAlike;
-        }
-        generator.setFlags(flags);
+        const auto generator = configuredGenerator(m_length->value());
         if (!generator.isValid()) {
             showValue({}, 0);
+            setStatus(tr("These options cannot produce a value."));
             return;
         }
-        const auto pool = poolSize(m_lower->isChecked(), m_upper->isChecked(), m_numbers->isChecked(),
-                                   m_symbols->isChecked(), m_lookAlike->isChecked());
-        showValue(generator.generatePassword(), m_length->value() * std::log2(double(pool)));
+        // Conservative lower bound: every enabled group contributes one character from its own set, the rest are
+        // free picks from the whole pool.
+        const auto sizes = groupSizes(m_lower->isChecked(), m_upper->isChecked(), m_numbers->isChecked(),
+                                      m_symbols->isChecked(), m_lookAlike->isChecked());
+        int pool = 0;
+        double bits = 0;
+        for (const int size : sizes) {
+            pool += size;
+            bits += std::log2(double(size));
+        }
+        bits += (m_length->value() - sizes.size()) * std::log2(double(pool));
+        showValue(generator.generatePassword(), bits);
         return;
     }
     m_phrase.setWordCount(m_words->value());

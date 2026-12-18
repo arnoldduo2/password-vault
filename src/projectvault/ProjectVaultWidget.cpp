@@ -1851,7 +1851,7 @@ void ProjectVaultWidget::copyGenerated(const QString& value)
     if (copied) {
         m_clipExpiry->start(20000);
     }
-    m_generatorPage->setStatus(copied ? tr("Copied for 20 seconds.") : tr("Could not copy the generated value."));
+    m_generatorPage->setStatus(copied ? tr("Copied - clears in 20 s or when you leave this page") : tr("Could not copy the generated value."));
 #else
     Q_UNUSED(value)
 #endif

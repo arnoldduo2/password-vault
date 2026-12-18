@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-only
  */
 
+#include "core/PassphraseGenerator.h"
 #include "projectvault/AuditEngine.h"
 #include "projectvault/AuditPage.h"
 #include "projectvault/GeneratorPage.h"
@@ -44,6 +45,7 @@
 #include <QSpinBox>
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 
 namespace ProjectVault
@@ -1446,9 +1448,18 @@ void testGeneratorPage()
         qFatal("Default generated password is not 32 characters");
     }
     auto* length = page.findChild<QSpinBox*>(QStringLiteral("generatorLength"));
-    if (!length || length->value() != 32 || length->minimum() != 8 || length->maximum() != 128) {
+    // Lowercase, uppercase, numbers and the six symbol groups need nine characters to hold one of each.
+    if (!length || length->value() != 32 || length->minimum() != 9 || length->maximum() != 128) {
         qFatal("Generator length control is wrong");
     }
+    if (page.findChild<QLabel*>(QStringLiteral("generatorOutput"))->textInteractionFlags() != Qt::NoTextInteraction) {
+        qFatal("The generated value can be selected or copied outside the Copy button");
+    }
+    length->setValue(length->minimum());
+    if (generatorOutput(page).size() != 9 || page.value().size() != 9) {
+        qFatal("The minimum length did not produce a value of exactly that length");
+    }
+    length->setValue(32);
     const auto bitsAt32 = generatorStrength(page);
     length->setValue(48);
     if (generatorOutput(page).size() != 48) {
@@ -1457,9 +1468,14 @@ void testGeneratorPage()
     if (generatorStrength(page) == bitsAt32 || !generatorStrength(page).contains(QStringLiteral("bits"))) {
         qFatal("Entropy text did not follow the length: %s", qPrintable(generatorStrength(page)));
     }
-    // 62 + 32 symbols = 94 characters: 48 * log2(94) = 315 bits.
-    if (!generatorStrength(page).contains(QStringLiteral("~315 bits"))) {
-        qFatal("Unexpected entropy text: %s", qPrintable(generatorStrength(page)));
+    // Lower bound: one character from each of the nine groups, the other 39 from the 94-character pool.
+    {
+        const double expected = 39 * std::log2(94.0) + std::log2(26.0) * 2 + std::log2(10.0) + std::log2(6.0)
+                                + std::log2(4.0) + 1 + std::log2(5.0) + std::log2(7.0) + 3;
+        if (!generatorStrength(page).contains(QStringLiteral("~%1 bits").arg(qRound(expected)))
+            || expected >= 48 * std::log2(94.0)) {
+            qFatal("Unexpected entropy text: %s", qPrintable(generatorStrength(page)));
+        }
     }
 
     // At least one class stays on: switching off the last one switches it back on.
@@ -1471,6 +1487,10 @@ void testGeneratorPage()
     if (!symbols->isChecked()) {
         qFatal("The last character class could be switched off");
     }
+    // Symbols alone are six groups: the floor of eight still applies, the generator needs only six.
+    if (length->minimum() != 8) {
+        qFatal("Minimum length did not follow the enabled classes");
+    }
     const auto symbolsOnly = generatorOutput(page);
     for (const auto ch : symbolsOnly) {
         if (ch.isLetterOrNumber()) {
@@ -1480,6 +1500,9 @@ void testGeneratorPage()
     generatorBox(page, "generatorLower")->setChecked(true);
     generatorBox(page, "generatorUpper")->setChecked(true);
     generatorBox(page, "generatorNumbers")->setChecked(true);
+    if (length->minimum() != 9) {
+        qFatal("Minimum length did not rise with the enabled classes");
+    }
     generatorBox(page, "generatorLookAlike")->setChecked(true);
     for (int i = 0; i < 20; ++i) {
         page.regenerate();
@@ -1505,8 +1528,9 @@ void testGeneratorPage()
     if (generatorOutput(page).split(QLatin1Char(' ')).size() != 9) {
         qFatal("Changing the word count did not change the passphrase");
     }
-    // 9 words from a 7776-word list: about 116 bits.
-    if (!generatorStrength(page).contains(QStringLiteral("~116 bits"))) {
+    // Entropy comes from the real word list size.
+    PassphraseGenerator reference;
+    if (!generatorStrength(page).contains(QStringLiteral("~%1 bits").arg(qRound(reference.estimateEntropy(9))))) {
         qFatal("Unexpected passphrase entropy: %s", qPrintable(generatorStrength(page)));
     }
     generatorBox(page, "generatorCapitalise")->setChecked(true);
@@ -1556,6 +1580,10 @@ void testGeneratorInWindow()
     button(*page, QStringLiteral("Copy"))->click();
     if (published.size() != 1 || published.first() != generatorOutput(*page)) {
         qFatal("Copy did not publish the displayed value");
+    }
+    if (page->findChild<QLabel*>(QStringLiteral("generatorStatus"))->text()
+        != QStringLiteral("Copied - clears in 20 s or when you leave this page")) {
+        qFatal("Copy status text is wrong");
     }
     const auto before = generatorOutput(*page);
     button(*page, QStringLiteral("Regenerate"))->click();

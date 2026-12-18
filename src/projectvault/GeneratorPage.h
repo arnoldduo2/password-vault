@@ -6,6 +6,7 @@
 #define PROJECTVAULT_GENERATORPAGE_H
 
 #include "core/PassphraseGenerator.h"
+#include "core/PasswordGenerator.h"
 
 #include <QString>
 #include <QWidget>
@@ -51,6 +52,8 @@ private:
 
     void setMode(Mode mode);
     void ensureOneClass(QCheckBox* changed);
+    void updateMinimum();
+    PasswordGenerator configuredGenerator(int length) const;
     void showValue(QString generated, double bits);
 
     PassphraseGenerator m_phrase;
