@@ -21,6 +21,7 @@ add_library(vaultwerk_ui STATIC
     ProtectedClipboard.cpp
     RecordDialog.cpp
     Sidebar.cpp
+    VaultFonts.cpp
     VaultIcons.cpp
     ../gui/osutils/ScreenLockListener.cpp
     ../gui/osutils/ScreenLockListenerPrivate.cpp
@@ -37,3 +38,7 @@ qt_add_executable(vaultwerk WIN32 main.cpp vaultwerk.rc)
 target_compile_features(vaultwerk PRIVATE cxx_std_20)
 target_link_libraries(vaultwerk PRIVATE vaultwerk_ui)
 qt_add_resources(vaultwerk_ui "vaultwerk_theme" PREFIX "/vaultwerk" FILES vaultwerk-light.qss vaultwerk-dark.qss vaultwerk.qss vaultwerk-logo.png)
+qt_add_resources(vaultwerk_ui "vaultwerk_fonts" PREFIX "/vaultwerk" FILES
+    fonts/SpaceGrotesk-Regular.ttf fonts/SpaceGrotesk-Medium.ttf fonts/SpaceGrotesk-Bold.ttf
+    fonts/Geist-Regular.ttf fonts/Geist-Medium.ttf fonts/Geist-SemiBold.ttf fonts/Geist-Bold.ttf
+    fonts/GeistMono-Regular.ttf fonts/GeistMono-Medium.ttf fonts/GeistMono-SemiBold.ttf)

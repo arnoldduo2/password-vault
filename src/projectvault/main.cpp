@@ -4,6 +4,7 @@
 
 #include "ProjectVaultWidget.h"
 #include "BackupService.h"
+#include "VaultFonts.h"
 #include "core/Bootstrap.h"
 #include "crypto/Crypto.h"
 
@@ -29,7 +30,9 @@ int main(int argc, char* argv[])
     QApplication app(argc, argv);
     QApplication::setApplicationName(QStringLiteral("Vaultwerk"));
     QApplication::setStyle(QStringLiteral("Fusion"));
-    QApplication::setFont(QFont(QStringLiteral("Segoe UI"), 10));
+    // Bundled fonts register before any stylesheet applies; without them the UI stays on Segoe UI.
+    const bool hasGeist = ProjectVault::loadBundledFonts().contains(QStringLiteral("Geist"));
+    QApplication::setFont(QFont(hasGeist ? QStringLiteral("Geist") : QStringLiteral("Segoe UI"), 10));
 
     if (!Crypto::init()) {
         QMessageBox::critical(nullptr, QObject::tr("Vaultwerk"), QObject::tr("The vault's cryptography could not be initialized."));

@@ -45,6 +45,11 @@ foreach ($name in @('COPYING', 'LICENSE.GPL-2', 'LICENSE.GPL-3', 'LICENSE.LGPL-3
         Copy-Item -LiteralPath $path -Destination $release.FullName
     }
 }
+# The bundled fonts are embedded in vaultwerk.exe; the SIL OFL 1.1 requires their licences to ship too.
+$fontLicences = New-Item -ItemType Directory -Path (Join-Path $release.FullName 'fonts') -Force
+foreach ($name in @('OFL-SpaceGrotesk.txt', 'OFL-Geist.txt', 'README.md')) {
+    Copy-Item -LiteralPath (Join-Path $repository "src/projectvault/fonts/$name") -Destination $fontLicences.FullName
+}
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Install-Vaultwerk.ps1') -Destination $release.FullName
 $docs = New-Item -ItemType Directory -Path (Join-Path $release.FullName 'docs')
 foreach ($name in @('project-vault-release.md', 'project-vault-baseline.md')) {
