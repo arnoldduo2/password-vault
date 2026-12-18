@@ -4,9 +4,12 @@
 
 #include "projectvault/AuditEngine.h"
 #include "projectvault/InspectorPane.h"
+#include "projectvault/PayloadStore.h"
 #include "projectvault/ProjectVaultWidget.h"
 #include "projectvault/RecordDialog.h"
 #include "crypto/Crypto.h"
+#include "keys/CompositeKey.h"
+#include "keys/PasswordKey.h"
 
 #include <QAction>
 #include <QApplication>
@@ -28,6 +31,7 @@
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QSettings>
+#include <QFile>
 #include <QTemporaryDir>
 #include <QTimer>
 
@@ -61,6 +65,20 @@ public:
         }
         widget.m_records = widget.m_store->records();
         widget.showSelected();
+    }
+    // Whether the shared (Standard) vault still holds the record's entry.
+    static bool sharedEntryExists(ProjectVaultWidget& widget, const CatalogRecord& record, const QString& password)
+    {
+        auto key = QSharedPointer<CompositeKey>::create();
+        key->addKey(QSharedPointer<PasswordKey>::create(password));
+        return verifySharedEntry(widget.m_payloadDirectory, widget.m_store->sharedVault(), payloadForRecord(record).entryId, key);
+    }
+    static QString sharedValue(ProjectVaultWidget& widget, const CatalogRecord& record, const QString& password)
+    {
+        auto key = QSharedPointer<CompositeKey>::create();
+        key->addKey(QSharedPointer<PasswordKey>::create(password));
+        return readSharedPassword(widget.m_payloadDirectory, widget.m_store->sharedVault(), payloadForRecord(record).entryId, key)
+            .value_or(QString());
     }
 };
 } // namespace ProjectVault
@@ -308,7 +326,12 @@ void answerStore(const QStringList& passwords)
             return isStorePrompt(widget) ? widget : nullptr;
         },
         [passwords](QWidget* dialog) {
-            const auto inputs = dialog->findChildren<QLineEdit*>();
+            QList<QLineEdit*> inputs;
+            for (auto* input : dialog->findChildren<QLineEdit*>()) {
+                if (input->isVisible()) {
+                    inputs.append(input);
+                }
+            }
             if (inputs.size() != passwords.size()) {
                 qFatal("Store prompt has %d password fields, expected %d", int(inputs.size()), int(passwords.size()));
             }
@@ -575,7 +598,8 @@ void testRecordDialog()
         auto draft = ProjectVault::editRecord(nullptr, nullptr, logins, projects, apps);
         if (!draft || !draft->record.isAccount || !draft->record.projects.isEmpty() || !draft->record.apps.isEmpty()
             || !draft->record.service.isEmpty() || draft->record.username != QStringLiteral("someone@example.test")
-            || draft->value != QStringLiteral("dummy account password") || draft->otpSeed != seed) {
+            || draft->value != QStringLiteral("dummy account password") || draft->otpSeed != seed
+            || draft->record.protection != QStringLiteral("Standard")) {
             qFatal("Account draft is wrong");
         }
         ProjectVault::wipeDraft(*draft);
@@ -681,6 +705,123 @@ void testRecordDialog()
         }
     }
 
+    // Imports: text files load as one value; non-UTF-8, CR or NUL content stays a file; over 16 MiB is refused;
+    // a record holding text refuses a file.
+    {
+        QTemporaryDir files;
+        const auto write = [&files](const QString& name, const QByteArray& bytes) {
+            QFile file(files.filePath(name));
+            if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size()) {
+                qFatal("Could not write test import file");
+            }
+            return file.fileName();
+        };
+        using Kind = ProjectVault::ImportedFile::Kind;
+        auto json = ProjectVault::readImportFile(write(QStringLiteral("config.json"), "{\"a\": 1}\n"), false, false);
+        if (json.kind != Kind::Text || json.text != QStringLiteral("{\"a\": 1}\n")) {
+            qFatal("A JSON file did not import as one text value");
+        }
+        if (ProjectVault::readImportFile(write(QStringLiteral("legacy.txt"), QByteArray("\xff\xfe\x41", 3)), false, false).kind
+            != Kind::File) {
+            qFatal("A non-UTF-8 text file was not kept as a file");
+        }
+        if (ProjectVault::readImportFile(write(QStringLiteral(".env"), "A=1\r\nB=2\r\n"), false, false).kind != Kind::File) {
+            qFatal("A CRLF .env file was not kept byte-exact as a file");
+        }
+        if (ProjectVault::readImportFile(write(QStringLiteral("blob.bin"), QByteArray("\x00\x01", 2)), false, true).kind
+            != Kind::Refused) {
+            qFatal("A file was accepted for a record that holds text");
+        }
+        QFile large(files.filePath(QStringLiteral("large.json")));
+        if (!large.open(QIODevice::WriteOnly) || !large.resize(16 * 1024 * 1024 + 1)) {
+            qFatal("Could not create the large import file");
+        }
+        large.close();
+        if (ProjectVault::readImportFile(large.fileName(), false, false).kind != Kind::Refused) {
+            qFatal("A file over 16 MiB was not refused");
+        }
+    }
+
+    // Tier: Standard by default; a new production SSH key, encryption key or recovery codes item starts as
+    // Independent vault until the user picks a tier.
+    {
+        QTimer::singleShot(0, [] {
+            auto* dialog = recordDialog();
+            auto* tier = field<QComboBox>(dialog, "recordTier");
+            if (tier->currentIndex() != 0) {
+                qFatal("New developer secret should default to Standard");
+            }
+            field<QComboBox>(dialog, "recordEnvironment")->setCurrentText(QStringLiteral("Production"));
+            field<QComboBox>(dialog, "recordType")->setCurrentText(QStringLiteral("SSH private key"));
+            if (tier->currentIndex() != 1) {
+                qFatal("Production SSH key did not preselect Independent vault");
+            }
+            field<QComboBox>(dialog, "recordType")->setCurrentText(QStringLiteral("API key"));
+            if (tier->currentIndex() != 0) {
+                qFatal("Tier did not follow the default back to Standard");
+            }
+            field<QComboBox>(dialog, "recordType")->setCurrentText(QStringLiteral("Recovery codes"));
+            tier->setCurrentIndex(0);
+            emit tier->activated(0);
+            field<QComboBox>(dialog, "recordType")->setCurrentText(QStringLiteral("Encryption key"));
+            if (tier->currentIndex() != 0) {
+                qFatal("A tier the user picked was overridden");
+            }
+            dialog->reject();
+        });
+        ProjectVault::editRecord(nullptr, nullptr, NavSelection{}, projects, apps);
+    }
+
+    // The value editor is cleared when the dialog closes, also after a refused save.
+    {
+        QString lastText = QStringLiteral("unset");
+        QTimer::singleShot(0, [&lastText] {
+            auto* dialog = recordDialog();
+            auto* value = field<QPlainTextEdit>(dialog, "recordValue");
+            QObject::connect(value, &QPlainTextEdit::textChanged, [value, &lastText] { lastText = value->toPlainText(); });
+            value->setPlainText(QStringLiteral("dummy rejected value"));
+            dialog->reject();
+        });
+        ProjectVault::editRecord(nullptr, nullptr, NavSelection{}, projects, apps);
+        if (!lastText.isEmpty()) {
+            qFatal("Rejecting left the value in the editor");
+        }
+        lastText = QStringLiteral("unset");
+        QTimer::singleShot(0, [&lastText] {
+            auto* dialog = recordDialog();
+            auto* value = field<QPlainTextEdit>(dialog, "recordValue");
+            QObject::connect(value, &QPlainTextEdit::textChanged, [value, &lastText] { lastText = value->toPlainText(); });
+            value->setPlainText(QStringLiteral("dummy refused value"));
+            saveDialog(dialog); // refused: no tag
+            if (formError(dialog).isEmpty() || lastText != QStringLiteral("dummy refused value")) {
+                qFatal("A refused save should keep the typed value for correction");
+            }
+            dialog->reject();
+        });
+        ProjectVault::editRecord(nullptr, nullptr, NavSelection{}, projects, apps);
+        if (!lastText.isEmpty()) {
+            qFatal("Closing after a refused save left the value in the editor");
+        }
+    }
+
+    // A linked 2FA seed is edited without a tag.
+    {
+        ProjectVault::CatalogRecord seedRecord;
+        seedRecord.id = QUuid::createUuid();
+        seedRecord.name = QStringLiteral("Synthetic seed");
+        seedRecord.type = QStringLiteral("OTP seed");
+        seedRecord.linkedId = QUuid::createUuid();
+        QTimer::singleShot(0, [] {
+            auto* dialog = recordDialog();
+            field<QLineEdit>(dialog, "recordName")->setText(QStringLiteral("Renamed seed"));
+            saveDialog(dialog);
+        });
+        const auto draft = ProjectVault::editRecord(nullptr, &seedRecord, NavSelection{}, projects, apps);
+        if (!draft || draft->record.name != QStringLiteral("Renamed seed") || draft->record.linkedId != seedRecord.linkedId) {
+            qFatal("A linked seed could not be edited without a tag");
+        }
+    }
+
     // Editing: a metadata-only change leaves the value and rotation alone; "Mark as rotated today" records one.
     {
         ProjectVault::CatalogRecord existing;
@@ -696,8 +837,10 @@ void testRecordDialog()
         QTimer::singleShot(0, [] {
             auto* dialog = recordDialog();
             if (!field<QPlainTextEdit>(dialog, "recordValue")->toPlainText().isEmpty()
-                || field<QComboBox>(dialog, "recordTier")->isEnabled()) {
-                qFatal("Edit dialog shows a value or lets a stored value change tier");
+                || field<QComboBox>(dialog, "recordTier")->isEnabled()
+                || button(*dialog, QStringLiteral("Account"))->isEnabled()
+                || button(*dialog, QStringLiteral("Developer secret"))->isEnabled()) {
+                qFatal("Edit dialog shows a value, lets a stored value change tier, or lets the kind change");
             }
             field<QLineEdit>(dialog, "recordName")->setText(QStringLiteral("Renamed stored key"));
             saveDialog(dialog);
@@ -1347,6 +1490,117 @@ int main(int argc, char** argv)
         if (!labelWithText(reopened, QStringLiteral("synthetic-login@example.test"))) {
             qFatal("Account username missing from the inspector");
         }
+    }
+
+    // Account edit, 2FA seed replacement, refused seed store and cascading delete.
+    {
+        using ProjectVault::CatalogRecord;
+        using Access = ProjectVault::ProjectVaultWidgetTestAccess;
+        const auto byName = [&](const QString& name) {
+            for (const auto& record : Access::records(reopened)) {
+                if (record.name == name) {
+                    return record;
+                }
+            }
+            qFatal("Record missing: %s", qPrintable(name));
+            return CatalogRecord{};
+        };
+        const auto seedsOf = [&](const QUuid& id) {
+            QVector<CatalogRecord> seeds;
+            for (const auto& record : Access::records(reopened)) {
+                if (record.linkedId == id) {
+                    seeds.append(record);
+                }
+            }
+            return seeds;
+        };
+        // Edit the account: no tag or service needed.
+        QTimer::singleShot(0, [] {
+            auto* dialog = recordDialog();
+            field<QLineEdit>(dialog, "recordName")->setText(QStringLiteral("Synthetic site login edited"));
+            saveDialog(dialog);
+            if (dialog->isVisible()) {
+                qFatal("Account edit was refused: %s", qPrintable(formError(dialog)));
+            }
+        });
+        button(reopened, QStringLiteral("Edit"))->click();
+        const auto account = byName(QStringLiteral("Synthetic site login edited"));
+        if (!account.isAccount || !account.projects.isEmpty() || !account.service.isEmpty()) {
+            qFatal("Account edit changed the account kind or added tags");
+        }
+        const auto seed = seedsOf(account.id);
+        if (seed.size() != 1) {
+            qFatal("Account should have one linked seed");
+        }
+        // A new seed replaces the linked one (same record, new value).
+        answerStore({password});
+        QTimer::singleShot(0, [] {
+            auto* dialog = recordDialog();
+            field<QLineEdit>(dialog, "recordOtpSeed")->setText(QStringLiteral("JBSWY3DPEHPK3PXP"));
+            saveDialog(dialog);
+        });
+        button(reopened, QStringLiteral("Edit"))->click();
+        if (seedsOf(account.id).size() != 1 || seedsOf(account.id).first().id != seed.first().id
+            || Access::sharedValue(reopened, seed.first(), password) != QStringLiteral("JBSWY3DPEHPK3PXP")) {
+            qFatal("A new seed did not replace the linked seed's value");
+        }
+        // A wrong catalog password stores nothing and asks only once.
+        answerStore({credentialPassword});
+        QTimer::singleShot(0, [] {
+            auto* dialog = recordDialog();
+            field<QLineEdit>(dialog, "recordOtpSeed")->setText(QStringLiteral("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"));
+            saveDialog(dialog);
+        });
+        button(reopened, QStringLiteral("Edit"))->click();
+        if (QApplication::activeModalWidget() || seedsOf(account.id).size() != 1
+            || Access::sharedValue(reopened, seed.first(), password) != QStringLiteral("JBSWY3DPEHPK3PXP")
+            || !labelWithText(reopened, QStringLiteral("Saved without the 2FA seed. Edit the account to add it."))) {
+            qFatal("A refused seed store changed the seed or left a prompt open");
+        }
+        // Deleting the account deletes its seed too, in the same shared-vault generation.
+        bool named = false;
+        whenShown(modal(QStringLiteral("Delete credential")), [&named, &seed](QWidget* shown) {
+            auto* box = qobject_cast<QMessageBox*>(shown);
+            named = box && box->text().contains(seed.first().name);
+            box->button(QMessageBox::Yes)->click();
+        });
+        whenShown(
+            [] {
+                auto* widget = qobject_cast<QInputDialog*>(QApplication::activeModalWidget());
+                return widget && widget->isVisible() ? widget : nullptr;
+            },
+            [&password](QWidget* shown) {
+                auto* dialog = qobject_cast<QInputDialog*>(shown);
+                dialog->setTextValue(password);
+                dialog->accept();
+            });
+        button(reopened, QStringLiteral("Delete credential"))->click();
+        for (const auto& record : Access::records(reopened)) {
+            if (record.id == account.id || record.id == seed.first().id || record.linkedId == account.id) {
+                qFatal("Deleting the account left it or its seed behind");
+            }
+        }
+        if (!named || Access::sharedEntryExists(reopened, account, password)
+            || Access::sharedEntryExists(reopened, seed.first(), password)) {
+            qFatal("Delete prompt did not name the seed, or shared entries were not removed");
+        }
+    }
+
+    // Independent vault: replacing the value through Edit asks for its own password once.
+    {
+        navEntry(reopened, QStringLiteral("All items"))->click();
+        auto* list = credentials(reopened);
+        for (int row = 0; row < list->count(); ++row) {
+            if (rowName(list, row) == QStringLiteral("Synthetic catalog record")) {
+                list->setCurrentRow(row);
+            }
+        }
+        replaceValue(credentialPassword, QStringLiteral("dummy replaced independent value"));
+        reveal(credentialPassword);
+        if (secret->text() != QStringLiteral("dummy replaced independent value")) {
+            qFatal("Independent value was not replaced through Edit");
+        }
+        button(reopened, QStringLiteral("Hide"))->click();
     }
     navEntry(reopened, QStringLiteral("All items"))->click();
     credentials(reopened)->setCurrentRow(0);

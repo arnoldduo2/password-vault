@@ -93,6 +93,14 @@ bool textFile(const QFileInfo& info)
     return extensions.contains(info.suffix().toLower()) || name.startsWith(QStringLiteral(".env"));
 }
 
+qsizetype utf8Size(const QString& text)
+{
+    auto bytes = text.toUtf8();
+    const auto size = bytes.size();
+    bytes.fill(0);
+    return size;
+}
+
 void wipeLine(QLineEdit* edit)
 {
     auto typed = edit->text();
@@ -141,12 +149,18 @@ private:
     void importFile();
     void clearFile();
     void validateLater();
+    bool valueFits() const;
     void showJsonStatus();
     void save();
     void fail(const QString& message);
 
+    int defaultTier() const;
+    void followDefaultTier();
+
     std::optional<CatalogRecord> m_existing;
     bool m_sample = false;
+    // The tier follows defaultTier() for a new record until the user picks one.
+    bool m_tierChosen = false;
     QStringList m_projects;
     QStringList m_apps;
     QString m_filePath;
@@ -334,6 +348,7 @@ RecordDialog::RecordDialog(QWidget* parent,
                             : stored  ? (existing->payloadShared ? 0 : 1)
                                       : (existing->protection == IndependentVault ? 1 : 0));
     m_tier->setEnabled(!stored);
+    m_tierChosen = existing != nullptr;
     if (stored) {
         m_tier->setToolTip(tr("The tier of a stored value cannot change. Delete and re-add the item to move it."));
     }
@@ -352,6 +367,8 @@ RecordDialog::RecordDialog(QWidget* parent,
     m_value->setObjectName(QStringLiteral("recordValue"));
     m_value->setAccessibleName(tr("Secret value"));
     m_value->setUndoRedoEnabled(false);
+    // Note: QPlainTextEdit stores lines as blocks, so typed or pasted CRLF line endings come back as LF.
+    // Imported files whose bytes must stay exact (CR or NUL present) are kept as files instead.
     m_value->setTabChangesFocus(true);
     m_value->setMinimumHeight(110);
     m_value->setPlaceholderText(stored ? tr("Leave empty to keep the current value.") : tr("Paste or type the value."));
@@ -433,6 +450,9 @@ RecordDialog::RecordDialog(QWidget* parent,
         validateLater();
     });
     connect(kindGroup, &QButtonGroup::buttonClicked, this, [this] { applyKind(); });
+    connect(m_tier, &QComboBox::activated, this, [this] { m_tierChosen = true; });
+    connect(m_environment, &QComboBox::currentTextChanged, this, [this] { followDefaultTier(); });
+    connect(m_type, &QComboBox::currentTextChanged, this, [this] { followDefaultTier(); });
     connect(m_paste, &QPushButton::clicked, this, [this] {
         auto text = QGuiApplication::clipboard()->text();
         if (!text.isEmpty()) {
@@ -456,7 +476,11 @@ RecordDialog::RecordDialog(QWidget* parent,
 
     const bool startAsAccount = existing ? existing->isAccount : context.category == Category::Logins;
     (startAsAccount ? m_accountKind : m_secretKind)->setChecked(true);
+    // The kind of an existing record is fixed; only a new item chooses it.
+    m_accountKind->setEnabled(!existing);
+    m_secretKind->setEnabled(!existing);
     applyKind();
+    followDefaultTier();
 
     // Value rows are absent in sample mode; the "mark rotated" choice only applies to a stored value.
     m_form->setRowVisible(m_valueBox, !sample);
@@ -561,6 +585,22 @@ void RecordDialog::fillChips(bool project)
     grid->parentWidget()->setVisible(!tags.isEmpty());
 }
 
+// Independent vault for production SSH keys, encryption keys and recovery codes (plan: high-impact credentials);
+// Standard otherwise.
+int RecordDialog::defaultTier() const
+{
+    static const QStringList highImpact{QStringLiteral("SSH private key"), QStringLiteral("Encryption key"),
+                                        QStringLiteral("Recovery codes")};
+    return isProductionEnvironment(m_environment->currentText()) && highImpact.contains(m_type->currentText()) ? 1 : 0;
+}
+
+void RecordDialog::followDefaultTier()
+{
+    if (!m_tierChosen && m_tier->isEnabled()) {
+        m_tier->setCurrentIndex(defaultTier());
+    }
+}
+
 bool RecordDialog::account() const
 {
     return m_accountKind->isChecked();
@@ -569,6 +609,11 @@ bool RecordDialog::account() const
 void RecordDialog::applyKind()
 {
     const bool isAccount = account();
+    if (isAccount && !m_filePath.isEmpty()) {
+        // Accounts hold a typed password, never a file.
+        clearFile();
+        return;
+    }
     for (QWidget* field : {static_cast<QWidget*>(m_username), static_cast<QWidget*>(m_otpSeed)}) {
         m_form->setRowVisible(field, isAccount);
     }
@@ -607,40 +652,30 @@ void RecordDialog::importFile()
     if (path.isEmpty()) {
         return;
     }
-    const QFileInfo info(path);
-    QFile input(path);
-    if (!info.isFile() || info.size() <= 0 || info.size() > MaxValueBytes || !input.open(QIODevice::ReadOnly)) {
-        fail(tr("Choose a readable file between 1 byte and 16 MiB."));
-        return;
-    }
     const bool fileRecord = m_existing && m_existing->hasPayload && m_existing->payloadFile;
     const bool textRecord = m_existing && m_existing->hasPayload && !m_existing->payloadFile;
-    if (textFile(info) && !fileRecord) {
-        auto bytes = input.read(MaxValueBytes + 1);
-        QStringDecoder decoder(QStringDecoder::Utf8);
-        QString text = decoder.decode(bytes);
-        const bool readable = !decoder.hasError() && bytes.size() <= MaxValueBytes && input.atEnd();
-        bytes.fill(0);
-        if (readable) {
-            clearFile();
-            m_value->setPlainText(text);
-            text.fill(QChar());
-            if (!m_existing && !account()) {
-                const auto suffix = info.suffix().toLower();
-                if (suffix == QStringLiteral("json")) {
-                    m_type->setCurrentText(ConfigJson);
-                } else if (suffix == QStringLiteral("env") || info.fileName().startsWith(QStringLiteral(".env"))) {
-                    m_type->setCurrentText(QStringLiteral("Env file"));
-                }
-            }
-            m_error->hide();
-            return;
-        }
-        text.fill(QChar());
-    }
-    if (textRecord) {
-        fail(tr("This item holds a text value. Paste it or import a UTF-8 text file to replace it."));
+    auto imported = readImportFile(path, fileRecord, textRecord);
+    const QFileInfo info(path);
+    switch (imported.kind) {
+    case ImportedFile::Kind::Refused:
+        fail(imported.message);
         return;
+    case ImportedFile::Kind::Text:
+        clearFile();
+        m_value->setPlainText(imported.text);
+        imported.text.fill(QChar());
+        if (!m_existing && !account()) {
+            const auto suffix = info.suffix().toLower();
+            if (suffix == QStringLiteral("json")) {
+                m_type->setCurrentText(ConfigJson);
+            } else if (suffix == QStringLiteral("env") || info.fileName().startsWith(QStringLiteral(".env"))) {
+                m_type->setCurrentText(QStringLiteral("Env file"));
+            }
+        }
+        m_error->hide();
+        return;
+    case ImportedFile::Kind::File:
+        break;
     }
     // Stored as a file: the controller reads it when saving.
     m_value->clear();
@@ -652,6 +687,22 @@ void RecordDialog::importFile()
     m_file->show();
     m_clearFile->show();
     m_error->hide();
+}
+
+// The limit is in UTF-8 bytes, as stored. Short values skip the (copying) byte count.
+bool RecordDialog::valueFits() const
+{
+    const auto characters = m_value->document()->characterCount() - 1;
+    if (characters <= MaxValueBytes / 3) {
+        return true;
+    }
+    if (characters > MaxValueBytes) {
+        return false;
+    }
+    auto text = m_value->toPlainText();
+    const bool fits = utf8Size(text) <= MaxValueBytes;
+    text.fill(QChar());
+    return fits;
 }
 
 void RecordDialog::validateLater()
@@ -709,17 +760,19 @@ void RecordDialog::save()
         fail(tr("Keep notes under 4000 characters."));
         return;
     }
-    if (m_value->document()->characterCount() - 1 > MaxValueBytes) {
+    if (!valueFits()) {
         fail(tr("Keep the value under 16 MiB."));
         return;
     }
+    // A linked 2FA seed belongs to its account and needs no tag.
+    const bool linkedSeed = m_existing && !m_existing->linkedId.isNull() && m_existing->type == QStringLiteral("OTP seed");
     if (!isAccount) {
         // A typed but not yet added tag counts.
         addTag(true, m_projectInput->currentText());
         addTag(false, m_appInput->currentText());
         m_projectInput->clearEditText();
         m_appInput->clearEditText();
-        if (m_projects.isEmpty() && m_apps.isEmpty()) {
+        if (m_projects.isEmpty() && m_apps.isEmpty() && !linkedSeed) {
             fail(tr("Add at least one project or app tag."));
             m_projectInput->setFocus();
             return;
@@ -808,6 +861,43 @@ void RecordDialog::clearSecrets()
     wipeLine(m_otpSeed);
 }
 } // namespace
+
+ImportedFile readImportFile(const QString& path, bool recordHoldsFile, bool recordHoldsText)
+{
+    ImportedFile result;
+    const QFileInfo info(path);
+    QFile input(path);
+    if (!info.isFile() || info.size() <= 0 || info.size() > MaxValueBytes || !input.open(QIODevice::ReadOnly)) {
+        result.kind = ImportedFile::Kind::Refused;
+        result.message =
+            QCoreApplication::translate("RecordDialog", "Choose a readable file between 1 byte and 16 MiB.");
+        return result;
+    }
+    if (textFile(info) && !recordHoldsFile) {
+        auto bytes = input.read(MaxValueBytes + 1);
+        // CR or NUL would not survive the text editor (CRLF becomes LF): keep such files byte-exact as files.
+        const bool exactBytes = bytes.contains('\r') || bytes.contains('\0');
+        QStringDecoder decoder(QStringDecoder::Utf8);
+        QString text = exactBytes ? QString() : QString(decoder.decode(bytes));
+        const bool readable = !exactBytes && !decoder.hasError() && bytes.size() <= MaxValueBytes && input.atEnd();
+        bytes.fill(0);
+        if (readable) {
+            result.kind = ImportedFile::Kind::Text;
+            result.text = text;
+            text.fill(QChar());
+            return result;
+        }
+        text.fill(QChar());
+    }
+    if (recordHoldsText) {
+        result.kind = ImportedFile::Kind::Refused;
+        result.message = QCoreApplication::translate(
+            "RecordDialog", "This item holds a text value. Paste it or import a UTF-8 text file to replace it.");
+        return result;
+    }
+    result.kind = ImportedFile::Kind::File;
+    return result;
+}
 
 void wipeDraft(RecordDraft& draft)
 {

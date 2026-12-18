@@ -125,7 +125,8 @@ void normalize(CatalogRecord& record)
 bool validRecord(const CatalogRecord& record)
 {
     return !record.name.trimmed().isEmpty() && !record.type.isEmpty()
-           && (record.isAccount || !record.linkedId.isNull() || !record.projects.isEmpty() || !record.apps.isEmpty())
+           && (record.isAccount || (!record.linkedId.isNull() && record.type == QStringLiteral("OTP seed"))
+               || !record.projects.isEmpty() || !record.apps.isEmpty())
            && (record.consoleUrl.isEmpty() || validConsoleUrl(record.consoleUrl));
 }
 } // namespace
@@ -355,18 +356,24 @@ const QVector<CatalogRecord>& CatalogStore::records() const
 
 bool CatalogStore::removeRecord(const QUuid& id, QString& error, const SharedVaultReference* shared)
 {
+    return removeRecords({id}, error, shared);
+}
+
+bool CatalogStore::removeRecords(const QVector<QUuid>& ids, QString& error, const SharedVaultReference* shared)
+{
     auto next = m_records;
-    const auto existing = std::find_if(next.begin(), next.end(), [&id](const CatalogRecord& record) {
-        return record.id == id;
+    const bool allPresent = !ids.isEmpty() && std::all_of(ids.cbegin(), ids.cend(), [this](const QUuid& id) {
+        return std::any_of(m_records.cbegin(), m_records.cend(), [&id](const CatalogRecord& record) { return record.id == id; });
     });
-    if (!isOpen() || existing == next.end()) {
+    if (!isOpen() || !allPresent) {
         error = message("The credential no longer exists in the unlocked catalog.");
         if (shared) {
             discardSharedVault(payloadDirectory(), shared->generation);
         }
         return false;
     }
-    next.erase(existing);
+    next.erase(std::remove_if(next.begin(), next.end(), [&ids](const CatalogRecord& record) { return ids.contains(record.id); }),
+               next.end());
     if (!commit(next, shared, error)) {
         return false;
     }

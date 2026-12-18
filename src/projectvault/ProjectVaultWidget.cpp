@@ -141,6 +141,19 @@ void wipeText(QLineEdit* widget)
     typed.fill(QChar());
 }
 
+// The stored-value limit, counted in UTF-8 bytes. The byte copy is wiped.
+bool valueFitsLimit(const QString& value)
+{
+    constexpr qsizetype MaxValueBytes = 16 * 1024 * 1024;
+    if (value.size() > MaxValueBytes) {
+        return false;
+    }
+    auto bytes = value.toUtf8();
+    const bool fits = bytes.size() <= MaxValueBytes;
+    bytes.fill(0);
+    return fits;
+}
+
 // Overwrites a local secret on every return path of the enclosing scope.
 class ScopedWipe
 {
@@ -1825,11 +1838,27 @@ void ProjectVaultWidget::deleteCredential()
     }
     maskSecret();
     const auto record = m_records[index];
-    if (QMessageBox::warning(this,
-                             tr("Delete credential"),
-                             tr("Permanently delete the selected credential from this vault? Existing backups are retained."),
-                             QMessageBox::Yes | QMessageBox::Cancel,
-                             QMessageBox::Cancel) != QMessageBox::Yes) {
+    // An account's linked 2FA seeds are deleted with it, so no seed is left behind without its account.
+    QVector<CatalogRecord> seeds;
+    QStringList seedNames;
+    for (const auto& other : m_records) {
+        if (other.linkedId == record.id && other.type == m_types[5]) {
+            seeds.append(other);
+            seedNames.append(other.name);
+        }
+    }
+    QMessageBox confirm(QMessageBox::Warning,
+                        tr("Delete credential"),
+                        seeds.isEmpty()
+                            ? tr("Permanently delete the selected credential from this vault? Existing backups are retained.")
+                            : tr("Permanently delete the selected credential and its 2FA seed \"%1\" from this vault? "
+                                 "Existing backups are retained.")
+                                  .arg(seedNames.join(QStringLiteral(", "))),
+                        QMessageBox::Yes | QMessageBox::Cancel,
+                        this);
+    confirm.setTextFormat(Qt::PlainText);
+    confirm.setDefaultButton(QMessageBox::Cancel);
+    if (confirm.exec() != QMessageBox::Yes) {
         return;
     }
     QSharedPointer<CompositeKey> sharedKey;
@@ -1854,29 +1883,66 @@ void ProjectVaultWidget::deleteCredential()
             m_access.invalidate();
             return;
         }
-        if (!m_store->usesKey(*payloadKey(password)) || !approveAuthenticator(record, SecretAction::Delete)) {
+        auto catalogKey = payloadKey(password);
+        if (!m_store->usesKey(*catalogKey) || !approveAuthenticator(record, SecretAction::Delete)) {
             return;
         }
+        sharedKey = catalogKey;
+    }
+    const bool seedsShared = std::any_of(seeds.cbegin(), seeds.cend(), [](const CatalogRecord& seed) {
+        return seed.hasPayload && seed.payloadShared;
+    });
+    if (seedsShared && !sharedKey) {
+        // The account keeps its own vault, but its seed is a Standard entry: that needs the catalog password.
+        bool accepted = false;
+        auto password = promptText(this, tr("Approve credential deletion"), tr("Catalog password (Standard 2FA seed)"),
+                                   QLineEdit::Password, {}, &accepted, 440);
+        const ScopedWipe wipePassword(password);
+        if (!accepted || password.isEmpty() || !m_store->isOpen()) {
+            return;
+        }
+        auto catalogKey = payloadKey(password);
+        if (!m_store->usesKey(*catalogKey)) {
+            m_inspector->setStatus(tr("Enter the catalog password. The 2FA seed is a Standard credential."));
+            return;
+        }
+        sharedKey = catalogKey;
     }
     if (selectedRecord() != index || index >= m_records.size() || m_records[index].id != record.id || !m_store->isOpen()) {
         return;
     }
+    QVector<QUuid> ids{record.id};
+    QVector<QUuid> sharedEntries;
+    QVector<CatalogRecord> deleted{record};
+    deleted += seeds;
+    for (const auto& item : deleted) {
+        if (item.id != record.id) {
+            ids.append(item.id);
+        }
+        if (item.hasPayload && item.payloadShared) {
+            sharedEntries.append(payloadForRecord(item).entryId);
+        }
+    }
     std::optional<SharedVaultReference> staged;
-    if (record.payloadShared) {
-        // Shared vault first: a new generation without this entry. The catalog commit publishes it.
-        staged = stageSharedRemoval(m_payloadDirectory, m_store->sharedVault(), payloadForRecord(record).entryId, sharedKey);
+    if (!sharedEntries.isEmpty()) {
+        // Shared vault first: one new generation without these entries. The catalog commit publishes it.
+        staged = stageSharedRemovals(m_payloadDirectory, m_store->sharedVault(), sharedEntries, sharedKey);
         if (!staged) {
             m_inspector->setStatus(tr("Could not update the shared vault. The credential was not deleted."));
             return;
         }
     }
     QString error;
-    if (!m_store->removeRecord(record.id, error, staged ? &*staged : nullptr)) {
+    if (!m_store->removeRecords(ids, error, staged ? &*staged : nullptr)) {
         m_inspector->setStatus(error);
         return;
     }
-    const bool removed = !record.hasPayload || record.payloadShared
-                         || QFile::remove(payloadPath(m_payloadDirectory, payloadForRecord(record)));
+    bool removed = true;
+    for (const auto& item : deleted) {
+        if (item.hasPayload && !item.payloadShared) {
+            removed = QFile::remove(payloadPath(m_payloadDirectory, payloadForRecord(item))) && removed;
+        }
+    }
     m_records = m_store->records();
     m_selectedId = {};
     refreshSidebar();
@@ -1903,9 +1969,11 @@ void ProjectVaultWidget::storeValues(QString& value, const QString& filePath, QS
     const bool shared = record.hasPayload ? record.payloadShared : record.protection != tr("Independent vault");
     bool valueSaved = !hasValue;
     QSharedPointer<CompositeKey> key;
+    bool sharedApprovalAsked = false;
     if (hasValue && !shared) {
         valueSaved = storeIndependentValue(value, filePath);
     } else if (hasValue || hasSeed) {
+        sharedApprovalAsked = true;
         key = approveSharedWrite(record);
         if (key && hasValue) {
             auto current = m_records[selectedRecord()];
@@ -1915,7 +1983,7 @@ void ProjectVaultWidget::storeValues(QString& value, const QString& filePath, QS
     bool seedSaved = !hasSeed;
     if (hasSeed && valueSaved) {
         // The seed is a Standard value: one catalog password prompt covers both when the account is Standard.
-        if (!key && selectedRecord() >= 0) {
+        if (!key && !sharedApprovalAsked && selectedRecord() >= 0) {
             key = approveSharedWrite(m_records[selectedRecord()]);
         }
         seedSaved = key && storeLinkedSeed(record, otpSeed, key);
@@ -2015,6 +2083,10 @@ bool ProjectVaultWidget::writeSharedValue(CatalogRecord& record, QString& value,
         }
         bytes.fill(0);
     } else {
+        if (!valueFitsLimit(value)) {
+            m_inspector->setStatus(tr("Keep the value under 16 MiB."));
+            return false;
+        }
         staged = stageSharedPassword(m_payloadDirectory, m_store->sharedVault(), entryId, key, value, replacing);
         value.fill(QChar());
     }
@@ -2206,6 +2278,10 @@ bool ProjectVaultWidget::storeIndependentValue(QString& value, const QString& fi
         bytes.fill(0);
         record.payloadFile = true;
     } else {
+        if (!valueFitsLimit(value)) {
+            m_inspector->setStatus(tr("Keep the value under 16 MiB."));
+            return false;
+        }
         saved = writePayloadPassword(m_payloadDirectory, reference, key, value, false);
         value.fill(QChar());
     }

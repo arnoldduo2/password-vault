@@ -692,6 +692,12 @@ int main(int argc, char** argv)
             linkedSeed.type = QStringLiteral("OTP seed");
             linkedSeed.linkedId = fresh.records()[0].id;
             require(fresh.saveRecord(linkedSeed, error), "linkedSeedNeedsNoTag");
+            // Only an OTP seed is exempt: any other developer secret with a linkedId still needs a tag.
+            ProjectVault::CatalogRecord linkedKey;
+            linkedKey.name = QStringLiteral("Linked but untagged key");
+            linkedKey.type = QStringLiteral("API key");
+            linkedKey.linkedId = fresh.records()[0].id;
+            require(!fresh.saveRecord(linkedKey, error), "linkedIdExemptsOnlyOtpSeeds");
             fresh.close();
             require(fresh.open(schemaPassword, false, error) && fresh.records().size() == 5, "linked seed loads back");
         }

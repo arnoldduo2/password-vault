@@ -29,6 +29,24 @@ struct RecordDraft
     QString filePath;
 };
 
+// How an imported file is kept: Text (one value for the editor, in `text`; the caller wipes it), File (stored
+// byte-exact as a file) or Refused (`message` says why). Text needs a text extension (.json, .env, .pem ...),
+// valid UTF-8 and no CR or NUL byte, since the editor turns CRLF into LF. A record that already holds a file
+// takes only files; one that holds text takes only text. Limit 16 MiB.
+struct ImportedFile
+{
+    enum class Kind
+    {
+        Text,
+        File,
+        Refused
+    };
+    Kind kind = Kind::Refused;
+    QString text;
+    QString message;
+};
+ImportedFile readImportFile(const QString& path, bool recordHoldsFile, bool recordHoldsText);
+
 // Overwrites the draft's secret strings in place and clears them.
 void wipeDraft(RecordDraft& draft);
 

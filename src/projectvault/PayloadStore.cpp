@@ -20,6 +20,8 @@
 #include <QFileInfo>
 #include <QSaveFile>
 
+#include <algorithm>
+
 namespace ProjectVault
 {
 PayloadReference payloadForRecord(const QUuid& recordId)
@@ -262,9 +264,10 @@ const Entry* sharedEntry(Database& db,
     return !entryId.isNull() && loadShared(db, directory, vault, key) ? db.rootGroup()->findEntryByUuid(entryId) : nullptr;
 }
 
+// entryIds: the one entry written (Text, File), the entries removed (Remove), or none (Rekey).
 std::optional<SharedVaultReference> stageShared(const QDir& directory,
                                                 const SharedVaultReference& vault,
-                                                const QUuid& entryId,
+                                                const QVector<QUuid>& entryIds,
                                                 const QSharedPointer<const CompositeKey>& key,
                                                 const QSharedPointer<const CompositeKey>& newKey,
                                                 SharedChange change,
@@ -273,17 +276,21 @@ std::optional<SharedVaultReference> stageShared(const QDir& directory,
                                                 bool replace)
 {
     if (!key || key->isEmpty() || !newKey || newKey->isEmpty() || (change == SharedChange::Text && value.isEmpty())
-        || (change == SharedChange::File && bytes.isEmpty()) || (change != SharedChange::Rekey && entryId.isNull())) {
+        || (change == SharedChange::File && bytes.isEmpty())
+        || (change != SharedChange::Rekey
+            && (entryIds.isEmpty() || (change != SharedChange::Remove && entryIds.size() != 1)
+                || std::any_of(entryIds.cbegin(), entryIds.cend(), [](const QUuid& id) { return id.isNull(); })))) {
         return std::nullopt;
     }
+    const QUuid entryId = entryIds.isEmpty() ? QUuid() : entryIds.first();
     const bool fresh = vault.generation.isNull();
     Database current;
     if (fresh ? (change == SharedChange::Remove || change == SharedChange::Rekey || replace)
               : !loadShared(current, directory, vault, key)) {
         return std::nullopt;
     }
-    if (change != SharedChange::Rekey) {
-        const auto* existing = fresh ? nullptr : current.rootGroup()->findEntryByUuid(entryId);
+    for (const auto& id : entryIds) {
+        const auto* existing = fresh ? nullptr : current.rootGroup()->findEntryByUuid(id);
         const bool expected = change == SharedChange::Remove || replace;
         if ((existing != nullptr) != expected
             || (existing && change != SharedChange::Remove
@@ -317,7 +324,7 @@ std::optional<SharedVaultReference> stageShared(const QDir& directory,
     };
     if (!fresh) {
         for (const auto* entry : current.rootGroup()->entries()) {
-            if (change != SharedChange::Rekey && entry->uuid() == entryId) {
+            if (entryIds.contains(entry->uuid())) {
                 continue;
             }
             if (entry->attachments()->hasKey(AttachmentName)) {
@@ -411,7 +418,7 @@ std::optional<SharedVaultReference> stageSharedPassword(const QDir& directory,
                                                         const QString& value,
                                                         bool replace)
 {
-    return stageShared(directory, vault, entryId, key, key, SharedChange::Text, value, {}, replace);
+    return stageShared(directory, vault, {entryId}, key, key, SharedChange::Text, value, {}, replace);
 }
 
 std::optional<SharedVaultReference> stageSharedFile(const QDir& directory,
@@ -421,7 +428,7 @@ std::optional<SharedVaultReference> stageSharedFile(const QDir& directory,
                                                     const QByteArray& bytes,
                                                     bool replace)
 {
-    return stageShared(directory, vault, entryId, key, key, SharedChange::File, {}, bytes, replace);
+    return stageShared(directory, vault, {entryId}, key, key, SharedChange::File, {}, bytes, replace);
 }
 
 std::optional<SharedVaultReference> stageSharedRemoval(const QDir& directory,
@@ -429,7 +436,15 @@ std::optional<SharedVaultReference> stageSharedRemoval(const QDir& directory,
                                                        const QUuid& entryId,
                                                        const QSharedPointer<const CompositeKey>& key)
 {
-    return stageShared(directory, vault, entryId, key, key, SharedChange::Remove, {}, {}, true);
+    return stageSharedRemovals(directory, vault, {entryId}, key);
+}
+
+std::optional<SharedVaultReference> stageSharedRemovals(const QDir& directory,
+                                                        const SharedVaultReference& vault,
+                                                        const QVector<QUuid>& entryIds,
+                                                        const QSharedPointer<const CompositeKey>& key)
+{
+    return stageShared(directory, vault, entryIds, key, key, SharedChange::Remove, {}, {}, true);
 }
 
 std::optional<SharedVaultReference> rekeySharedVault(const QDir& directory,
@@ -437,7 +452,7 @@ std::optional<SharedVaultReference> rekeySharedVault(const QDir& directory,
                                                      const QSharedPointer<const CompositeKey>& oldKey,
                                                      const QSharedPointer<const CompositeKey>& newKey)
 {
-    return stageShared(directory, vault, {}, oldKey, newKey, SharedChange::Rekey, {}, {}, true);
+    return stageShared(directory, vault, QVector<QUuid>{}, oldKey, newKey, SharedChange::Rekey, {}, {}, true);
 }
 
 void discardSharedVault(const QDir& directory, const QUuid& generation)

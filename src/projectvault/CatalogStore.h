@@ -81,6 +81,8 @@ public:
     // the staged generation is discarded and the previous one stays live.
     bool saveRecord(CatalogRecord& record, QString& error, const SharedVaultReference* shared = nullptr);
     bool removeRecord(const QUuid& id, QString& error, const SharedVaultReference* shared = nullptr);
+    // Removes several records in one catalog commit (a record and its linked records).
+    bool removeRecords(const QVector<QUuid>& ids, QString& error, const SharedVaultReference* shared = nullptr);
     QByteArray encryptedSnapshot(QString& error) const;
     // Re-keys the shared vault (new generation) before the catalog, so a failure leaves the
     // previous catalog and shared vault usable with the previous password.

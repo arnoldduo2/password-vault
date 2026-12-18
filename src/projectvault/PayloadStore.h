@@ -11,6 +11,7 @@
 #include <QByteArray>
 #include <QString>
 #include <QUuid>
+#include <QVector>
 
 #include <optional>
 
@@ -96,6 +97,11 @@ std::optional<SharedVaultReference> stageSharedRemoval(const QDir& directory,
                                                        const SharedVaultReference& vault,
                                                        const QUuid& entryId,
                                                        const QSharedPointer<const CompositeKey>& key);
+// Removes several entries in one new generation (a record and its linked records). Every entry must exist.
+std::optional<SharedVaultReference> stageSharedRemovals(const QDir& directory,
+                                                        const SharedVaultReference& vault,
+                                                        const QVector<QUuid>& entryIds,
+                                                        const QSharedPointer<const CompositeKey>& key);
 std::optional<SharedVaultReference> rekeySharedVault(const QDir& directory,
                                                      const SharedVaultReference& vault,
                                                      const QSharedPointer<const CompositeKey>& oldKey,
