@@ -8,13 +8,21 @@
 #include "projectvault/PayloadStore.h"
 #include "crypto/Crypto.h"
 #include "core/Totp.h"
+#include "core/Database.h"
+#include "core/Entry.h"
+#include "core/Group.h"
+#include "core/Metadata.h"
+#include "format/KeePass2Writer.h"
+#include "format/KeePass2Reader.h"
 #include "keys/CompositeKey.h"
 #include "keys/PasswordKey.h"
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
+#include <QDate>
 #include <QDir>
 #include <QFile>
+#include <QMap>
 #include <QTemporaryDir>
 
 #include <cstdlib>
@@ -27,6 +35,30 @@ void require(bool condition, const char* context)
         qCritical("Catalog regression: %s", context);
         std::exit(1);
     }
+}
+// Writes a schema-1 catalog (project/rotated/due as flat custom data), as older builds did.
+void writeSchema1(const QString& path, const QString& password, const QVector<QMap<QString, QString>>& entries)
+{
+    Database db;
+    db.metadata()->customData()->set(QStringLiteral("Vaultwerk.Catalog.Schema"), QStringLiteral("1"));
+    db.rootGroup()->setAutoTypeEnabled(Group::Disable);
+    auto key = QSharedPointer<CompositeKey>::create();
+    key->addKey(QSharedPointer<PasswordKey>::create(password));
+    require(db.setKey(key), "schema 1 fixture key");
+    for (const auto& fields : entries) {
+        auto* entry = new Entry();
+        entry->setUuid(QUuid::createUuid());
+        entry->setTitle(fields.value(QStringLiteral("Title")));
+        for (auto it = fields.cbegin(); it != fields.cend(); ++it) {
+            if (it.key() != QStringLiteral("Title")) {
+                entry->customData()->set(it.key(), it.value());
+            }
+        }
+        entry->setGroup(db.rootGroup());
+    }
+    QFile file(path);
+    KeePass2Writer writer;
+    require(file.open(QIODevice::WriteOnly) && writer.writeDatabase(&file, &db), "write schema 1 fixture");
 }
 } // namespace
 
@@ -43,7 +75,7 @@ int main(int argc, char** argv)
     require(store.open(password, true, error), "create encrypted catalog");
     ProjectVault::CatalogRecord row;
     row.name = QStringLiteral("Synthetic Claude credential");
-    row.project = QStringLiteral("Test project");
+    row.projects = {QStringLiteral("Test project")};
     row.service = QStringLiteral("Anthropic");
     row.environment = QStringLiteral("Development");
     row.type = QStringLiteral("API key");
@@ -222,7 +254,7 @@ int main(int argc, char** argv)
 
         ProjectVault::CatalogRecord standard;
         standard.name = QStringLiteral("Synthetic standard key");
-        standard.project = QStringLiteral("Website");
+        standard.projects = {QStringLiteral("Website")};
         standard.service = QStringLiteral("Example service");
         standard.environment = QStringLiteral("QA sandbox");
         standard.type = QStringLiteral("API key");
@@ -411,6 +443,113 @@ int main(int argc, char** argv)
                     && ProjectVault::Authenticator::websiteCodes(QStringLiteral("ABC"), 59).isEmpty()
                     && ProjectVault::Authenticator::websiteCodes(QString(), 59).isEmpty(),
                 "unusable seeds yield no code");
+    }
+
+    // Catalog schema 2.
+    {
+        QTemporaryDir schemaRoot;
+        require(schemaRoot.isValid(), "schema fixture directory");
+        const auto schemaPath = schemaRoot.filePath(QStringLiteral("catalog.kdbx"));
+        const auto schemaPassword = QStringLiteral("dummy-schema-password");
+        writeSchema1(schemaPath,
+                     schemaPassword,
+                     {{{QStringLiteral("Title"), QStringLiteral("Legacy key")},
+                       {QStringLiteral("Project"), QStringLiteral("Website")},
+                       {QStringLiteral("Service"), QStringLiteral("Example")},
+                       {QStringLiteral("Environment"), QStringLiteral("Production")},
+                       {QStringLiteral("Type"), QStringLiteral("API key")},
+                       {QStringLiteral("Variable"), QStringLiteral("LEGACY_KEY")},
+                       {QStringLiteral("Rotated"), QStringLiteral("2026-11-01")},
+                       {QStringLiteral("RotationDue"), QStringLiteral("2027-01-30")}},
+                      {{QStringLiteral("Title"), QStringLiteral("Legacy login")},
+                       {QStringLiteral("Project"), QStringLiteral("Website")},
+                       {QStringLiteral("Service"), QStringLiteral("Example")},
+                       {QStringLiteral("Environment"), QStringLiteral("Production")},
+                       {QStringLiteral("Type"), QStringLiteral("Password")},
+                       {QStringLiteral("Username"), QStringLiteral("someone@example.test")}},
+                      {{QStringLiteral("Title"), QStringLiteral("Due only")},
+                       {QStringLiteral("Project"), QStringLiteral("Website")},
+                       {QStringLiteral("Service"), QStringLiteral("Example")},
+                       {QStringLiteral("Environment"), QStringLiteral("Production")},
+                       {QStringLiteral("Type"), QStringLiteral("API key")},
+                       {QStringLiteral("Variable"), QStringLiteral("DUE_ONLY")},
+                       {QStringLiteral("RotationDue"), QStringLiteral("2027-02-15")}}});
+        ProjectVault::CatalogStore migrated(schemaPath);
+        require(migrated.open(schemaPassword, false, error), "schema 1 catalog opens");
+        require(migrated.records().size() == 3, "schema 1 records load");
+        const auto& legacyKey = migrated.records()[0];
+        require(legacyKey.projects == QStringList{QStringLiteral("Website")} && !legacyKey.isAccount,
+                "schema1CatalogMigrates: project becomes a tag");
+        require(legacyKey.rotationDays == 90 && legacyKey.due.isEmpty(), "schema1CatalogMigrates: rotation days derived");
+        require(migrated.records()[1].isAccount, "schema1CatalogMigrates: password login becomes an account");
+        const auto& dueOnly = migrated.records()[2];
+        require(dueOnly.rotationDays == 0 && dueOnly.due == QStringLiteral("2027-02-15"), "dueWithoutRotatedIsKept");
+
+        // Migration persists on the next save, and schema 2 is what gets written.
+        auto legacyCopy = migrated.records()[0];
+        legacyCopy.name = QStringLiteral("Legacy key renamed");
+        require(migrated.saveRecord(legacyCopy, error), "save migrated record");
+        require(legacyCopy.updated == QDate::currentDate().toString(Qt::ISODate), "updated is stamped on save");
+        migrated.close();
+        require(migrated.open(schemaPassword, false, error), "reopen schema 2 catalog");
+        require(migrated.records()[0].projects == QStringList{QStringLiteral("Website")}
+                    && migrated.records()[0].rotationDays == 90 && migrated.records()[1].isAccount,
+                "migration persisted");
+        migrated.close();
+        {
+            QFile raw(schemaPath);
+            Database db;
+            KeePass2Reader reader;
+            auto key = QSharedPointer<CompositeKey>::create();
+            key->addKey(QSharedPointer<PasswordKey>::create(schemaPassword));
+            require(raw.open(QIODevice::ReadOnly) && reader.readDatabase(&raw, key, &db), "read raw schema 2 catalog");
+            require(db.metadata()->customData()->value(QStringLiteral("Vaultwerk.Catalog.Schema")) == QStringLiteral("2"),
+                    "schema2IsWritten");
+        }
+
+        ProjectVault::CatalogStore fresh(schemaRoot.filePath(QStringLiteral("fresh.kdbx")));
+        require(fresh.open(schemaPassword, true, error), "create schema 2 catalog");
+        ProjectVault::CatalogRecord untagged;
+        untagged.name = QStringLiteral("Needs a tag");
+        untagged.type = QStringLiteral("API key");
+        require(!fresh.saveRecord(untagged, error), "developerSecretNeedsATag");
+        untagged.projects = {QStringLiteral("  "), QString()};
+        require(!fresh.saveRecord(untagged, error), "blank tags do not count");
+
+        ProjectVault::CatalogRecord account;
+        account.name = QStringLiteral("Hosting login");
+        account.type = QStringLiteral("Password");
+        account.isAccount = true;
+        require(fresh.saveRecord(account, error), "accountNeedsNoProjectServiceEnvironment");
+
+        ProjectVault::CatalogRecord tagged;
+        tagged.name = QStringLiteral("Tagged key");
+        tagged.type = QStringLiteral("API key");
+        tagged.projects = {QStringLiteral(" Website "), QStringLiteral("website"), QStringLiteral("Mobile"), QString()};
+        tagged.apps = {QStringLiteral("Stripe"), QStringLiteral("STRIPE")};
+        tagged.rotationDays = 99999;
+        tagged.history = {QStringLiteral("2026-12-01"), QStringLiteral("2026-11-01")};
+        tagged.linkedId = account.id;
+        require(fresh.saveRecord(tagged, error), "save tagged record");
+        require(tagged.projects == QStringList({QStringLiteral("Website"), QStringLiteral("Mobile")})
+                    && tagged.apps == QStringList{QStringLiteral("Stripe")} && tagged.rotationDays == 3650,
+                "tags trimmed, de-duplicated, rotation capped");
+        QStringList longHistory;
+        for (int i = 0; i < 30; ++i) {
+            longHistory.append(QDate(2026, 1, 1).addDays(30 - i).toString(Qt::ISODate));
+        }
+        tagged.history = longHistory;
+        require(fresh.saveRecord(tagged, error) && tagged.history.size() == 20 && tagged.history.first() == longHistory.first(),
+                "history capped at 20, newest first");
+        fresh.close();
+        require(fresh.open(schemaPassword, false, error), "reopen fresh catalog");
+        const auto& stored = fresh.records()[1];
+        require(stored.projects == tagged.projects && stored.apps == tagged.apps && stored.history == tagged.history
+                    && stored.rotationDays == 3650 && stored.linkedId == account.id && stored.updated == tagged.updated
+                    && !stored.isAccount && fresh.records()[0].isAccount,
+                "tagsAndHistoryRoundTrip");
+        require(ProjectVault::searchCatalog(fresh.records(), QString(), {QStringLiteral("mobile"), {}, {}, {}}).size() == 1,
+                "tag filter matches any project tag");
     }
     return 0;
 }

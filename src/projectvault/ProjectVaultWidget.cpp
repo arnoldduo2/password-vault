@@ -216,19 +216,38 @@ void appendRow(QTableWidget* widget, int record, const QStringList& fields)
 
 QVector<CatalogRecord> ProjectVaultWidget::sampleRecords() const
 {
+    const auto make = [](const QString& name, const QString& project, const QString& service, const QString& environment,
+                         const QString& type, const QString& variable, const QString& protection,
+                         const QString& algorithm, const QString& rotated, const QString& due, const QString& notes,
+                         const QString& review) {
+        CatalogRecord record;
+        record.name = name;
+        record.projects = {project};
+        record.service = service;
+        record.environment = environment;
+        record.type = type;
+        record.variable = variable;
+        record.protection = protection;
+        record.algorithm = algorithm;
+        record.rotated = rotated;
+        record.due = due;
+        record.notes = notes;
+        record.review = review;
+        return record;
+    };
     return {
-          {tr("Claude API key"), m_projects[0], m_services[0], m_environments[0], m_types[0],
-           QStringLiteral("ANTHROPIC_API_KEY"), tr("Standard"), {}, tr("Nov 18, 2026"), tr("Feb 16, 2027"),
-           tr("Production API access for the website."), {}},
-          {tr("ElevenLabs API key"), m_projects[1], m_services[1], m_environments[1], m_types[0],
-           QStringLiteral("ELEVENLABS_API_KEY"), tr("Standard"), {}, {}, {}, {}, {}},
-          {tr("VPS sudo login"), m_projects[2], m_services[2], m_environments[0], m_types[1],
-           {}, tr("Standard"), {}, {}, {}, {}, tr("Set a rotation date")},
-          {tr("Deploy key"), m_projects[2], m_services[2], m_environments[0], m_types[3],
-           QStringLiteral("DEPLOY_SSH_KEY"), tr("Independent vault"), QStringLiteral("Ed25519"),
-           tr("Sep 15, 2026"), tr("Dec 14, 2026"), tr("Dedicated production deployment key."), tr("Rotation due Dec 14")},
-          {tr("Claude dev key"), m_projects[1], m_services[0], m_environments[1], m_types[0],
-           QStringLiteral("ANTHROPIC_API_KEY"), tr("Standard"), {}, {}, {}, {}, {}}};
+        make(tr("Claude API key"), m_projects[0], m_services[0], m_environments[0], m_types[0],
+             QStringLiteral("ANTHROPIC_API_KEY"), tr("Standard"), {}, tr("Nov 18, 2026"), tr("Feb 16, 2027"),
+             tr("Production API access for the website."), {}),
+        make(tr("ElevenLabs API key"), m_projects[1], m_services[1], m_environments[1], m_types[0],
+             QStringLiteral("ELEVENLABS_API_KEY"), tr("Standard"), {}, {}, {}, {}, {}),
+        make(tr("VPS sudo login"), m_projects[2], m_services[2], m_environments[0], m_types[1],
+             {}, tr("Standard"), {}, {}, {}, {}, tr("Set a rotation date")),
+        make(tr("Deploy key"), m_projects[2], m_services[2], m_environments[0], m_types[3],
+             QStringLiteral("DEPLOY_SSH_KEY"), tr("Independent vault"), QStringLiteral("Ed25519"),
+             tr("Sep 15, 2026"), tr("Dec 14, 2026"), tr("Dedicated production deployment key."), tr("Rotation due Dec 14")),
+        make(tr("Claude dev key"), m_projects[1], m_services[0], m_environments[1], m_types[0],
+             QStringLiteral("ANTHROPIC_API_KEY"), tr("Standard"), {}, {}, {}, {}, {})};
 }
 
 ProjectVaultWidget::ProjectVaultWidget(const QString& catalogPath, const QString& storageRoot)
@@ -1255,8 +1274,8 @@ void ProjectVaultWidget::refreshChoices()
     QMap<QString, int> projectCounts;
     QStringList services;
     for (const auto& record : m_records) {
-        if (!record.project.isEmpty()) {
-            projectCounts[record.project] += 1;
+        for (const auto& tag : record.projects) {
+            projectCounts[tag] += 1;
         }
         services.append(record.service);
     }
@@ -1787,7 +1806,7 @@ void ProjectVaultWidget::refreshAudit()
             }
         }
         if (!finding.isEmpty()) {
-            appendRow(m_audit, static_cast<int>(i), {record.name, record.project, finding});
+            appendRow(m_audit, static_cast<int>(i), {record.name, record.projects.join(QStringLiteral(", ")), finding});
         }
     }
 }
@@ -1874,7 +1893,7 @@ void ProjectVaultWidget::refreshCatalog()
         }
         appendRow(m_catalog,
                   index,
-                  {services ? record.service : record.name, record.project, record.environment,
+                  {services ? record.service : record.name, record.projects.join(QStringLiteral(", ")), record.environment,
                    services ? record.name : record.service});
     }
     if (!matches.isEmpty()) {
@@ -1928,7 +1947,7 @@ void ProjectVaultWidget::showSelected()
                             : record.hasPayload ? tr("Separate file with its own password")
                             : independentTier   ? tr("Metadata only (Independent vault tier)")
                                                 : tr("Metadata only (Standard tier)");
-    QStringList facts{tr("Project   %1").arg(record.project),
+    QStringList facts{tr("Project   %1").arg(record.projects.join(QStringLiteral(", "))),
                       tr("Environment   %1").arg(record.environment),
                       tr("Protection   %1").arg(protection)};
     if (!record.username.isEmpty()) {
@@ -2682,7 +2701,7 @@ void ProjectVaultWidget::editMetadata(bool add)
     dialog.setWindowTitle(add ? tr("Add credential metadata") : tr("Edit credential metadata"));
     auto* fields = new QFormLayout(&dialog);
     auto* name = new QLineEdit(record.name);
-    auto* project = new QLineEdit(add ? m_project : record.project);
+    auto* project = new QLineEdit(add ? m_project : record.projects.join(QStringLiteral(", ")));
     auto* service = new QLineEdit(record.service);
     name->setObjectName(QStringLiteral("recordName"));
     project->setObjectName(QStringLiteral("recordProject"));
@@ -2802,7 +2821,7 @@ void ProjectVaultWidget::editMetadata(bool add)
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
         record.name = name->text().trimmed();
-        record.project = project->text().trimmed();
+        record.projects = project->text().split(QLatin1Char(','), Qt::SkipEmptyParts);
         record.service = service->text().trimmed();
         record.environment = environment->currentText().trimmed();
         record.type = type->currentText();
@@ -2814,7 +2833,7 @@ void ProjectVaultWidget::editMetadata(bool add)
         if (!record.hasPayload) {
             record.protection = tier->currentIndex() == 1 ? tr("Independent vault") : tr("Standard");
         }
-        if (record.name.isEmpty() || record.project.isEmpty() || record.service.isEmpty()) {
+        if (record.name.isEmpty() || record.projects.join(QString()).trimmed().isEmpty() || record.service.isEmpty()) {
             errorLabel->setText(tr("Name, project, and service are required."));
             return;
         }

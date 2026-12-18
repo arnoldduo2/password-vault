@@ -18,8 +18,10 @@
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
+#include <QDate>
 #include <QDir>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QSaveFile>
 #include <QSet>
@@ -33,7 +35,18 @@ namespace ProjectVault
 namespace
 {
 const auto SchemaKey = QStringLiteral("Vaultwerk.Catalog.Schema");
-const auto SchemaValue = QStringLiteral("1");
+const auto SchemaValue = QStringLiteral("2");
+const auto LegacySchemaValue = QStringLiteral("1");
+const auto ProjectTagsKey = QStringLiteral("ProjectTags");
+const auto AppTagsKey = QStringLiteral("AppTags");
+const auto HistoryKey = QStringLiteral("History");
+const auto AccountKey = QStringLiteral("IsAccount");
+const auto RotationDaysKey = QStringLiteral("RotationDays");
+const auto UpdatedKey = QStringLiteral("Updated");
+const auto LinkedIdKey = QStringLiteral("LinkedId");
+const auto LegacyProjectKey = QStringLiteral("Project");
+const int MaxRotationDays = 3650;
+const int MaxHistory = 20;
 const auto PayloadKey = QStringLiteral("Vaultwerk.Payload");
 const auto PayloadIdKey = QStringLiteral("Vaultwerk.PayloadId");
 const auto PayloadDigestKey = QStringLiteral("Vaultwerk.PayloadSha256");
@@ -43,7 +56,6 @@ const auto PayloadStoreKey = QStringLiteral("Vaultwerk.PayloadStore");
 const auto SharedVaultKey = QStringLiteral("Vaultwerk.SharedVault");
 const auto SharedDigestKey = QStringLiteral("Vaultwerk.SharedVaultSha256");
 const QPair<QString, QString CatalogRecord::*> Fields[] = {
-    {QStringLiteral("Project"), &CatalogRecord::project},
     {QStringLiteral("Service"), &CatalogRecord::service},
     {QStringLiteral("Environment"), &CatalogRecord::environment},
     {QStringLiteral("Type"), &CatalogRecord::type},
@@ -70,10 +82,50 @@ QByteArray fingerprint(QFile& file)
     return hash.addData(&file) ? hash.result() : QByteArray();
 }
 
+// Trims, drops empties and removes case-insensitive duplicates, keeping the first spelling.
+QStringList cleanTags(const QStringList& tags)
+{
+    QStringList cleaned;
+    QSet<QString> seen;
+    for (const auto& tag : tags) {
+        const auto trimmed = tag.trimmed();
+        if (!trimmed.isEmpty() && !seen.contains(trimmed.toCaseFolded())) {
+            seen.insert(trimmed.toCaseFolded());
+            cleaned.append(trimmed);
+        }
+    }
+    return cleaned;
+}
+
+QString encodeList(const QStringList& list)
+{
+    return QString::fromUtf8(QJsonDocument(QJsonArray::fromStringList(list)).toJson(QJsonDocument::Compact));
+}
+
+QStringList decodeList(const QString& json)
+{
+    QStringList list;
+    const auto array = QJsonDocument::fromJson(json.toUtf8()).array();
+    for (const auto& value : array) {
+        list.append(value.toString());
+    }
+    return list;
+}
+
+void normalize(CatalogRecord& record)
+{
+    record.projects = cleanTags(record.projects);
+    record.apps = cleanTags(record.apps);
+    record.rotationDays = std::clamp(record.rotationDays, 0, MaxRotationDays);
+    while (record.history.size() > MaxHistory) {
+        record.history.removeLast();
+    }
+}
+
 bool validRecord(const CatalogRecord& record)
 {
-    return !record.name.trimmed().isEmpty() && !record.project.isEmpty() && !record.service.isEmpty()
-           && !record.environment.isEmpty() && !record.type.isEmpty()
+    return !record.name.trimmed().isEmpty() && !record.type.isEmpty()
+           && (record.isAccount || !record.projects.isEmpty())
            && (record.consoleUrl.isEmpty() || validConsoleUrl(record.consoleUrl));
 }
 } // namespace
@@ -98,7 +150,7 @@ QVector<int> searchCatalog(const QVector<CatalogRecord>& records, const QString&
     const auto term = query.trimmed();
     for (qsizetype i = 0; i < records.size(); ++i) {
         const auto& record = records[i];
-        if ((!filters.project.isEmpty() && record.project != filters.project)
+        if ((!filters.tag.isEmpty() && !record.projects.contains(filters.tag, Qt::CaseInsensitive))
             || (!filters.service.isEmpty() && record.service != filters.service)
             || (!filters.environment.isEmpty()
                 && record.environment.compare(filters.environment, Qt::CaseInsensitive) != 0)
@@ -106,7 +158,7 @@ QVector<int> searchCatalog(const QVector<CatalogRecord>& records, const QString&
             continue;
         }
         const QStringList searchable{
-            record.name, record.project, record.service, record.environment, record.variable, record.account, record.type,
+            record.name, record.projects.join(QLatin1Char(' ')), record.apps.join(QLatin1Char(' ')), record.service, record.environment, record.variable, record.account, record.type,
             record.username};
         if (term.isEmpty() || std::any_of(searchable.cbegin(), searchable.cend(), [&term](const QString& field) {
                 return field.contains(term, Qt::CaseInsensitive);
@@ -188,7 +240,8 @@ bool CatalogStore::open(const QString& password, bool create, QString& error)
         close();
         return false;
     }
-    if (db.metadata()->customData()->value(SchemaKey) != SchemaValue || !db.rootGroup()->children().isEmpty()) {
+    const auto schema = db.metadata()->customData()->value(SchemaKey);
+    if ((schema != SchemaValue && schema != LegacySchemaValue) || !db.rootGroup()->children().isEmpty()) {
         error = message("This file is not a supported Vaultwerk catalog.");
         close();
         return false;
@@ -235,6 +288,30 @@ bool CatalogStore::open(const QString& password, bool create, QString& error)
         for (const auto& field : Fields) {
             record.*(field.second) = entry->customData()->value(field.first);
         }
+        if (schema == LegacySchemaValue) {
+            // Schema 1: one project, a rotated date plus a due date, no account concept. Persisted on the next save.
+            const auto project = entry->customData()->value(LegacyProjectKey).trimmed();
+            if (!project.isEmpty()) {
+                record.projects = {project};
+            }
+            record.isAccount = record.type == QStringLiteral("Password") && !record.username.isEmpty()
+                               && record.variable.isEmpty();
+            const auto rotated = QDate::fromString(record.rotated, Qt::ISODate);
+            const auto due = QDate::fromString(record.due, Qt::ISODate);
+            if (rotated.isValid() && due.isValid() && rotated.daysTo(due) > 0) {
+                record.rotationDays = static_cast<int>(rotated.daysTo(due));
+                record.due.clear();
+            }
+        } else {
+            record.isAccount = entry->customData()->value(AccountKey) == QStringLiteral("1");
+            record.projects = decodeList(entry->customData()->value(ProjectTagsKey));
+            record.apps = decodeList(entry->customData()->value(AppTagsKey));
+            record.history = decodeList(entry->customData()->value(HistoryKey));
+            record.rotationDays = entry->customData()->value(RotationDaysKey).toInt();
+            record.updated = entry->customData()->value(UpdatedKey);
+            record.linkedId = QUuid(entry->customData()->value(LinkedIdKey));
+        }
+        normalize(record);
         if (record.id.isNull() || ids.contains(record.id) || !validRecord(record) || !entry->password().isEmpty()
             || (record.payloadShared && (m_shared.generation.isNull() || !record.payloadDigest.isEmpty()))) {
             error = message("The catalog contains an invalid record.");
@@ -259,7 +336,10 @@ void CatalogStore::close()
 
 bool CatalogStore::saveRecord(CatalogRecord& record, QString& error, const SharedVaultReference* shared)
 {
-    if (!isOpen() || !validRecord(record)) {
+    auto replacement = record;
+    normalize(replacement);
+    replacement.updated = QDate::currentDate().toString(Qt::ISODate);
+    if (!isOpen() || !validRecord(replacement)) {
         error = message("Unlock the catalog and enter valid credential metadata.");
         if (shared) {
             discardSharedVault(payloadDirectory(), shared->generation);
@@ -267,7 +347,6 @@ bool CatalogStore::saveRecord(CatalogRecord& record, QString& error, const Share
         return false;
     }
     auto next = m_records;
-    auto replacement = record;
     if (record.id.isNull()) {
         replacement.id = QUuid::createUuid();
         next.append(replacement);
@@ -447,6 +526,27 @@ bool CatalogStore::write(const QVector<CatalogRecord>& records, QString& error, 
             if (!value.isEmpty()) {
                 entry->customData()->set(field.first, value);
             }
+        }
+        if (record.isAccount) {
+            entry->customData()->set(AccountKey, QStringLiteral("1"));
+        }
+        if (!record.projects.isEmpty()) {
+            entry->customData()->set(ProjectTagsKey, encodeList(record.projects));
+        }
+        if (!record.apps.isEmpty()) {
+            entry->customData()->set(AppTagsKey, encodeList(record.apps));
+        }
+        if (!record.history.isEmpty()) {
+            entry->customData()->set(HistoryKey, encodeList(record.history));
+        }
+        if (record.rotationDays > 0) {
+            entry->customData()->set(RotationDaysKey, QString::number(record.rotationDays));
+        }
+        if (!record.updated.isEmpty()) {
+            entry->customData()->set(UpdatedKey, record.updated);
+        }
+        if (!record.linkedId.isNull()) {
+            entry->customData()->set(LinkedIdKey, record.linkedId.toString(QUuid::WithoutBraces));
         }
         entry->setGroup(db.rootGroup());
     }

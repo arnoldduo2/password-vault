@@ -11,6 +11,7 @@
 #include <QJsonObject>
 #include <QSharedPointer>
 #include <QString>
+#include <QStringList>
 #include <QUuid>
 #include <QVector>
 
@@ -21,7 +22,6 @@ namespace ProjectVault
 struct CatalogRecord
 {
     QString name;
-    QString project;
     QString service;
     QString environment;
     QString type;
@@ -42,6 +42,18 @@ struct CatalogRecord
     bool payloadShared = false;
     QUuid payloadId;
     QByteArray payloadDigest;
+    // Schema 2. An account is a login to a site; a developer secret is tagged with its projects.
+    bool isAccount = false;
+    QStringList projects;
+    QStringList apps;
+    // Rotation interval in days: 0 = none, at most 3650. `due` is a legacy date kept for display only.
+    int rotationDays = 0;
+    // ISO date of the last save.
+    QString updated;
+    // ISO dates of value saves, newest first, at most 20.
+    QStringList history;
+    // For an OTP seed: the account record it belongs to.
+    QUuid linkedId;
 };
 
 // Identifies the current generation of the shared Standard-tier vault. Each write produces a new
@@ -54,7 +66,8 @@ struct SharedVaultReference
 
 struct CatalogFilters
 {
-    QString project;
+    // Matches any of a record's project tags.
+    QString tag;
     QString service;
     QString environment;
     QString type;

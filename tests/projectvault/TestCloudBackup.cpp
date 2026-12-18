@@ -47,7 +47,7 @@ int main(int argc, char* argv[])
     require(catalog.open(master, true, error), QStringLiteral("Create fixture catalog"), error);
     ProjectVault::CatalogRecord record;
     record.name = QStringLiteral("Fixture login");
-    record.project = QStringLiteral("Fixture project");
+    record.projects = {QStringLiteral("Fixture project")};
     record.service = QStringLiteral("Fixture service");
     record.environment = QStringLiteral("Development");
     record.type = QStringLiteral("Password");
