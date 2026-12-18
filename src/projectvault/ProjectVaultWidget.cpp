@@ -7,6 +7,7 @@
 #include "BackupService.h"
 #include "CloudBackup.h"
 #include "DeviceProtection.h"
+#include "Navigation.h"
 #include "PayloadStore.h"
 #include "VaultIcons.h"
 #include "gui/osutils/ScreenLockListener.h"
@@ -1271,17 +1272,16 @@ void ProjectVaultWidget::enterWorkspace(bool sample)
 
 void ProjectVaultWidget::refreshChoices()
 {
-    QMap<QString, int> projectCounts;
+    const auto counts = countRecords(m_records);
     QStringList services;
     for (const auto& record : m_records) {
-        for (const auto& tag : record.projects) {
-            projectCounts[tag] += 1;
-        }
         services.append(record.service);
     }
-    QStringList projects = projectCounts.keys();
+    QStringList projects = counts.projects.keys();
+    QStringList apps = counts.apps.keys();
     services.removeDuplicates();
     projects.sort(Qt::CaseInsensitive);
+    apps.sort(Qt::CaseInsensitive);
     services.sort(Qt::CaseInsensitive);
 
     if (m_projectsLayout) {
@@ -1291,29 +1291,36 @@ void ProjectVaultWidget::refreshChoices()
         }
         m_projectButtons.clear();
         const QColor iconColor(m_darkMode ? QStringLiteral("#80D5CB") : QStringLiteral("#005C55"));
-        for (const auto& proj : projects) {
-            const int count = projectCounts.value(proj);
-            auto* btn = new QPushButton(tr("%1  (%2)").arg(proj).arg(count));
+        // Apps are listed after the projects in the same sidebar list until the sidebar is rebuilt.
+        const auto addEntry = [this, &iconColor](const QString& name, int count, bool isApp) {
+            auto* btn = new QPushButton(tr("%1  (%2)").arg(name).arg(count));
             btn->setObjectName(QStringLiteral("navSubItem"));
             btn->setCheckable(true);
-            btn->setProperty("projectName", proj);
-            btn->setToolTip(tr("%1 (%2)").arg(proj).arg(count));
+            btn->setProperty(isApp ? "appName" : "projectName", name);
+            btn->setToolTip(isApp ? tr("App: %1 (%2)").arg(name).arg(count) : tr("%1 (%2)").arg(name).arg(count));
             btn->setIcon(renderNavIcon(NavIcon::ProjectItem, iconColor, 14));
             btn->setIconSize(QSize(14, 14));
-            connect(btn, &QPushButton::clicked, this, [this, proj] {
-                navigateView(View::Project, proj);
+            connect(btn, &QPushButton::clicked, this, [this, name, isApp] {
+                navigateView(isApp ? View::App : View::Project, name);
             });
             m_projectsLayout->addWidget(btn);
             m_projectButtons.append(btn);
+        };
+        for (const auto& proj : projects) {
+            addEntry(proj, counts.projects.value(proj), false);
         }
+        for (const auto& app : apps) {
+            addEntry(app, counts.apps.value(app), true);
+        }
+        const int entries = static_cast<int>(projects.size() + apps.size());
         if (m_projectsHeader) {
-            const auto headerLabel = tr("Projects  (%1)").arg(projects.size());
+            const auto headerLabel = tr("Projects  (%1)").arg(entries);
             m_projectsHeader->setToolTip(headerLabel);
             m_projectsHeader->setText(m_sidebarCollapsed ? QString() : headerLabel);
-            m_projectsHeader->setVisible(!projects.isEmpty());
+            m_projectsHeader->setVisible(entries > 0);
         }
         if (m_projectsContainer) {
-            m_projectsContainer->setVisible(!m_sidebarCollapsed && m_projectsExpanded && !projects.isEmpty());
+            m_projectsContainer->setVisible(!m_sidebarCollapsed && m_projectsExpanded && entries > 0);
         }
     }
 
@@ -1620,7 +1627,8 @@ void ProjectVaultWidget::refreshSidebarIcons()
         m_projectsHeader->setIcon(renderNavIcon(kind, muted, 16));
     }
     for (auto* btn : m_projectButtons) {
-        const bool active = m_view == View::Project && btn->property("projectName").toString() == m_project;
+        const bool active = (m_view == View::Project && btn->property("projectName").toString() == m_project)
+                            || (m_view == View::App && btn->property("appName").toString() == m_app);
         btn->setIcon(renderNavIcon(NavIcon::ProjectItem, active ? accent : muted, 14));
     }
     if (m_railThemeToggle) {
@@ -1822,6 +1830,7 @@ void ProjectVaultWidget::navigateView(View view, const QString& project)
     maskSecret();
     m_view = view;
     m_project = view == View::Project ? project : QString();
+    m_app = view == View::App ? project : QString();
     if (m_navVault) {
         m_navVault->setChecked(view == View::Vault);
     }
@@ -1832,7 +1841,8 @@ void ProjectVaultWidget::navigateView(View view, const QString& project)
         m_navAudit->setChecked(view == View::Audit);
     }
     for (auto* btn : m_projectButtons) {
-        btn->setChecked(view == View::Project && btn->property("projectName").toString() == m_project);
+        btn->setChecked((view == View::Project && btn->property("projectName").toString() == m_project)
+                        || (view == View::App && btn->property("appName").toString() == m_app));
     }
     refreshSidebarIcons();
 
@@ -1848,7 +1858,8 @@ void ProjectVaultWidget::navigateView(View view, const QString& project)
         return;
     }
     m_title->setText(m_view == View::Services ? tr("Connected services")
-                                             : m_view == View::Project ? m_project : tr("All credentials"));
+                                             : m_view == View::Project ? m_project
+                                             : m_view == View::App ? m_app : tr("All credentials"));
     const QSignalBlocker searchBlocker(m_search);
     const QSignalBlocker serviceBlocker(m_service);
     const QSignalBlocker environmentBlocker(m_environment);
@@ -1869,11 +1880,29 @@ int ProjectVaultWidget::selectedRecord() const
 void ProjectVaultWidget::refreshCatalog()
 {
     const auto selected = selectedRecord();
-    const CatalogFilters filters{m_project,
-                                 m_service->currentIndex() ? m_service->currentText() : QString(),
-                                 m_environment->currentIndex() ? m_environment->currentText() : QString(),
-                                 m_type->currentIndex() ? m_type->currentText() : QString()};
-    auto matches = searchCatalog(m_records, m_search->text(), filters);
+    NavSelection selection;
+    if (m_view == View::Project) {
+        selection.category = Category::Project;
+        selection.tag = m_project;
+    } else if (m_view == View::App) {
+        selection.category = Category::App;
+        selection.tag = m_app;
+    }
+    auto matches = itemsFor(m_records, selection, m_search->text());
+    // The service, environment and type combo filters stay until the sidebar and list are rebuilt.
+    const auto service = m_service->currentIndex() ? m_service->currentText() : QString();
+    const auto environment = m_environment->currentIndex() ? m_environment->currentText() : QString();
+    const auto type = m_type->currentIndex() ? m_type->currentText() : QString();
+    matches.erase(std::remove_if(matches.begin(),
+                                 matches.end(),
+                                 [&](int index) {
+                                     const auto& record = m_records[index];
+                                     return (!service.isEmpty() && record.service != service)
+                                            || (!environment.isEmpty()
+                                                && record.environment.compare(environment, Qt::CaseInsensitive) != 0)
+                                            || (!type.isEmpty() && record.type != type);
+                                 }),
+                  matches.end());
     const bool services = m_view == View::Services;
     if (services) {
         std::stable_sort(matches.begin(), matches.end(), [this](int left, int right) {

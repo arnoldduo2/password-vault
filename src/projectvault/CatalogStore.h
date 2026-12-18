@@ -64,16 +64,6 @@ struct SharedVaultReference
     QByteArray digest;
 };
 
-struct CatalogFilters
-{
-    // Matches any of a record's project tags.
-    QString tag;
-    QString service;
-    QString environment;
-    QString type;
-};
-
-QVector<int> searchCatalog(const QVector<CatalogRecord>& records, const QString& query, const CatalogFilters& filters);
 bool validConsoleUrl(const QString& value);
 bool isProductionEnvironment(const QString& environment);
 

@@ -208,8 +208,13 @@ add_unit_test(NAME testprojectvaultpayload
 
 add_unit_test(NAME testprojectvaultcatalog
         SOURCES projectvault/TestCatalogStore.cpp ../src/projectvault/Authenticator.cpp ../src/projectvault/BackupService.cpp
-                ../src/projectvault/CatalogStore.cpp ../src/projectvault/PayloadStore.cpp
+                ../src/projectvault/CatalogStore.cpp ../src/projectvault/Navigation.cpp ../src/projectvault/PayloadStore.cpp
         LIBS keepassxc_core)
+
+add_unit_test(NAME testprojectvaultnavigation
+        SOURCES projectvault/TestNavigation.cpp ../src/projectvault/Navigation.cpp
+        LIBS Qt6::Core)
+target_include_directories(testprojectvaultnavigation PRIVATE ../src)
 
 add_unit_test(NAME testprojectvaultaccess
         SOURCES projectvault/TestAccessController.cpp ../src/projectvault/AccessController.cpp

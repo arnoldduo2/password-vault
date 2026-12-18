@@ -50,7 +50,8 @@ private:
         Vault,
         Services,
         Audit,
-        Project
+        Project,
+        App
     };
 
     QVector<CatalogRecord> sampleRecords() const;
@@ -142,6 +143,7 @@ private:
     QVector<OtpCode> m_otpCodes;
     View m_view = View::Vault;
     QString m_project;
+    QString m_app;
     bool m_revealed = false;
     bool m_sample = false;
     bool m_createCatalog = false;

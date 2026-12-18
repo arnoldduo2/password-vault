@@ -3,6 +3,7 @@
  */
 
 #include "projectvault/CatalogStore.h"
+#include "projectvault/Navigation.h"
 #include "projectvault/BackupService.h"
 #include "projectvault/Authenticator.h"
 #include "projectvault/PayloadStore.h"
@@ -94,14 +95,10 @@ int main(int argc, char** argv)
 
     ProjectVault::CatalogStore other(path);
     require(!other.open(password, false, error), "second writer rejected");
-    const auto matches = ProjectVault::searchCatalog(store.records(), QStringLiteral("synthetic_anthropic_api_key"), {});
+    const auto matches = ProjectVault::itemsFor(store.records(), {}, QStringLiteral("synthetic_anthropic_api_key"));
     require(matches == QVector<int>{0}, "variable-name search");
-    require(ProjectVault::searchCatalog(store.records(), QStringLiteral("test account"), {}).size() == 1, "account search");
-    require(ProjectVault::searchCatalog(store.records(), password, {}).isEmpty(), "password excluded from search");
-    require(ProjectVault::searchCatalog(store.records(),
-                                        QString(),
-                                        {QString(), QString(), QStringLiteral("Production"), QString()}).isEmpty(),
-            "environment filter");
+    require(ProjectVault::itemsFor(store.records(), {}, QStringLiteral("anthropic")).size() == 1, "service search");
+    require(ProjectVault::itemsFor(store.records(), {}, password).isEmpty(), "password excluded from search");
     require(!ProjectVault::validConsoleUrl(QStringLiteral("http://example.test/"))
                 && !ProjectVault::validConsoleUrl(QStringLiteral("https://user@example.test/"))
                 && !ProjectVault::validConsoleUrl(QStringLiteral("https://example.test/?token=sample"))
@@ -352,15 +349,8 @@ int main(int argc, char** argv)
                     && persisted.environment == QStringLiteral("QA sandbox") && persisted.payloadShared
                     && persisted.payloadDigest.isEmpty(),
                 "username, notes, dates, environment and shared marker persist");
-        require(ProjectVault::searchCatalog(catalog.records(), QStringLiteral("synthetic-login@"), {}).size() == 2,
+        require(ProjectVault::itemsFor(catalog.records(), {}, QStringLiteral("synthetic-login@")).size() == 2,
                 "username search");
-        require(ProjectVault::searchCatalog(catalog.records(), QString(), {QString(), QString(), QStringLiteral("qa SANDBOX"), QString()})
-                        .size()
-                    == 2,
-                "custom environment filter");
-        require(ProjectVault::searchCatalog(catalog.records(), QString(), {QString(), QString(), QStringLiteral("Production"), QString()})
-                    .isEmpty(),
-                "custom environment excluded from Production filter");
         require(ProjectVault::isProductionEnvironment(QStringLiteral("prod"))
                     && ProjectVault::isProductionEnvironment(QStringLiteral("PRODUCTION"))
                     && !ProjectVault::isProductionEnvironment(QStringLiteral("Preproduction")),
@@ -663,7 +653,7 @@ int main(int argc, char** argv)
                     && stored.rotationDays == 3650 && stored.linkedId == account.id && stored.updated == tagged.updated
                     && !stored.isAccount && fresh.records()[0].isAccount,
                 "tagsAndHistoryRoundTrip");
-        require(ProjectVault::searchCatalog(fresh.records(), QString(), {QStringLiteral("mobile"), {}, {}, {}}).size() == 1,
+        require(ProjectVault::itemsFor(fresh.records(), {ProjectVault::Page::List, ProjectVault::Category::Project, QStringLiteral("mobile")}, QString()).size() == 1,
                 "tag filter matches any project tag");
 
         // App-only secret round-trips; the same name as project and app tag stays separate; removing the last tag is refused.
@@ -685,7 +675,7 @@ int main(int argc, char** argv)
                 return r.id == appOnly.id;
             });
             require(appIt != reread.cend() && appIt->apps == appOnly.apps && appIt->projects.isEmpty(), "app-only round trip");
-            const auto byTag = ProjectVault::searchCatalog(fresh.records(), QString(), {QStringLiteral("Stripe"), {}, {}, {}});
+            const auto byTag = ProjectVault::itemsFor(fresh.records(), {ProjectVault::Page::List, ProjectVault::Category::Project, QStringLiteral("Stripe")}, QString());
             require(byTag.size() == 1 && fresh.records()[byTag.first()].id == projectNamed.id,
                     "project tag filter ignores an app tag of the same name");
             auto stripped = fresh.records()[byTag.first()];

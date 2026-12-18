@@ -8,6 +8,7 @@ add_library(vaultwerk_ui STATIC
     CloudBackup.cpp
     CloudBackupTransfer.cpp
     DeviceProtection.cpp
+    Navigation.cpp
     PayloadStore.cpp
     ProjectVaultWidget.cpp
     ProtectedClipboard.cpp

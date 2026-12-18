@@ -144,38 +144,6 @@ bool validConsoleUrl(const QString& value)
            && !url.authority().contains(QLatin1Char('@')) && !url.hasQuery() && !url.hasFragment();
 }
 
-QVector<int> searchCatalog(const QVector<CatalogRecord>& records, const QString& query, const CatalogFilters& filters)
-{
-    QVector<int> matches;
-    const auto term = query.trimmed();
-    for (qsizetype i = 0; i < records.size(); ++i) {
-        const auto& record = records[i];
-        if ((!filters.tag.isEmpty() && !record.projects.contains(filters.tag, Qt::CaseInsensitive))
-            || (!filters.service.isEmpty() && record.service != filters.service)
-            || (!filters.environment.isEmpty()
-                && record.environment.compare(filters.environment, Qt::CaseInsensitive) != 0)
-            || (!filters.type.isEmpty() && record.type != filters.type)) {
-            continue;
-        }
-        const QStringList searchable{
-            record.name,
-            record.projects.join(QLatin1Char(' ')),
-            record.apps.join(QLatin1Char(' ')),
-            record.service,
-            record.environment,
-            record.variable,
-            record.account,
-            record.type,
-            record.username};
-        if (term.isEmpty() || std::any_of(searchable.cbegin(), searchable.cend(), [&term](const QString& field) {
-                return field.contains(term, Qt::CaseInsensitive);
-            })) {
-            matches.append(static_cast<int>(i));
-        }
-    }
-    return matches;
-}
-
 CatalogStore::CatalogStore(QString path)
     : m_path(std::move(path))
     , m_lock(m_path + QStringLiteral(".lock"))
