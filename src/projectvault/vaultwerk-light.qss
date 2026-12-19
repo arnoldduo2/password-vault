@@ -1303,3 +1303,15 @@ QLabel#recordFile {
     font-family: "Geist Mono", "Cascadia Mono", Consolas, monospace;
     font-size: 9pt;
 }
+
+/* Toast: a short confirmation over the workspace. */
+QFrame#toast {
+    background-color: #FFFFFF;
+    border: 1px solid #BDC9C6;
+    border-radius: 8px;
+}
+
+QLabel#toastText {
+    color: #181C1C;
+    font-weight: 500;
+}

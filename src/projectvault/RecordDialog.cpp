@@ -164,6 +164,7 @@ private:
     QStringList m_projects;
     QStringList m_apps;
     QString m_filePath;
+    QString m_importedName;
     QFormLayout* m_form = nullptr;
     QPushButton* m_accountKind = nullptr;
     QPushButton* m_secretKind = nullptr;
@@ -636,6 +637,9 @@ void RecordDialog::applyKind()
 
 void RecordDialog::clearFile()
 {
+    if (!m_filePath.isEmpty()) {
+        m_importedName.clear();
+    }
     m_filePath.clear();
     m_file->clear();
     m_file->hide();
@@ -663,6 +667,7 @@ void RecordDialog::importFile()
     case ImportedFile::Kind::Text:
         clearFile();
         m_value->setPlainText(imported.text);
+        m_importedName = info.fileName();
         imported.text.fill(QChar());
         if (!m_existing && !account()) {
             const auto suffix = info.suffix().toLower();
@@ -683,6 +688,7 @@ void RecordDialog::importFile()
     m_paste->setEnabled(false);
     m_generate->hide();
     m_filePath = path;
+    m_importedName = info.fileName();
     m_file->setText(tr("%1 will be stored as a file.").arg(info.fileName()));
     m_file->show();
     m_clearFile->show();
@@ -844,6 +850,9 @@ RecordDraft RecordDialog::takeDraft()
         } else if (m_value->isEnabled()) {
             // The document hands over its text; the editor is cleared right after.
             draft.value = m_value->toPlainText();
+        }
+        if (!draft.filePath.isEmpty() || !draft.value.isEmpty()) {
+            draft.originalName = m_importedName;
         }
         if (isAccount && !blank(m_otpSeed->text())) {
             draft.otpSeed = m_otpSeed->text();

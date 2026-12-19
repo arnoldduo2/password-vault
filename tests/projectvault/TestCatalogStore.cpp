@@ -501,8 +501,8 @@ int main(int argc, char** argv)
             auto key = QSharedPointer<CompositeKey>::create();
             key->addKey(QSharedPointer<PasswordKey>::create(schemaPassword));
             require(raw.open(QIODevice::ReadOnly) && reader.readDatabase(&raw, key, &db), "read raw schema 2 catalog");
-            require(db.metadata()->customData()->value(QStringLiteral("Vaultwerk.Catalog.Schema")) == QStringLiteral("2"),
-                    "schema2IsWritten");
+            require(db.metadata()->customData()->value(QStringLiteral("Vaultwerk.Catalog.Schema")) == QStringLiteral("3"),
+                    "schema3IsWritten");
         }
 
 
@@ -610,6 +610,80 @@ int main(int argc, char** argv)
                         && clamp.records()[2].rotationDays == 0,
                     "stored rotation days are clamped on load");
             clamp.close();
+        }
+
+        // Schema 2 (1.0.0) opens and is upgraded to 3 on the next save, so 1.0.0 refuses it rather than
+        // dropping the original file name. Newer schemas are refused.
+        {
+            const auto upgradePath = schemaRoot.filePath(QStringLiteral("upgrade.kdbx"));
+            const QMap<QString, QString> stored{{QStringLiteral("Title"), QStringLiteral("Env")},
+                                                {QStringLiteral("Type"), QStringLiteral("Env file")},
+                                                {QStringLiteral("ProjectTags"), QStringLiteral("[\"Website\"]")}};
+            writeFixture(upgradePath, schemaPassword, {stored}, QStringLiteral("2"));
+            ProjectVault::CatalogStore upgrade(upgradePath);
+            require(upgrade.open(schemaPassword, false, error) && upgrade.records().size() == 1
+                        && upgrade.records().first().originalName.isEmpty(),
+                    "schema 2 catalog opens");
+            auto named = upgrade.records().first();
+            named.originalName = QStringLiteral(".env.production");
+            require(upgrade.saveRecord(named, error), "save upgraded record");
+            upgrade.close();
+            require(upgrade.open(schemaPassword, false, error)
+                        && upgrade.records().first().originalName == QStringLiteral(".env.production"),
+                    "schema 3 keeps the original file name");
+            upgrade.close();
+            QFile raw(upgradePath);
+            Database db;
+            KeePass2Reader reader;
+            auto key = QSharedPointer<CompositeKey>::create();
+            key->addKey(QSharedPointer<PasswordKey>::create(schemaPassword));
+            require(raw.open(QIODevice::ReadOnly) && reader.readDatabase(&raw, key, &db)
+                        && db.metadata()->customData()->value(QStringLiteral("Vaultwerk.Catalog.Schema"))
+                               == QStringLiteral("3"),
+                    "schema 2 to 3 upgrade is written");
+            const auto futurePath = schemaRoot.filePath(QStringLiteral("future.kdbx"));
+            writeFixture(futurePath, schemaPassword, {stored}, QStringLiteral("4"));
+            ProjectVault::CatalogStore future(futurePath);
+            require(!future.open(schemaPassword, false, error), "a newer schema is refused");
+        }
+
+        // The suggested export name: the imported file's own name, else the record name plus an extension by type.
+        {
+            const auto name = [](const QString& record, const QString& type, const QString& original = {}) {
+                ProjectVault::CatalogRecord exported;
+                exported.name = record;
+                exported.type = type;
+                exported.originalName = original;
+                return ProjectVault::exportFileName(exported);
+            };
+            require(name(QStringLiteral("Website env"), QStringLiteral("Env file"), QStringLiteral(".env"))
+                        == QStringLiteral(".env"),
+                    "original name preserved");
+            require(name(QStringLiteral("Key"), QStringLiteral("API key"), QStringLiteral("notes.txt"))
+                        == QStringLiteral("notes.txt"),
+                    "original name beats the type");
+            require(name(QStringLiteral("Website"), QStringLiteral("Env file")) == QStringLiteral("Website.env"), "env");
+            require(name(QStringLiteral("App config"), QStringLiteral("Config (JSON)"))
+                        == QStringLiteral("App config.json"),
+                    "json");
+            require(name(QStringLiteral("Deploy"), QStringLiteral("SSH private key")) == QStringLiteral("Deploy.pem")
+                        && name(QStringLiteral("TLS"), QStringLiteral("Certificate")) == QStringLiteral("TLS.pem"),
+                    "pem");
+            require(name(QStringLiteral("GitHub codes"), QStringLiteral("Recovery codes"))
+                        == QStringLiteral("GitHub codes.txt"),
+                    "txt");
+            require(name(QStringLiteral("Blob"), QStringLiteral("API key")) == QStringLiteral("Blob.bin"), "bin");
+            require(name(QStringLiteral("prod.env"), QStringLiteral("Env file")) == QStringLiteral("prod.env"),
+                    "extension not doubled");
+            // A name never becomes a path or an invalid Windows file name.
+            require(name(QStringLiteral("a/b\\c:d*e?"), QStringLiteral("API key")) == QStringLiteral("a_b_c_d_e_.bin"),
+                    "unsafe characters replaced");
+            require(name(QStringLiteral("x"), QStringLiteral("API key"), QStringLiteral("..\\..\\evil.exe"))
+                        == QStringLiteral("evil.exe"),
+                    "stored path reduced to its file name");
+            require(name(QStringLiteral("CON"), QStringLiteral("API key")) == QStringLiteral("_CON.bin"), "device name");
+            require(name(QStringLiteral(". . ."), QStringLiteral("API key")) == QStringLiteral("credential.bin"),
+                    "nothing usable left");
         }
 
         ProjectVault::CatalogStore fresh(schemaRoot.filePath(QStringLiteral("fresh.kdbx")));

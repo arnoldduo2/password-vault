@@ -19,6 +19,7 @@
 #include "RecordDialog.h"
 #include "SettingsPage.h"
 #include "Sidebar.h"
+#include "Toast.h"
 #include "VaultFonts.h"
 #include "VaultIcons.h"
 #include "gui/osutils/ScreenLockListener.h"
@@ -347,6 +348,7 @@ ProjectVaultWidget::ProjectVaultWidget(const QString& catalogPath, const QString
 
     m_pages = new QStackedWidget(this);
     setCentralWidget(m_pages);
+    m_toast = new Toast(this);
     m_pages->addWidget(createUnlockPage());
     m_workspace = createWorkspace();
     m_pages->addWidget(m_workspace);
@@ -1999,26 +2001,34 @@ ProjectVaultWidget::approvePayload(const CatalogRecord& record, SecretAction act
 void ProjectVaultWidget::exportPayload()
 {
     const auto index = selectedRecord();
-    if (index < 0 || !m_store->isOpen() || !m_records[index].payloadFile) {
+    // A stored file, or a text value that was imported from a file.
+    if (index < 0 || !m_store->isOpen() || !m_records[index].hasPayload
+        || (!m_records[index].payloadFile && m_records[index].originalName.isEmpty())) {
         return;
     }
     const auto record = m_records[index];
-    const auto path = QFileDialog::getSaveFileName(this, tr("Export credential file"), QStringLiteral("credential.bin"));
+    // The save dialog itself asks before an existing file is replaced.
+    const auto path = QFileDialog::getSaveFileName(this, tr("Export credential file"), exportFileName(record));
     if (path.isEmpty()) {
         return;
     }
-    const QFileInfo target(path);
-    if (target.exists() || target.isSymLink()) {
-        m_inspector->setStatus(tr("Choose a new filename for the exported credential."));
+    if (QFileInfo(path).isSymLink()) {
+        m_inspector->setStatus(tr("Choose a regular file, not a link, for the exported credential."));
         return;
     }
     const auto key = approvePayload(record, SecretAction::Export, tr("Approve file export"));
     if (!key) {
         return;
     }
-    auto bytes = record.payloadShared
-                     ? readSharedFile(m_payloadDirectory, m_store->sharedVault(), payloadForRecord(record).entryId, key)
-                     : readPayloadFile(m_payloadDirectory, payloadForRecord(record), key, m_records[index].payloadDigest);
+    std::optional<QByteArray> bytes;
+    if (record.payloadFile) {
+        bytes = record.payloadShared
+                    ? readSharedFile(m_payloadDirectory, m_store->sharedVault(), payloadForRecord(record).entryId, key)
+                    : readPayloadFile(m_payloadDirectory, payloadForRecord(record), key, m_records[index].payloadDigest);
+    } else if (auto text = readTextValue(m_records[index], key)) {
+        bytes = text->toUtf8();
+        text->fill(QChar());
+    }
     if (!bytes) {
         m_inspector->setStatus(tr("Could not unlock the credential file."));
         return;
@@ -2026,9 +2036,15 @@ void ProjectVaultWidget::exportPayload()
     QSaveFile file(path);
     file.setDirectWriteFallback(false);
     const auto written = file.open(QIODevice::WriteOnly) && file.write(*bytes) == bytes->size()
-                         && !QFileInfo::exists(path) && !QFileInfo(path).isSymLink() && file.commit();
+                         && !QFileInfo(path).isSymLink() && file.commit();
     bytes->fill(0);
     m_inspector->setStatus(written ? tr("Credential file exported.") : tr("Could not write the exported credential file."));
+    if (written) {
+        const QFileInfo exported(path);
+        m_toast->showMessage(tr("Exported %1 to %2").arg(exported.fileName(),
+                                                         QDir::toNativeSeparators(exported.absolutePath())),
+                             exported.absolutePath());
+    }
 }
 
 bool ProjectVaultWidget::publishSecret(const QString& text)
@@ -2236,7 +2252,8 @@ void ProjectVaultWidget::deleteCredential()
     }
 }
 
-void ProjectVaultWidget::storeValues(QString& value, const QString& filePath, QString& otpSeed)
+void ProjectVaultWidget::storeValues(QString& value, const QString& filePath, QString& otpSeed,
+                                     const QString& originalName)
 {
     const ScopedWipe wipeValue(value);
     const ScopedWipe wipeSeed(otpSeed);
@@ -2257,12 +2274,15 @@ void ProjectVaultWidget::storeValues(QString& value, const QString& filePath, QS
     QSharedPointer<CompositeKey> key;
     bool sharedApprovalAsked = false;
     if (hasValue && !shared) {
-        valueSaved = storeIndependentValue(value, filePath);
+        valueSaved = storeIndependentValue(value, filePath, originalName);
     } else if (hasValue || hasSeed) {
         sharedApprovalAsked = true;
         key = approveSharedWrite(record);
         if (key && hasValue) {
             auto current = m_records[selectedRecord()];
+            if (!originalName.isEmpty()) {
+                current.originalName = originalName;
+            }
             valueSaved = writeSharedValue(current, value, filePath, key);
         }
     }
@@ -2440,7 +2460,7 @@ bool ProjectVaultWidget::storeLinkedSeed(const CatalogRecord& account, QString& 
     return false;
 }
 
-bool ProjectVaultWidget::storeIndependentValue(QString& value, const QString& filePath)
+bool ProjectVaultWidget::storeIndependentValue(QString& value, const QString& filePath, const QString& originalName)
 {
     const ScopedWipe wipeValue(value);
     const auto index = selectedRecord();
@@ -2590,6 +2610,9 @@ bool ProjectVaultWidget::storeIndependentValue(QString& value, const QString& fi
     const bool replacing = record.hasPayload;
     record.hasPayload = true;
     record.payloadId = reference.vaultId;
+    if (!originalName.isEmpty()) {
+        record.originalName = originalName;
+    }
     markRotated(record, QDate::currentDate());
     QString saveError;
     if (!m_store->saveRecord(record, saveError)) {
@@ -2690,7 +2713,7 @@ void ProjectVaultWidget::editMetadata(bool add, const QString& focusField)
         return;
     }
     if (const auto current = selectedRecord(); current >= 0 && m_records[current].id == record.id) {
-        storeValues(draft->value, draft->filePath, draft->otpSeed);
+        storeValues(draft->value, draft->filePath, draft->otpSeed, draft->originalName);
     }
 }
 
@@ -2701,6 +2724,8 @@ void ProjectVaultWidget::lock()
     }
     m_idle->stop();
     m_backupSchedule->stop();
+    // It names an exported file, so it does not stay over the unlock page.
+    m_toast->hide();
     m_pages->setCurrentIndex(0);
     maskSecret();
     for (auto* dialog : findChildren<QDialog*>()) {

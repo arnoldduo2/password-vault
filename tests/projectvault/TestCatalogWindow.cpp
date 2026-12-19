@@ -43,6 +43,7 @@
 #include <QRegularExpression>
 #include <QSettings>
 #include <QFile>
+#include <QFileDialog>
 #include <QTemporaryDir>
 #include <QTimer>
 
@@ -3099,6 +3100,92 @@ int main(int argc, char** argv)
         }
     }
 
+    // Export: a text value imported from a file is offered under its own name, a confirmed overwrite replaces the
+    // file, and the toast stays when the inspector masks.
+    {
+        using Access = ProjectVault::ProjectVaultWidgetTestAccess;
+        QTemporaryDir exports;
+        const auto source = exports.filePath(QStringLiteral("synthetic.env"));
+        const QByteArray contents("SYNTHETIC_A=1\nSYNTHETIC_B=two\n");
+        QFile input(source);
+        if (!input.open(QIODevice::WriteOnly) || input.write(contents) != contents.size()) {
+            qFatal("Could not write the import fixture");
+        }
+        input.close();
+        const auto fileDialog = [] { return qobject_cast<QFileDialog*>(QApplication::activeModalWidget()); };
+        const auto chooseFile = [&](const QString& path, QString* suggested) {
+            whenShown([fileDialog]() -> QWidget* { return fileDialog(); }, [path, suggested](QWidget* shown) {
+                auto* dialog = qobject_cast<QFileDialog*>(shown);
+                if (suggested) {
+                    *suggested = QFileInfo(dialog->selectedFiles().value(0)).fileName();
+                }
+                dialog->selectFile(path);
+                static_cast<QDialog*>(dialog)->accept();
+            });
+        };
+        answerStore({password});
+        QTimer::singleShot(0, [&] {
+            auto* dialog = recordDialog();
+            button(*dialog, QStringLiteral("Developer secret"))->click();
+            chooseFile(source, nullptr);
+            field<QPushButton>(dialog, "recordImport")->click();
+            field<QLineEdit>(dialog, "recordName")->setText(QStringLiteral("Synthetic imported env"));
+            addTag(dialog, "project", QStringLiteral("New project"));
+            saveDialog(dialog);
+        });
+        button(reopened, QStringLiteral("New secret"))->click();
+        const auto imported = Access::records(reopened).last();
+        if (imported.originalName != QStringLiteral("synthetic.env") || imported.payloadFile || !imported.hasPayload) {
+            qFatal("Importing did not keep the original file name");
+        }
+        const auto exportTo = [&](const QString& path, bool overwrite) {
+            QString suggested;
+            bool confirmed = false;
+            chooseFile(path, &suggested);
+            if (overwrite) {
+                whenShown([] { return qobject_cast<QMessageBox*>(QApplication::activeModalWidget()); },
+                          [&confirmed](QWidget* shown) {
+                              confirmed = true;
+                              qobject_cast<QMessageBox*>(shown)->button(QMessageBox::Yes)->click();
+                          });
+            }
+            whenShown(
+                [] {
+                    auto* widget = qobject_cast<QInputDialog*>(QApplication::activeModalWidget());
+                    return widget && widget->isVisible() ? widget : nullptr;
+                },
+                [&password](QWidget* shown) {
+                    auto* dialog = qobject_cast<QInputDialog*>(shown);
+                    dialog->setTextValue(password);
+                    dialog->accept();
+                });
+            button(reopened, QStringLiteral("Export file"))->click();
+            QFile exported(path);
+            if (suggested != QStringLiteral("synthetic.env") || confirmed != overwrite
+                || !exported.open(QIODevice::ReadOnly) || exported.readAll() != contents) {
+                qFatal("Export failed: suggested %s, overwrite asked %d", qPrintable(suggested), confirmed);
+            }
+        };
+        const auto target = exports.filePath(QStringLiteral("out.env"));
+        exportTo(target, false);
+        QFile stale(target);
+        if (!stale.open(QIODevice::WriteOnly) || stale.write("stale") != 5) {
+            qFatal("Could not write the stale export");
+        }
+        stale.close();
+        exportTo(target, true);
+        auto* toast = reopened.findChild<QFrame*>(QStringLiteral("toast"));
+        auto* toastText = reopened.findChild<QLabel*>(QStringLiteral("toastText"));
+        if (!toast || !toast->isVisible() || !toastText->text().contains(QStringLiteral("out.env"))
+            || !findButton(*toast, QStringLiteral("Open folder"))) {
+            qFatal("No export confirmation was shown");
+        }
+        credentials(reopened)->setCurrentRow(0);
+        if (!toast->isVisible()) {
+            qFatal("Masking removed the export confirmation");
+        }
+    }
+
     // Independent vault: replacing the value through Edit asks for its own password once.
     {
         navEntry(reopened, QStringLiteral("All items"))->click();
@@ -3127,6 +3214,9 @@ int main(int argc, char** argv)
     }
     if (credentials(reopened)->isVisible()) {
         qFatal("Idle timeout did not lock the catalog");
+    }
+    if (reopened.findChild<QFrame*>(QStringLiteral("toast"))->isVisible()) {
+        qFatal("Lock left the export confirmation on screen");
     }
     return 0;
 }

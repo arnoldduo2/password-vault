@@ -23,6 +23,7 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
 #include <QStringList>
@@ -35,7 +36,9 @@ namespace ProjectVault
 namespace
 {
 const auto SchemaKey = QStringLiteral("Vaultwerk.Catalog.Schema");
-const auto SchemaValue = QStringLiteral("2");
+// 3 added OriginalName; a build that only knows 2 would drop it on its next save, so it must refuse the file.
+const auto SchemaValue = QStringLiteral("3");
+const auto PreviousSchemaValue = QStringLiteral("2");
 const auto LegacySchemaValue = QStringLiteral("1");
 const auto ProjectTagsKey = QStringLiteral("ProjectTags");
 const auto AppTagsKey = QStringLiteral("AppTags");
@@ -69,6 +72,7 @@ const QPair<QString, QString CatalogRecord::*> Fields[] = {
     {QStringLiteral("Account"), &CatalogRecord::account},
     {QStringLiteral("ConsoleUrl"), &CatalogRecord::consoleUrl},
     {QStringLiteral("Username"), &CatalogRecord::username},
+    {QStringLiteral("OriginalName"), &CatalogRecord::originalName},
 };
 
 QString message(const char* text)
@@ -145,6 +149,41 @@ bool validConsoleUrl(const QString& value)
            && !url.authority().contains(QLatin1Char('@')) && !url.hasQuery() && !url.hasFragment();
 }
 
+QString exportFileName(const CatalogRecord& record)
+{
+    // Trims spaces and trailing dots and replaces what a Windows file name cannot hold.
+    const auto safe = [](QString name) {
+        static const QRegularExpression unsafe(QStringLiteral("[\\x00-\\x1F<>:\"/\\\\|?*]"));
+        name = name.replace(unsafe, QStringLiteral("_")).trimmed();
+        while (name.endsWith(QLatin1Char('.')) || name.endsWith(QLatin1Char(' '))) {
+            name.chop(1);
+        }
+        static const QRegularExpression device(QStringLiteral("^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\\..*)?$"),
+                                               QRegularExpression::CaseInsensitiveOption);
+        return device.match(name).hasMatch() ? QLatin1Char('_') + name : name;
+    };
+    // Only the last path part of a stored name is used, whatever the catalog holds.
+    auto original = record.originalName;
+    original.replace(QLatin1Char('\\'), QLatin1Char('/'));
+    original = safe(original.section(QLatin1Char('/'), -1));
+    if (!original.isEmpty()) {
+        return original;
+    }
+    const auto is = [&record](const char* type) {
+        return record.type.compare(QLatin1String(type), Qt::CaseInsensitive) == 0;
+    };
+    const auto extension = is("Env file")                                   ? QStringLiteral(".env")
+                           : is("Config (JSON)")                            ? QStringLiteral(".json")
+                           : is("SSH private key") || is("Certificate")     ? QStringLiteral(".pem")
+                           : is("Recovery codes") || is("Secure note")      ? QStringLiteral(".txt")
+                                                                            : QStringLiteral(".bin");
+    auto name = safe(record.name);
+    if (name.isEmpty()) {
+        name = QStringLiteral("credential");
+    }
+    return name.endsWith(extension, Qt::CaseInsensitive) ? name : name + extension;
+}
+
 CatalogStore::CatalogStore(QString path)
     : m_path(std::move(path))
     , m_lock(m_path + QStringLiteral(".lock"))
@@ -217,7 +256,8 @@ bool CatalogStore::open(const QString& password, bool create, QString& error)
         return false;
     }
     const auto schema = db.metadata()->customData()->value(SchemaKey);
-    if ((schema != SchemaValue && schema != LegacySchemaValue) || !db.rootGroup()->children().isEmpty()) {
+    if ((schema != SchemaValue && schema != PreviousSchemaValue && schema != LegacySchemaValue)
+        || !db.rootGroup()->children().isEmpty()) {
         error = message("This file is not a supported Vaultwerk catalog.");
         close();
         return false;

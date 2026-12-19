@@ -674,7 +674,7 @@ void InspectorPane::showRecord(const CatalogRecord& record, const QVector<Findin
     m_policy->setText(policyText(record));
 
     // Actions.
-    m_export->setVisible(!m_sample && record.payloadFile);
+    m_export->setVisible(!m_sample && record.hasPayload && (record.payloadFile || !record.originalName.isEmpty()));
     m_delete->setVisible(!m_sample);
 
     fillHistory(record, findings);

@@ -21,6 +21,7 @@ add_library(vaultwerk_ui STATIC
     ProtectedClipboard.cpp
     RecordDialog.cpp
     SettingsPage.cpp
+    Toast.cpp
     Sidebar.cpp
     VaultFonts.cpp
     VaultIcons.cpp

@@ -27,6 +27,8 @@ struct RecordDraft
     QString value;
     QString otpSeed;
     QString filePath;
+    // The imported file's name, when the value or file came from "Import file". Stored with the value.
+    QString originalName;
 };
 
 // How an imported file is kept: Text (one value for the editor, in `text`; the caller wipes it), File (stored

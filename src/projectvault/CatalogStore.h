@@ -54,6 +54,8 @@ struct CatalogRecord
     QStringList history;
     // For an OTP seed: the account record it belongs to.
     QUuid linkedId;
+    // Schema 3. The name of the file the value was imported from; only used to suggest the export name.
+    QString originalName;
 };
 
 // Identifies the current generation of the shared Standard-tier vault. Each write produces a new
@@ -65,6 +67,9 @@ struct SharedVaultReference
 };
 
 bool validConsoleUrl(const QString& value);
+// The file name to suggest when exporting a record's value: the imported file's name, else the record name
+// with an extension by type. Always a plain file name Windows accepts.
+QString exportFileName(const CatalogRecord& record);
 bool isProductionEnvironment(const QString& environment);
 
 class CatalogStore

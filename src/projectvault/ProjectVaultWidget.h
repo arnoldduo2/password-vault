@@ -40,6 +40,7 @@ class InspectorPane;
 class ItemListPane;
 class OverviewPage;
 class SettingsPage;
+class Toast;
 class Sidebar;
 
 // Controller: owns the catalog, every secret action (reveal, copy, store, approve, mask) and the pages.
@@ -85,9 +86,9 @@ private:
     bool publishSecret(const QString& text);
     // Stores the values from the add/edit dialog for the selected record: its value (text or a file) and, for an
     // account, a 2FA seed as a linked OTP seed record. Every secret argument is wiped.
-    void storeValues(QString& value, const QString& filePath, QString& otpSeed);
+    void storeValues(QString& value, const QString& filePath, QString& otpSeed, const QString& originalName);
     // Independent vault: the record's own KDBX file and password. Returns true when the value was saved.
-    bool storeIndependentValue(QString& value, const QString& filePath);
+    bool storeIndependentValue(QString& value, const QString& filePath, const QString& originalName);
     // Standard tier: asks for the catalog password (and the Authenticator code) before a shared-vault write.
     QSharedPointer<CompositeKey> approveSharedWrite(const CatalogRecord& record);
     bool writeSharedValue(CatalogRecord& record, QString& value, const QString& filePath, const QSharedPointer<CompositeKey>& key);
@@ -179,6 +180,7 @@ private:
     AuditPage* m_auditPage = nullptr;
     GeneratorPage* m_generatorPage = nullptr;
     SettingsPage* m_settingsPage = nullptr;
+    Toast* m_toast = nullptr;
     Sidebar* m_sidebar = nullptr;
     ItemListPane* m_list = nullptr;
     InspectorPane* m_inspector = nullptr;
