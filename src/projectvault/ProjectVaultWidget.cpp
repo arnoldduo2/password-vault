@@ -863,7 +863,8 @@ void ProjectVaultWidget::cloudBackupSettings()
         }
     });
     connect(upload, &QPushButton::clicked, &dialog, [&] {
-        if (!confirmCatalogPassword(&dialog, tr("Upload encrypted backup"))) {
+        if (!confirmCatalogPassword(&dialog, tr("Upload encrypted backup"))
+            || !approveBackup(&dialog, tr("Upload encrypted backup"))) {
             return;
         }
         bool accepted = false;
@@ -980,6 +981,9 @@ void ProjectVaultWidget::automaticBackupSettings()
         if (password.isEmpty() || !m_store->isOpen() || !m_store->usesKey(*masterKey(password))) {
             password.fill(QChar());
             status->setText(tr("Enter the current catalog password to change automatic backups."));
+            return;
+        }
+        if (enabled->isChecked() && !approveBackup(&dialog, tr("Automatic backups"))) {
             return;
         }
         auto protectedPassword = settings.value(QStringLiteral("password")).toByteArray();
@@ -1262,7 +1266,8 @@ bool ProjectVaultWidget::approveAuthenticator(const CatalogRecord& record, Secre
 bool ProjectVaultWidget::approveSecondFactor(const std::string& requestId,
                                              SecretAction action,
                                              const std::function<bool()>& stillCurrent,
-                                             const std::function<void(const QString&)>& report)
+                                             const std::function<void(const QString&)>& report,
+                                             bool acceptRecovery)
 {
     const auto state = m_store->authenticator();
     if (state.isEmpty()) {
@@ -1280,19 +1285,26 @@ bool ProjectVaultWidget::approveSecondFactor(const std::string& requestId,
     bool accepted = false;
     auto code = promptText(this,
                            tr("Authenticator approval"),
-                           tr("Current six-digit code"),
+                           acceptRecovery ? tr("Current six-digit code, or a recovery code")
+                                          : tr("Current six-digit code"),
                            QLineEdit::Password,
                            {},
                            &accepted,
-                           380,
-                           6);
+                           440,
+                           acceptRecovery ? 0 : 6);
     if (!accepted || !stillCurrent() || !m_store->isOpen() || !m_access.consume(request, requestId, action)) {
         code.fill(QChar());
         m_access.invalidate();
         return false;
     }
     QString error;
-    const auto approved = Authenticator::approve(*m_store, code, QDateTime::currentSecsSinceEpoch(), error);
+    bool approved = false;
+    if (acceptRecovery && code.size() != 6) {
+        approved = Authenticator::matchesRecoveryCode(*m_store, code) || m_store->matchesSecret(parseRecoveryKey(code));
+        error = tr("That recovery code does not match.");
+    } else {
+        approved = Authenticator::approve(*m_store, code, QDateTime::currentSecsSinceEpoch(), error);
+    }
     code.fill(QChar());
     if (!approved) {
         report(error);
@@ -1353,7 +1365,8 @@ void ProjectVaultWidget::runAudit()
         report(tr("Wrong catalog password. No values were read; passwords stay unchecked."));
         return;
     }
-    if (!approveSecondFactor(requestId, SecretAction::Audit, onAuditPage, report) || !onAuditPage()) {
+    if (!requireFactors(factorsFor(GatedAction::Reveal), SecretAction::Audit, requestId, onAuditPage, report)
+        || !onAuditPage()) {
         return;
     }
     // Only Standard accounts with a stored text value. Independent-tier records are never opened.
@@ -1389,7 +1402,8 @@ void ProjectVaultWidget::saveBackup()
         tr("Save encrypted backup"),
         QStringLiteral("Vaultwerk-%1.vwbak").arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd-HHmmss"))),
         tr("Vaultwerk backup (*.vwbak)"));
-    if (path.isEmpty() || !confirmCatalogPassword(this, tr("Save encrypted backup"))) {
+    if (path.isEmpty() || !confirmCatalogPassword(this, tr("Save encrypted backup"))
+        || !approveBackup(this, tr("Save encrypted backup"))) {
         return;
     }
     bool accepted = false;
@@ -1573,8 +1587,11 @@ void ProjectVaultWidget::unlockWith(QByteArray& secret)
     const bool opened = m_store->open(m_password->text(), m_createCatalog, error, secret);
     secret.fill(0);
     if (opened) {
-        enterWorkspace(false);
-        return;
+        if (!factorsFor(GatedAction::Unlock).contains(Factor::Authenticator) || verifyUnlockCode(error)) {
+            enterWorkspace(false);
+            return;
+        }
+        m_store->close();
     }
     updateUnlockPage();
     m_unlockStatus->setText(error);
@@ -1620,17 +1637,143 @@ QByteArray ProjectVaultWidget::askRecoveryKey(QWidget* parent, const QString& pr
     return entered ? parseRecoveryKey(text) : QByteArray();
 }
 
-void ProjectVaultWidget::refreshHelloSettings()
+void ProjectVaultWidget::refreshSignInSettings()
 {
     const bool open = !m_sample && m_store->isOpen();
     const bool enabled = open && m_store->isProtected();
-    m_settingsPage->setHello(open, enabled, open && !enabled ? hello().unavailableReason() : QString());
+    const auto unavailable = open && !enabled ? hello().unavailableReason() : QString();
+    m_settingsPage->setRequirements(open, open ? m_store->signInPolicy() : QJsonObject(), enabled,
+                                    open && authenticatorEnrolled());
+    m_settingsPage->setHello(open, enabled, unavailable);
+}
+
+bool ProjectVaultWidget::authenticatorEnrolled() const
+{
+    return !m_store->authenticator().isEmpty();
+}
+
+QSet<Factor> ProjectVaultWidget::factorsFor(GatedAction action) const
+{
+    QSet<Factor> factors;
+    for (const auto factor : AllFactors) {
+        if (factorRequired(m_store->signInPolicy(), action, factor, authenticatorEnrolled())) {
+            factors.insert(factor);
+        }
+    }
+    // A vault that once required the authenticator but has lost its settings still refuses until it is set up.
+    if (action != GatedAction::Unlock && !authenticatorEnrolled()
+        && BackupService::authenticatorRequired(m_storageRoot)) {
+        factors.insert(Factor::Authenticator);
+    }
+    return factors;
+}
+
+bool ProjectVaultWidget::requireFactors(const QSet<Factor>& factors,
+                                        SecretAction action,
+                                        const std::string& requestId,
+                                        const std::function<bool()>& stillCurrent,
+                                        const std::function<void(const QString&)>& report)
+{
+    // Hello first: its system dialog deactivates the window, which drops pending approvals.
+    if (factors.contains(Factor::Hello) && m_store->isProtected() && !verifyHello(stillCurrent, report)) {
+        return false;
+    }
+    if (factors.contains(Factor::Authenticator)
+        && !approveSecondFactor(requestId, action, stillCurrent, report, true)) {
+        return false;
+    }
+    return m_store->isOpen() && stillCurrent();
+}
+
+bool ProjectVaultWidget::verifyHello(const std::function<bool()>& stillCurrent,
+                                     const std::function<void(const QString&)>& report)
+{
+    QString problem = hello().unavailableReason();
+    bool verified = false;
+    if (problem.isEmpty()) {
+        duringHelloPrompt([&] { verified = !hello().sign(randomGen()->randomArray(32), false, problem).isEmpty(); });
+    }
+    if (!m_store->isOpen() || !stillCurrent()) {
+        return false;
+    }
+    if (verified) {
+        return true;
+    }
+    bool entered = false;
+    auto secret = askRecoveryKey(this, problem, &entered);
+    const bool matches = m_store->isOpen() && stillCurrent() && m_store->matchesSecret(secret);
+    secret.fill(0);
+    if (!matches && m_store->isOpen()) {
+        report(entered ? tr("That recovery key does not belong to this vault.") : problem);
+    }
+    return matches;
+}
+
+bool ProjectVaultWidget::verifyUnlockCode(QString& problem)
+{
+    bool accepted = false;
+    auto code = promptText(this,
+                           tr("Authenticator approval"),
+                           tr("Current six-digit code, or a recovery code"),
+                           QLineEdit::Password,
+                           {},
+                           &accepted,
+                           440);
+    const ScopedWipe wipeCode(code);
+    if (!accepted || !m_store->isOpen()) {
+        problem = tr("Unlocking also needs your Authenticator code.");
+        return false;
+    }
+    if (code.size() == 6 && !m_store->authenticator().value(QStringLiteral("recoveryRequired")).toBool()) {
+        return Authenticator::approve(*m_store, code, QDateTime::currentSecsSinceEpoch(), problem);
+    }
+    if (Authenticator::matchesRecoveryCode(*m_store, code) || m_store->matchesSecret(parseRecoveryKey(code))) {
+        return true;
+    }
+    problem = tr("That code does not match.");
+    return false;
+}
+
+bool ProjectVaultWidget::approveBackup(QWidget* parent, const QString& title)
+{
+    return requireFactors(backupFactors(m_store->signInPolicy()), SecretAction::Export, "backup",
+                          [this] { return m_store->isOpen(); },
+                          [parent, &title](const QString& text) { QMessageBox::warning(parent, title, text); });
+}
+
+void ProjectVaultWidget::saveRequirements(const QJsonObject& policy)
+{
+    maskSecret();
+    const auto title = tr("Sign-in requirements");
+    if (m_sample || !m_store->isOpen()) {
+        return;
+    }
+    if (policy != m_store->signInPolicy()) {
+        auto password = askCatalogPassword(this, title);
+        const ScopedWipe wipePassword(password);
+        const auto report = [this, &title](const QString& text) { QMessageBox::warning(this, title, text); };
+        // Changing the rules takes the strictest set that is ticked now.
+        if (!password.isEmpty()
+            && requireFactors(strictestFactors(m_store->signInPolicy(), authenticatorEnrolled()), SecretAction::Edit,
+                              "requirements", [this] { return m_store->isOpen(); }, report)) {
+            QString error;
+            if (m_store->saveSignInPolicy(policy, error)) {
+                m_toast->showMessage(tr("Sign-in requirements saved."));
+            } else {
+                report(error);
+            }
+        }
+    }
+    if (m_store->isOpen()) {
+        refreshSignInSettings();
+    }
 }
 
 void ProjectVaultWidget::toggleHello()
 {
     maskSecret();
     if (m_sample || !m_store->isOpen()) {
+        refreshSignInSettings();
         return;
     }
     if (m_store->isProtected()) {
@@ -1638,7 +1781,9 @@ void ProjectVaultWidget::toggleHello()
     } else {
         enableHello();
     }
-    refreshHelloSettings();
+    if (m_store->isOpen()) {
+        refreshSignInSettings();
+    }
 }
 
 void ProjectVaultWidget::enableHello()
@@ -1650,7 +1795,10 @@ void ProjectVaultWidget::enableHello()
     }
     auto password = askCatalogPassword(this, title);
     const ScopedWipe wipePassword(password);
-    if (password.isEmpty()) {
+    if (password.isEmpty()
+        || !requireFactors(strictestFactors(m_store->signInPolicy(), authenticatorEnrolled()), SecretAction::Edit,
+                           "hello", [this] { return m_store->isOpen(); },
+                           [this, &title](const QString& text) { QMessageBox::warning(this, title, text); })) {
         return;
     }
     auto secret = newVaultSecret();
@@ -1689,10 +1837,19 @@ void ProjectVaultWidget::disableHello()
     const auto title = tr("Turn off Windows Hello");
     auto password = askCatalogPassword(this, title);
     const ScopedWipe wipePassword(password);
-    if (password.isEmpty()) {
+    if (password.isEmpty()
+        || !requireFactors(strictestFactors(m_store->signInPolicy(), authenticatorEnrolled()), SecretAction::Edit,
+                           "hello", [this] { return m_store->isOpen(); },
+                           [this, &title](const QString& text) { QMessageBox::warning(this, title, text); })) {
         return;
     }
     QString error;
+    // Its ticks go first, so turning it on again starts from a clean grid.
+    const auto policy = withoutFactor(m_store->signInPolicy(), Factor::Hello);
+    if (policy != m_store->signInPolicy() && !m_store->saveSignInPolicy(policy, error)) {
+        QMessageBox::warning(this, title, error);
+        return;
+    }
     if (!m_store->setProtection(password, {}, {}, error)) {
         QMessageBox::warning(this, title, error);
         return;
@@ -1853,7 +2010,11 @@ QWidget* ProjectVaultWidget::createWorkspace()
     connect(m_settingsPage, &SettingsPage::automaticBackupsRequested, this, &ProjectVaultWidget::automaticBackupSettings);
     connect(m_settingsPage, &SettingsPage::restoreRequested, this, &ProjectVaultWidget::restoreBackup);
     connect(m_settingsPage, &SettingsPage::cloudBackupsRequested, this, &ProjectVaultWidget::cloudBackupSettings);
-    connect(m_settingsPage, &SettingsPage::authenticatorRequested, this, &ProjectVaultWidget::configureAuthenticator);
+    connect(m_settingsPage, &SettingsPage::authenticatorRequested, this, [this] {
+        configureAuthenticator();
+        refreshSignInSettings();
+    });
+    connect(m_settingsPage, &SettingsPage::requirementsSaveRequested, this, &ProjectVaultWidget::saveRequirements);
     connect(m_settingsPage, &SettingsPage::themeToggleRequested, this, &ProjectVaultWidget::toggleTheme);
     connect(m_settingsPage, &SettingsPage::importRequested, this, &ProjectVaultWidget::importPasswords);
     connect(m_settingsPage, &SettingsPage::helloToggleRequested, this, &ProjectVaultWidget::toggleHello);
@@ -1979,7 +2140,7 @@ void ProjectVaultWidget::navigate(const NavSelection& selection)
         m_views->setCurrentWidget(m_generatorPage);
         break;
     case Page::Settings:
-        refreshHelloSettings();
+        refreshSignInSettings();
         m_views->setCurrentWidget(m_settingsPage);
         break;
     case Page::List:
@@ -2246,7 +2407,17 @@ ProjectVaultWidget::approvePayload(const CatalogRecord& record, SecretAction act
         m_inspector->setStatus(tr("Enter the catalog password. Standard credentials open with it."));
         return {};
     }
-    if (!approveAuthenticator(record, action)) {
+    if (action == SecretAction::Reveal || action == SecretAction::Copy || action == SecretAction::Export) {
+        const auto row = action == SecretAction::Export ? GatedAction::Export : GatedAction::Reveal;
+        const auto stillSelected = [this, recordId = record.id] {
+            const auto index = selectedRecord();
+            return index >= 0 && m_records[index].id == recordId;
+        };
+        if (!requireFactors(factorsFor(row), action, id, stillSelected,
+                            [this](const QString& text) { m_inspector->setStatus(text); })) {
+            return {};
+        }
+    } else if (!approveAuthenticator(record, action)) {
         return {};
     }
     const auto afterAuth = selectedRecord();

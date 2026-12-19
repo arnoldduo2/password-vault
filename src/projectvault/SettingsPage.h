@@ -5,8 +5,12 @@
 #ifndef PROJECTVAULT_SETTINGSPAGE_H
 #define PROJECTVAULT_SETTINGSPAGE_H
 
+#include "SignInPolicy.h"
+
+#include <QJsonObject>
 #include <QWidget>
 
+class QCheckBox;
 class QLabel;
 class QPushButton;
 class QVBoxLayout;
@@ -27,6 +31,8 @@ public:
     void setDarkMode(bool dark);
     // `unavailable` says why Windows Hello cannot be turned on here; empty when it can.
     void setHello(bool vaultOpen, bool enabled, const QString& unavailable);
+    // Fills the sign-in grid. A factor that is not set up cannot be ticked.
+    void setRequirements(bool vaultOpen, const QJsonObject& policy, bool helloOn, bool authenticatorEnrolled);
 
 signals:
     void saveBackupRequested();
@@ -36,12 +42,15 @@ signals:
     void importRequested();
     void authenticatorRequested();
     void helloToggleRequested();
+    // The stored policy with the ticks of the grid applied.
+    void requirementsSaveRequested(const QJsonObject& policy);
     void themeToggleRequested();
 
 private:
     // Appends a titled card and returns its layout for the section's controls.
     QVBoxLayout* addSection(const QString& title, const QString& description);
     QPushButton* addButton(QVBoxLayout* section, const QString& text);
+    void addRequirementsSection();
 
     QVBoxLayout* m_sections = nullptr;
     QPushButton* m_saveBackup = nullptr;
@@ -49,6 +58,9 @@ private:
     QPushButton* m_theme = nullptr;
     QLabel* m_helloStatus = nullptr;
     QPushButton* m_hello = nullptr;
+    QPushButton* m_saveRequirements = nullptr;
+    QCheckBox* m_factors[std::size(AllGatedActions)][std::size(AllFactors)] = {};
+    QJsonObject m_policy;
 };
 } // namespace ProjectVault
 

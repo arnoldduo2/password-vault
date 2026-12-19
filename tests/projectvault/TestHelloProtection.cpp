@@ -10,6 +10,7 @@
 #include "projectvault/CatalogStore.h"
 #include "projectvault/ImportService.h"
 #include "projectvault/PayloadStore.h"
+#include "projectvault/SignInPolicy.h"
 
 #include <QCoreApplication>
 #include <QFile>
@@ -267,6 +268,39 @@ void testBackupRestoreAndImport()
     auto old = prepare(plainBackup, {}, {});
     require(old && !old->isProtected(), "old backup");
 }
+
+// Nothing ticked means today's behaviour; a saved choice is kept in the encrypted catalog.
+void testSignInPolicy()
+{
+    const QJsonObject none;
+    for (const auto action : {GatedAction::Unlock, GatedAction::Reveal, GatedAction::Export}) {
+        require(!factorRequired(none, action, Factor::Hello, true), "Hello is off by default");
+        require(!factorRequired(none, action, Factor::Authenticator, false), "no code without an authenticator");
+        require(factorRequired(none, action, Factor::Authenticator, true) == (action != GatedAction::Unlock),
+                "an enrolled authenticator guards reveal and export, not unlock");
+    }
+    require(backupFactors(none).isEmpty(), "backups ask for nothing extra until a choice is saved");
+
+    auto policy = withFactor(none, GatedAction::Reveal, Factor::Authenticator, false);
+    policy = withFactor(policy, GatedAction::Export, Factor::Hello, true);
+    require(!factorRequired(policy, GatedAction::Reveal, Factor::Authenticator, true), "unticked stays unticked");
+    require(factorRequired(policy, GatedAction::Export, Factor::Authenticator, true), "untouched rows keep the default");
+    require(backupFactors(policy) == QSet<Factor>{Factor::Hello}, "backups follow the saved Export row");
+    require(strictestFactors(policy, true) == QSet<Factor>({Factor::Hello, Factor::Authenticator}),
+            "strictest set is the union of the rows");
+    require(strictestFactors(none, false).isEmpty(), "nothing ticked");
+
+    QTemporaryDir directory;
+    require(directory.isValid(), "directory");
+    const auto path = directory.filePath(QStringLiteral("catalog.kdbx"));
+    QString error;
+    CatalogStore store(path);
+    require(store.open(Password, true, error) && store.signInPolicy().isEmpty(), "no policy in a new vault");
+    require(store.saveSignInPolicy(policy, error), "save policy");
+    store.close();
+    require(store.signInPolicy().isEmpty(), "a locked catalog shows no policy");
+    require(store.open(Password, false, error) && store.signInPolicy() == policy, "policy loads back");
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -277,5 +311,6 @@ int main(int argc, char** argv)
     testEnableUnlockDisable();
     testInterruptedRekey();
     testBackupRestoreAndImport();
+    testSignInPolicy();
     return 0;
 }

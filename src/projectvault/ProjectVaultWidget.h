@@ -11,10 +11,12 @@
 #include "CatalogStore.h"
 #include "HelloProtection.h"
 #include "Navigation.h"
+#include "SignInPolicy.h"
 #include "ProtectedClipboard.h"
 
 #include <QDir>
 #include <QMainWindow>
+#include <QSet>
 #include <QStringList>
 #include <QUuid>
 #include <QVector>
@@ -70,7 +72,8 @@ private:
     HelloProvider& hello();
     // Runs `work`, which may show a Windows Hello prompt, with the current page disabled.
     void duringHelloPrompt(const std::function<void()>& work);
-    void refreshHelloSettings();
+    void refreshSignInSettings();
+    void saveRequirements(const QJsonObject& policy);
     void toggleHello();
     void enableHello();
     void disableHello();
@@ -132,10 +135,26 @@ private:
     void configureAuthenticator();
     bool approveAuthenticator(const CatalogRecord& record, SecretAction action);
     // The Authenticator step for any one-shot request: stillCurrent() must hold after the prompt; report() shows errors.
+    // `acceptRecovery` lets a recovery code or the recovery key stand in for the six-digit code.
     bool approveSecondFactor(const std::string& requestId,
                              SecretAction action,
                              const std::function<bool()>& stillCurrent,
-                             const std::function<void(const QString&)>& report);
+                             const std::function<void(const QString&)>& report,
+                             bool acceptRecovery = false);
+    // The one gate for the sign-in requirements: asks for every factor in turn and stops at the first refusal.
+    bool requireFactors(const QSet<Factor>& factors,
+                        SecretAction action,
+                        const std::string& requestId,
+                        const std::function<bool()>& stillCurrent,
+                        const std::function<void(const QString&)>& report);
+    // What the grid asks for on this row in the unlocked vault.
+    QSet<Factor> factorsFor(GatedAction action) const;
+    bool authenticatorEnrolled() const;
+    bool verifyHello(const std::function<bool()>& stillCurrent, const std::function<void(const QString&)>& report);
+    // The authenticator step of unlocking; `problem` says why it failed.
+    bool verifyUnlockCode(QString& problem);
+    // The Export factors before a backup is saved, uploaded or scheduled.
+    bool approveBackup(QWidget* parent, const QString& title);
     QSharedPointer<CompositeKey> approvePayload(const CatalogRecord& record, SecretAction action, const QString& title);
     void editMetadata(bool add, const QString& focusField = {}, const CatalogRecord* codesFor = nullptr);
     void linkExistingCodes();

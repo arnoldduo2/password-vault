@@ -147,6 +147,12 @@ bool Authenticator::enroll(CatalogStore& store,
                                    error);
 }
 
+bool Authenticator::matchesRecoveryCode(const CatalogStore& store, const QString& recoveryCode)
+{
+    const auto expected = store.authenticator().value(RecoveryHash).toString().toLatin1();
+    return !expected.isEmpty() && sameBytes(expected, recoveryHash(recoveryCode));
+}
+
 bool Authenticator::approve(CatalogStore& store, const QString& code, qint64 now, QString& error)
 {
     auto state = store.authenticator();

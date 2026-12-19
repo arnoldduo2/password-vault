@@ -5,6 +5,7 @@
 #include "FakeHello.h"
 #include "core/PassphraseGenerator.h"
 #include "projectvault/AuditEngine.h"
+#include "projectvault/Authenticator.h"
 #include "projectvault/AuditPage.h"
 #include "projectvault/GeneratorPage.h"
 #include "projectvault/ImportDialog.h"
@@ -15,6 +16,7 @@
 #include "projectvault/ProjectVaultWidget.h"
 #include "projectvault/RecordDialog.h"
 #include "projectvault/VaultFonts.h"
+#include "core/Totp.h"
 #include "crypto/Crypto.h"
 #include "keys/CompositeKey.h"
 #include "keys/PasswordKey.h"
@@ -28,6 +30,7 @@
 #include <QDateEdit>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
 #include <QFontDatabase>
@@ -70,6 +73,15 @@ public:
         auto* raw = fake.get();
         widget.m_hello = std::move(fake);
         return raw;
+    }
+    // Enrolls as of a minute ago, so that the current code is still unused.
+    static void enrollAuthenticator(ProjectVaultWidget& widget, const QString& seed, const QString& recovery,
+                                    const QString& code, qint64 then)
+    {
+        QString error;
+        if (!Authenticator::enroll(*widget.m_store, seed, recovery, {}, code, then, error)) {
+            qFatal("Test enrollment failed: %s", qPrintable(error));
+        }
     }
     static bool isProtected(const ProjectVaultWidget& widget)
     {
@@ -2572,6 +2584,210 @@ void testWindowsHello()
     }
 }
 
+QCheckBox* factorBox(QWidget& window, const char* action, const char* factor)
+{
+    const auto name = QStringLiteral("factor_%1_%2").arg(QLatin1String(action), QLatin1String(factor));
+    auto* box = window.findChild<QCheckBox*>(name);
+    if (!box) {
+        qFatal("Requirement box missing: %s", qPrintable(name));
+    }
+    return box;
+}
+
+QString currentCode(const QString& seed, qint64 now)
+{
+    bool valid = false;
+    return Totp::generateTotp(Totp::createSettings(seed), &valid, static_cast<quint64>(now));
+}
+
+// The requirements grid: today's behaviour by default, every ticked factor asked, recovery when one is lost.
+void testSignInRequirements()
+{
+    using Access = ProjectVault::ProjectVaultWidgetTestAccess;
+    QTemporaryDir directory;
+    if (!directory.isValid()) {
+        qFatal("Test directory creation failed");
+    }
+    ProjectVault::ProjectVaultWidget window(directory.filePath(QStringLiteral("catalog.kdbx")));
+    auto* hello = Access::useFakeHello(window);
+    window.resize(1280, 800);
+    window.show();
+    QApplication::processEvents();
+    const auto password = QStringLiteral("dummy-requirements-password");
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    passwordField(window, QStringLiteral("Confirm master key"))->setText(password);
+    button(window, QStringLiteral("Create encrypted vault"))->click();
+    QApplication::processEvents();
+    answerStore({password});
+    QTimer::singleShot(0, [] {
+        fillMetadata(QStringLiteral("Synthetic gated key"), QStringLiteral("API key"), QStringLiteral("Production"), -1,
+                     QStringLiteral("New project"), {}, QStringLiteral("dummy gated value"));
+    });
+    button(window, QStringLiteral("New secret"))->click();
+
+    button(window, QStringLiteral("Settings"))->click();
+    for (const auto* action : {"unlock", "reveal", "export"}) {
+        auto* master = factorBox(window, action, "master");
+        if (!master->isChecked() || master->isEnabled()) {
+            qFatal("The master key is not always required");
+        }
+        if (factorBox(window, action, "hello")->isChecked() || factorBox(window, action, "authenticator")->isChecked()
+            || factorBox(window, action, "authenticator")->isEnabled()) {
+            qFatal("A new vault requires more than the master key");
+        }
+    }
+    if (factorBox(window, "reveal", "hello")->isEnabled() || !factorBox(window, "unlock", "hello")->isEnabled()) {
+        qFatal("Windows Hello can be ticked before it is set up");
+    }
+
+    // Ticking Hello on Unlock sets it up.
+    QString recovery;
+    answerPrompt(password, [&recovery] {
+        whenShown(modal(QStringLiteral("Turn on Windows Hello")), [&recovery](QWidget* dialog) {
+            recovery = dialog->findChild<QLabel*>(QStringLiteral("recoveryKey"))->text();
+            auto* check = dialog->findChild<QLineEdit*>(QStringLiteral("recoveryCheck"));
+            const auto group = check->property("group").toInt();
+            check->setText(recovery.section(QLatin1Char(' '), group - 1, group - 1));
+            button(*dialog, QStringLiteral("Turn on"))->click();
+        });
+    });
+    factorBox(window, "unlock", "hello")->click();
+    if (!Access::isProtected(window) || !factorBox(window, "unlock", "hello")->isChecked()) {
+        qFatal("Ticking Windows Hello on Unlock did not turn it on");
+    }
+
+    factorBox(window, "reveal", "hello")->setChecked(true);
+    factorBox(window, "export", "hello")->setChecked(true);
+    auto prompts = hello->prompts;
+    answerPrompt(password);
+    button(window, QStringLiteral("Save requirements"))->click();
+    if (!factorBox(window, "reveal", "hello")->isChecked() || hello->prompts != prompts) {
+        qFatal("Saving the first app check asked for more than was ticked before");
+    }
+
+    const auto showRecordValue = [&window, &password] {
+        navEntry(window, QStringLiteral("All items"))->click();
+        credentials(window)->setCurrentRow(0);
+        answerPrompt(password);
+        button(window, QStringLiteral("Reveal"))->click();
+        QApplication::processEvents();
+    };
+    const auto revealed = [&window] {
+        return widgetTreeContains(window, QStringLiteral("dummy gated value"));
+    };
+    prompts = hello->prompts;
+    showRecordValue();
+    if (!revealed() || hello->prompts != prompts + 1) {
+        qFatal("Reveal did not ask for Windows Hello");
+    }
+    button(window, QStringLiteral("Hide"))->click();
+
+    // A lost or cancelled Hello falls back to the recovery key; cancelling that too refuses.
+    hello->cancel = true;
+    bool asked = false;
+    navEntry(window, QStringLiteral("All items"))->click();
+    credentials(window)->setCurrentRow(0);
+    answerPrompt(password, [&asked] {
+        whenShown(modal(QStringLiteral("Recovery key")), [&asked](QWidget* shown) {
+            asked = true;
+            static_cast<QDialog*>(shown)->reject();
+        });
+    });
+    button(window, QStringLiteral("Reveal"))->click();
+    if (!asked || revealed()) {
+        qFatal("A cancelled Windows Hello check revealed the value");
+    }
+    answerPrompt(password, [&recovery] {
+        whenShown(modal(QStringLiteral("Recovery key")), [&recovery](QWidget* shown) {
+            auto* dialog = qobject_cast<QInputDialog*>(shown);
+            dialog->setTextValue(recovery);
+            dialog->accept();
+        });
+    });
+    button(window, QStringLiteral("Reveal"))->click();
+    if (!revealed()) {
+        qFatal("The recovery key did not stand in for Windows Hello");
+    }
+    button(window, QStringLiteral("Hide"))->click();
+    hello->cancel = false;
+
+    // Saving a backup follows the Export row.
+    QTemporaryDir exports;
+    const auto target = exports.filePath(QStringLiteral("gated.vwbak"));
+    button(window, QStringLiteral("Settings"))->click();
+    hello->cancel = true;
+    asked = false;
+    whenShown([] { return qobject_cast<QFileDialog*>(QApplication::activeModalWidget()); }, [&](QWidget* shown) {
+        answerPrompt(password, [&asked] {
+            whenShown(modal(QStringLiteral("Recovery key")), [&asked](QWidget* prompt) {
+                asked = true;
+                // The refusal is then explained; close that too.
+                whenShown(modal(QStringLiteral("Save encrypted backup")),
+                          [](QWidget* warning) { static_cast<QDialog*>(warning)->accept(); });
+                static_cast<QDialog*>(prompt)->reject();
+            });
+        });
+        auto* dialog = qobject_cast<QFileDialog*>(shown);
+        dialog->selectFile(target);
+        static_cast<QDialog*>(dialog)->accept();
+    });
+    button(window, QStringLiteral("Save encrypted backup"))->click();
+    if (!asked || QFileInfo::exists(target)) {
+        qFatal("A backup was saved without the Export factors");
+    }
+    hello->cancel = false;
+
+    // An enrolled authenticator guards reveal and export by default, and can be asked at unlock too.
+    const auto seed = ProjectVault::Authenticator::newSeed();
+    const auto code = ProjectVault::Authenticator::newRecoveryCode();
+    const auto then = QDateTime::currentSecsSinceEpoch() - 60;
+    Access::enrollAuthenticator(window, seed, code, currentCode(seed, then), then);
+    navEntry(window, QStringLiteral("All items"))->click();
+    button(window, QStringLiteral("Settings"))->click();
+    if (!factorBox(window, "reveal", "authenticator")->isChecked()
+        || !factorBox(window, "export", "authenticator")->isChecked()
+        || factorBox(window, "unlock", "authenticator")->isChecked()) {
+        qFatal("Enrolling changed the defaults");
+    }
+    factorBox(window, "unlock", "authenticator")->setChecked(true);
+    prompts = hello->prompts;
+    // Strictest set so far: Hello, then the authenticator (its recovery code stands in for the phone).
+    answerPrompt(password, [&code] { answerPrompt(code); });
+    button(window, QStringLiteral("Save requirements"))->click();
+    if (!factorBox(window, "unlock", "authenticator")->isChecked() || hello->prompts != prompts + 1) {
+        qFatal("Changing the requirements did not ask for the strictest set");
+    }
+
+    lockVault(window);
+    bool codeAsked = false;
+    whenShown(modal(QStringLiteral("Authenticator approval")), [&codeAsked](QWidget* shown) {
+        codeAsked = true;
+        static_cast<QDialog*>(shown)->reject();
+    });
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    button(window, QStringLiteral("Unlock vault"))->click();
+    QApplication::processEvents();
+    if (!codeAsked || findButton(window, QStringLiteral("Lock vault"))) {
+        qFatal("The vault opened without its unlock code");
+    }
+    answerPrompt(currentCode(seed, QDateTime::currentSecsSinceEpoch()));
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    button(window, QStringLiteral("Unlock vault"))->click();
+    QApplication::processEvents();
+    if (!findButton(window, QStringLiteral("Lock vault"))) {
+        qFatal("The current code did not open the vault");
+    }
+
+    // Turning Hello off asks for the strictest set and drops its ticks.
+    button(window, QStringLiteral("Settings"))->click();
+    answerPrompt(password, [&code] { answerPrompt(code); });
+    button(window, QStringLiteral("Turn off Windows Hello"))->click();
+    if (Access::isProtected(window) || factorBox(window, "reveal", "hello")->isChecked()
+        || factorBox(window, "export", "hello")->isChecked()) {
+        qFatal("Turning Windows Hello off left it required");
+    }
+}
+
 void saveScreenshots()
 {
     const auto target = qEnvironmentVariable("VAULTWERK_SCREENSHOT_DIR");
@@ -2643,6 +2859,7 @@ int main(int argc, char** argv)
     testLinkedRecoveryCodes();
     testImport();
     testWindowsHello();
+    testSignInRequirements();
     saveScreenshots();
     testInspectorLayouts();
     testOverviewPage();

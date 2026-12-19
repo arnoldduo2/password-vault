@@ -107,6 +107,9 @@ public:
     bool changePassword(const QString& password, QString& error);
     const QJsonObject& authenticator() const;
     bool saveAuthenticator(const QJsonObject& state, QString& error);
+    // Which factors each action asks for (see SignInPolicy.h); empty until the user saves a choice.
+    const QJsonObject& signInPolicy() const;
+    bool saveSignInPolicy(const QJsonObject& policy, QString& error);
     const QVector<CatalogRecord>& records() const;
     const SharedVaultReference& sharedVault() const;
     QDir payloadDirectory() const;
@@ -124,6 +127,7 @@ private:
     QByteArray m_fileHash;
     QVector<CatalogRecord> m_records;
     QJsonObject m_authenticator;
+    QJsonObject m_signInPolicy;
     SharedVaultReference m_shared;
 };
 } // namespace ProjectVault

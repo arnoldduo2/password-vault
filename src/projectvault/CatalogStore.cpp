@@ -55,6 +55,7 @@ const auto PayloadKey = QStringLiteral("Vaultwerk.Payload");
 const auto PayloadIdKey = QStringLiteral("Vaultwerk.PayloadId");
 const auto PayloadDigestKey = QStringLiteral("Vaultwerk.PayloadSha256");
 const auto AuthenticatorKey = QStringLiteral("Vaultwerk.Authenticator");
+const auto SignInKey = QStringLiteral("Vaultwerk.SignIn");
 const auto SharedPayload = QStringLiteral("shared");
 const auto PayloadStoreKey = QStringLiteral("Vaultwerk.PayloadStore");
 // Public header data: readable before unlocking, authenticated by the file's HMAC.
@@ -334,6 +335,16 @@ bool CatalogStore::open(const QString& password, bool create, QString& error, co
             return false;
         }
     }
+    if (db.metadata()->customData()->contains(SignInKey)) {
+        const auto policy = QJsonDocument::fromJson(db.metadata()->customData()->value(SignInKey).toUtf8());
+        if (!policy.isObject()) {
+            // Never fall back to weaker requirements.
+            error = message("The catalog sign-in requirements are damaged.");
+            close();
+            return false;
+        }
+        m_signInPolicy = policy.object();
+    }
     const auto sharedId = db.metadata()->customData()->value(SharedVaultKey);
     const auto sharedDigest = db.metadata()->customData()->value(SharedDigestKey).toLatin1();
     if (!sharedId.isEmpty() || !sharedDigest.isEmpty()) {
@@ -408,6 +419,7 @@ void CatalogStore::close()
 {
     m_records.clear();
     m_authenticator = {};
+    m_signInPolicy = {};
     m_shared = {};
     m_key.clear();
     m_protectionBlob.clear();
@@ -573,6 +585,26 @@ bool CatalogStore::saveAuthenticator(const QJsonObject& state, QString& error)
     return false;
 }
 
+const QJsonObject& CatalogStore::signInPolicy() const
+{
+    return m_signInPolicy;
+}
+
+bool CatalogStore::saveSignInPolicy(const QJsonObject& policy, QString& error)
+{
+    if (!isOpen()) {
+        error = message("Unlock the catalog before changing the sign-in requirements.");
+        return false;
+    }
+    const auto previous = m_signInPolicy;
+    m_signInPolicy = policy;
+    if (write(m_records, error)) {
+        return true;
+    }
+    m_signInPolicy = previous;
+    return false;
+}
+
 QByteArray CatalogStore::encryptedSnapshot(QString& error) const
 {
     QFile source(m_path);
@@ -648,6 +680,10 @@ bool CatalogStore::write(const QVector<CatalogRecord>& records, QString& error, 
     if (!m_authenticator.isEmpty()) {
         db.metadata()->customData()->set(
             AuthenticatorKey, QString::fromUtf8(QJsonDocument(m_authenticator).toJson(QJsonDocument::Compact)));
+    }
+    if (!m_signInPolicy.isEmpty()) {
+        db.metadata()->customData()->set(
+            SignInKey, QString::fromUtf8(QJsonDocument(m_signInPolicy).toJson(QJsonDocument::Compact)));
     }
     if (!m_shared.generation.isNull()) {
         db.metadata()->customData()->set(SharedVaultKey, m_shared.generation.toString(QUuid::WithoutBraces));

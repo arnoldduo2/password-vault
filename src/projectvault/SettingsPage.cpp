@@ -4,7 +4,9 @@
 
 #include "SettingsPage.h"
 
+#include <QCheckBox>
 #include <QFrame>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPushButton>
@@ -79,11 +81,100 @@ SettingsPage::SettingsPage(QWidget* parent)
     m_hello->setObjectName(QStringLiteral("settingsHello"));
     connect(m_hello, &QPushButton::clicked, this, &SettingsPage::helloToggleRequested);
 
+    addRequirementsSection();
+
     auto* appearance = addSection(tr("Appearance"), tr("Ctrl+Shift+T switches between the light and dark theme."));
     m_theme = addButton(appearance, tr("Switch to dark mode"));
     connect(m_theme, &QPushButton::clicked, this, &SettingsPage::themeToggleRequested);
 
     setVaultOpen(false);
+}
+
+void SettingsPage::addRequirementsSection()
+{
+    auto* section = addSection(
+        tr("Sign-in requirements"),
+        tr("Every ticked factor is required. Windows Hello on Unlock is part of the encryption; everything else is "
+           "checked by the app, so someone with your master key and a modified program could skip it. A recovery key "
+           "or recovery code stands in for a lost factor."));
+    auto* grid = new QGridLayout();
+    grid->setHorizontalSpacing(24);
+    grid->setVerticalSpacing(8);
+    const QString columns[] = {tr("Master key"), tr("Windows Hello"), tr("Authenticator code")};
+    const QString rows[] = {tr("Unlock"), tr("Reveal and copy"), tr("Export and backup")};
+    int column = 1;
+    for (const auto& title : columns) {
+        grid->addWidget(plainLabel(title, QStringLiteral("muted")), 0, column++);
+    }
+    const auto box = [](const char* action, const char* factor, const QString& accessible) {
+        auto* check = new QCheckBox();
+        check->setObjectName(QStringLiteral("factor_%1_%2").arg(QLatin1String(action), QLatin1String(factor)));
+        check->setAccessibleName(accessible);
+        return check;
+    };
+    int row = 0;
+    for (const auto action : AllGatedActions) {
+        grid->addWidget(plainLabel(rows[row], QStringLiteral("muted")), row + 1, 0);
+        auto* master = box(actionName(action), "master", tr("%1: %2").arg(rows[row], columns[0]));
+        master->setChecked(true);
+        master->setEnabled(false);
+        grid->addWidget(master, row + 1, 1);
+        int index = 0;
+        for (const auto factor : AllFactors) {
+            auto* check = box(actionName(action), factorName(factor), tr("%1: %2").arg(rows[row], columns[index + 1]));
+            m_factors[row][index] = check;
+            grid->addWidget(check, row + 1, index + 2);
+            ++index;
+        }
+        ++row;
+    }
+    grid->setColumnStretch(column, 1);
+    section->addLayout(grid);
+    // Ticking Hello on Unlock is turning it on: it re-keys the vault, so it runs at once.
+    connect(m_factors[0][0], &QCheckBox::clicked, this, &SettingsPage::helloToggleRequested);
+    section->addWidget(plainLabel(tr("Security audit follows Reveal and copy. Once you save a choice here, saving or "
+                                     "uploading a backup also asks for what is ticked under Export. Automatic backups "
+                                     "run without asking."),
+                                  QStringLiteral("muted")));
+    m_saveRequirements = addButton(section, tr("Save requirements"));
+    connect(m_saveRequirements, &QPushButton::clicked, this, [this] {
+        auto policy = m_policy;
+        for (std::size_t r = 0; r < std::size(AllGatedActions); ++r) {
+            for (std::size_t f = 0; f < std::size(AllFactors); ++f) {
+                // Hello on Unlock lives in the encryption key, not in the policy.
+                if (m_factors[r][f]->isEnabled()
+                    && !(AllGatedActions[r] == GatedAction::Unlock && AllFactors[f] == Factor::Hello)) {
+                    policy = withFactor(policy, AllGatedActions[r], AllFactors[f], m_factors[r][f]->isChecked());
+                }
+            }
+        }
+        emit requirementsSaveRequested(policy);
+    });
+}
+
+void SettingsPage::setRequirements(bool vaultOpen,
+                                   const QJsonObject& policy,
+                                   bool helloOn,
+                                   bool authenticatorEnrolled)
+{
+    m_policy = policy;
+    for (std::size_t r = 0; r < std::size(AllGatedActions); ++r) {
+        for (std::size_t f = 0; f < std::size(AllFactors); ++f) {
+            const auto action = AllGatedActions[r];
+            const auto factor = AllFactors[f];
+            auto* check = m_factors[r][f];
+            const bool unlockHello = action == GatedAction::Unlock && factor == Factor::Hello;
+            const bool setUp = factor == Factor::Hello ? helloOn || unlockHello : authenticatorEnrolled;
+            check->setChecked(unlockHello ? helloOn
+                                          : factorRequired(policy, action, factor, authenticatorEnrolled)
+                                                && (factor != Factor::Hello || helloOn));
+            check->setEnabled(vaultOpen && setUp);
+            check->setToolTip(!vaultOpen || setUp ? QString()
+                              : factor == Factor::Hello ? tr("Turn on Windows Hello first.")
+                                                        : tr("Set up the Authenticator first."));
+        }
+    }
+    m_saveRequirements->setEnabled(vaultOpen);
 }
 
 QVBoxLayout* SettingsPage::addSection(const QString& title, const QString& description)
@@ -117,6 +208,9 @@ void SettingsPage::setHello(bool vaultOpen, bool enabled, const QString& unavail
 {
     m_hello->setText(enabled ? tr("Turn off Windows Hello") : tr("Turn on Windows Hello"));
     m_hello->setEnabled(vaultOpen && (enabled || unavailable.isEmpty()));
+    if (!m_hello->isEnabled()) {
+        m_factors[0][0]->setEnabled(false);
+    }
     m_helloStatus->setText(!vaultOpen             ? tr("Unlock your vault to change this.")
                            : enabled              ? tr("On. Unlocking needs your master key and Windows Hello, "
                                                        "or the recovery key.")
