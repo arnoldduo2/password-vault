@@ -217,16 +217,12 @@ InspectorPane::InspectorPane(QWidget* parent)
     identity->addWidget(m_tile, 0, Qt::AlignTop);
     auto* names = new QVBoxLayout();
     names->setSpacing(6);
-    auto* titleRow = new QHBoxLayout();
-    titleRow->setSpacing(8);
     m_recordTitle = label({}, QStringLiteral("recordTitle"));
     m_protectionBadge = label({}, QStringLiteral("badgeAccent"));
     m_protectionBadge->setWordWrap(false);
     m_protectionBadge->hide();
-    titleRow->addWidget(m_recordTitle, 0, Qt::AlignVCenter);
-    titleRow->addWidget(m_protectionBadge, 0, Qt::AlignVCenter);
-    titleRow->addStretch(1);
-    names->addLayout(titleRow);
+    // The name has the whole width to itself: beside a badge and a stretch a long one lost its last line.
+    names->addWidget(m_recordTitle);
     auto* metaRow = new QHBoxLayout();
     metaRow->setSpacing(8);
     m_envBadge = label({}, QStringLiteral("badge"));
@@ -234,6 +230,7 @@ InspectorPane::InspectorPane(QWidget* parent)
     m_envBadge->hide();
     m_rotatedAge = label({}, QStringLiteral("rotatedAge"));
     m_rotatedAge->setWordWrap(false);
+    metaRow->addWidget(m_protectionBadge);
     metaRow->addWidget(m_envBadge);
     metaRow->addWidget(m_rotatedAge);
     metaRow->addStretch(1);
