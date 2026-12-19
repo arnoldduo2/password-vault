@@ -17,6 +17,7 @@
 #include "OverviewPage.h"
 #include "PayloadStore.h"
 #include "RecordDialog.h"
+#include "SettingsPage.h"
 #include "Sidebar.h"
 #include "VaultFonts.h"
 #include "VaultIcons.h"
@@ -50,9 +51,7 @@
 #include <QInputDialog>
 #include <QLineEdit>
 #include <QLocale>
-#include <QMenu>
 #include <QMessageBox>
-#include <QMenuBar>
 #include <QPropertyAnimation>
 #include <QPushButton>
 #include <QScreen>
@@ -351,12 +350,6 @@ ProjectVaultWidget::ProjectVaultWidget(const QString& catalogPath, const QString
     m_pages->addWidget(createUnlockPage());
     m_workspace = createWorkspace();
     m_pages->addWidget(m_workspace);
-    auto* settings = menuBar()->addMenu(tr("Settings"));
-    settings->addAction(tr("Backup && Restore"), this, &ProjectVaultWidget::backupSettings);
-    settings->addAction(tr("Authenticator"), this, &ProjectVaultWidget::configureAuthenticator);
-    settings->addSeparator();
-    auto* themeAction = settings->addAction(tr("Toggle light / dark theme"), this, &ProjectVaultWidget::toggleTheme);
-    themeAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+T")));
     navigate(NavSelection{});
     updateUnlockPage();
     QSettings uiSettings(QStringLiteral("Vaultwerk"), QStringLiteral("UI"));
@@ -377,6 +370,10 @@ ProjectVaultWidget::ProjectVaultWidget(const QString& catalogPath, const QString
     auto* lockShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+L")), this);
     lockShortcut->setObjectName(QStringLiteral("lockShortcut"));
     connect(lockShortcut, &QShortcut::activated, this, &ProjectVaultWidget::lock);
+
+    auto* themeShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+T")), this);
+    themeShortcut->setObjectName(QStringLiteral("themeShortcut"));
+    connect(themeShortcut, &QShortcut::activated, this, &ProjectVaultWidget::toggleTheme);
 
     auto* searchShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+K")), this);
     searchShortcut->setObjectName(QStringLiteral("searchShortcut"));
@@ -418,6 +415,9 @@ void ProjectVaultWidget::applyTheme(bool dark, bool persist)
     }
     if (m_inspector) {
         m_inspector->setDarkMode(dark);
+    }
+    if (m_settingsPage) {
+        m_settingsPage->setDarkMode(dark);
     }
     applyTitleBarTheme(this, dark);
     if (persist) {
@@ -664,7 +664,12 @@ QWidget* ProjectVaultWidget::createUnlockPage()
     auto* sample = new QPushButton(tr("Open sample vault"));
     sample->setObjectName(QStringLiteral("linkButton"));
     sample->setCursor(Qt::PointingHandCursor);
+    // Automatic and cloud backups can be reached without unlocking.
+    auto* backups = new QPushButton(tr("Backup options"));
+    backups->setObjectName(QStringLiteral("linkButton"));
+    backups->setCursor(Qt::PointingHandCursor);
     links->addWidget(restore);
+    links->addWidget(backups);
     links->addStretch(1);
     links->addWidget(sample);
     form->addLayout(links);
@@ -695,11 +700,12 @@ QWidget* ProjectVaultWidget::createUnlockPage()
     }
     layout->addWidget(footer);
 
-    // Tab order: master key, confirm, unlock, restore, sample, theme toggle.
+    // Tab order: master key, confirm, unlock, restore, backup options, sample, theme toggle.
     setTabOrder(m_password, m_confirm);
     setTabOrder(m_confirm, m_open);
     setTabOrder(m_open, restore);
-    setTabOrder(restore, sample);
+    setTabOrder(restore, backups);
+    setTabOrder(backups, sample);
     setTabOrder(sample, m_unlockThemeToggle);
 
     connect(m_unlockThemeToggle, &QPushButton::clicked, this, &ProjectVaultWidget::toggleTheme);
@@ -709,6 +715,7 @@ QWidget* ProjectVaultWidget::createUnlockPage()
     connect(m_confirm, &QLineEdit::returnPressed, this, &ProjectVaultWidget::openCatalog);
     connect(sample, &QPushButton::clicked, this, [this] { enterWorkspace(true); });
     connect(restore, &QPushButton::clicked, this, &ProjectVaultWidget::restoreBackup);
+    connect(backups, &QPushButton::clicked, this, &ProjectVaultWidget::backupSettings);
     setMasterKeyVisible(false);
     return page;
 }
@@ -1506,6 +1513,7 @@ void ProjectVaultWidget::enterWorkspace(bool sample)
     m_auditPage->setStatus({});
     m_records = sample ? sampleRecords() : m_store->records();
     m_inspector->setSampleMode(sample);
+    m_settingsPage->setVaultOpen(m_store->isOpen());
     m_sidebar->setVaultLabel(sample ? tr("Sample vault") : tr("Local vault"));
     refreshSidebar();
     setWindowTitle(sample ? tr("Vaultwerk - Sample vault") : tr("Vaultwerk"));
@@ -1591,6 +1599,14 @@ QWidget* ProjectVaultWidget::createWorkspace()
     m_generatorPage = new GeneratorPage();
     m_views->addWidget(m_generatorPage);
     connect(m_generatorPage, &GeneratorPage::copyRequested, this, &ProjectVaultWidget::copyGenerated);
+    m_settingsPage = new SettingsPage();
+    m_views->addWidget(m_settingsPage);
+    connect(m_settingsPage, &SettingsPage::saveBackupRequested, this, &ProjectVaultWidget::saveBackup);
+    connect(m_settingsPage, &SettingsPage::automaticBackupsRequested, this, &ProjectVaultWidget::automaticBackupSettings);
+    connect(m_settingsPage, &SettingsPage::restoreRequested, this, &ProjectVaultWidget::restoreBackup);
+    connect(m_settingsPage, &SettingsPage::cloudBackupsRequested, this, &ProjectVaultWidget::cloudBackupSettings);
+    connect(m_settingsPage, &SettingsPage::authenticatorRequested, this, &ProjectVaultWidget::configureAuthenticator);
+    connect(m_settingsPage, &SettingsPage::themeToggleRequested, this, &ProjectVaultWidget::toggleTheme);
 
     connect(m_sidebar, &Sidebar::selected, this, [this](const NavSelection& selection) { navigate(selection); });
     connect(m_overviewPage, &OverviewPage::navigate, this, [this](const NavSelection& selection) { navigate(selection); });
@@ -1612,7 +1628,11 @@ QWidget* ProjectVaultWidget::createWorkspace()
     connect(m_auditPage, &AuditPage::addTwoFactor, this,
             [editFromAudit](const QUuid& id) { editFromAudit(id, QStringLiteral("recordOtpSeed")); });
     connect(m_sidebar, &Sidebar::lockRequested, this, &ProjectVaultWidget::lock);
-    connect(m_sidebar, &Sidebar::settingsRequested, this, &ProjectVaultWidget::openSettingsMenu);
+    connect(m_sidebar, &Sidebar::settingsRequested, this, [this] {
+        NavSelection settings;
+        settings.page = Page::Settings;
+        navigate(settings);
+    });
     connect(m_sidebar, &Sidebar::themeToggleRequested, this, &ProjectVaultWidget::toggleTheme);
     connect(m_list, &ItemListPane::recordSelected, this, [this](const QUuid& id) {
         m_selectedId = id;
@@ -1658,18 +1678,6 @@ QWidget* ProjectVaultWidget::createWorkspace()
     return workspace;
 }
 
-void ProjectVaultWidget::openSettingsMenu()
-{
-    QMenu menu(this);
-    menu.addAction(tr("Backup && Restore"), this, &ProjectVaultWidget::backupSettings);
-    menu.addAction(tr("Authenticator (QR & recovery)"), this, &ProjectVaultWidget::configureAuthenticator);
-    menu.addSeparator();
-    menu.addAction(m_darkMode ? tr("Switch to light mode") : tr("Switch to dark mode"),
-                   this,
-                   &ProjectVaultWidget::toggleTheme);
-    menu.exec(m_sidebar->settingsMenuPosition());
-}
-
 void ProjectVaultWidget::showRecord(const QUuid& id)
 {
     navigate(NavSelection{});
@@ -1702,6 +1710,9 @@ void ProjectVaultWidget::navigate(const NavSelection& selection)
     case Page::Generator:
         m_generatorPage->regenerate();
         m_views->setCurrentWidget(m_generatorPage);
+        break;
+    case Page::Settings:
+        m_views->setCurrentWidget(m_settingsPage);
         break;
     case Page::List:
         m_views->setCurrentWidget(m_listPage);

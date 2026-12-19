@@ -8,7 +8,6 @@
 #include "Navigation.h"
 #include "VaultIcons.h"
 
-#include <QPoint>
 #include <QVector>
 #include <QWidget>
 
@@ -34,8 +33,6 @@ public:
     bool isCollapsed() const;
     void setDarkMode(bool dark);
     void setVaultLabel(const QString& text);
-    // Where the Settings menu opens (global coordinates).
-    QPoint settingsMenuPosition() const;
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;

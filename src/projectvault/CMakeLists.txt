@@ -20,6 +20,7 @@ add_library(vaultwerk_ui STATIC
     ProjectVaultWidget.cpp
     ProtectedClipboard.cpp
     RecordDialog.cpp
+    SettingsPage.cpp
     Sidebar.cpp
     VaultFonts.cpp
     VaultIcons.cpp

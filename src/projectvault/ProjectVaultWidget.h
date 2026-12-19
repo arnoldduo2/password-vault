@@ -39,6 +39,7 @@ class GeneratorPage;
 class InspectorPane;
 class ItemListPane;
 class OverviewPage;
+class SettingsPage;
 class Sidebar;
 
 // Controller: owns the catalog, every secret action (reveal, copy, store, approve, mask) and the pages.
@@ -74,7 +75,6 @@ private:
     void navigate(const NavSelection& selection);
     QString titleFor(const NavSelection& selection) const;
     void refreshList();
-    void openSettingsMenu();
     void showSelected();
     void maskSecret(bool clearClipboard = true);
     void revokeClipboard();
@@ -178,6 +178,7 @@ private:
     OverviewPage* m_overviewPage = nullptr;
     AuditPage* m_auditPage = nullptr;
     GeneratorPage* m_generatorPage = nullptr;
+    SettingsPage* m_settingsPage = nullptr;
     Sidebar* m_sidebar = nullptr;
     ItemListPane* m_list = nullptr;
     InspectorPane* m_inspector = nullptr;

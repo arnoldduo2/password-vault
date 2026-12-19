@@ -36,6 +36,7 @@
 #include <QLocale>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMenuBar>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
@@ -356,31 +357,12 @@ void answerStore(const QStringList& passwords)
         });
 }
 
-// Opens Settings > Backup & Restore > Automatic backups, then hands the resulting window to action.
+// Opens Settings > Automatic backups from the sidebar, then hands the resulting window to action.
 void openAutomaticBackups(QWidget& window, const std::function<void(QWidget*)>& action)
 {
-    whenShown(
-        [] { return QApplication::activePopupWidget(); },
-        [](QWidget* menu) {
-            for (auto* entry : menu->actions()) {
-                if (entry->text() == QStringLiteral("Backup && Restore")) {
-                    menu->hide();
-                    entry->trigger();
-                    return;
-                }
-            }
-            qFatal("Settings menu has no Backup & Restore entry");
-        });
-    whenShown(modal(QStringLiteral("Backup & Restore")),
-              [](QWidget* dialog) { button(*dialog, QStringLiteral("Automatic backups"))->click(); });
+    button(window, QStringLiteral("Settings"))->click();
     whenShown(modal(QStringLiteral("Automatic backups")), action);
-    for (auto* candidate : window.findChildren<QPushButton*>()) {
-        if (candidate->isVisible() && candidate->accessibleName() == QStringLiteral("Settings")) {
-            candidate->click();
-            return;
-        }
-    }
-    qFatal("Settings button missing");
+    button(window, QStringLiteral("Automatic backups"))->click();
 }
 
 // A visible label with exactly this text, or nullptr.
@@ -1982,6 +1964,35 @@ void testUnlockPage()
         }
     };
     cardFits("on first show");
+    // Automatic and cloud backups stay reachable from the unlock page.
+    whenShown(modal(QStringLiteral("Backup & Restore")), [](QWidget* dialog) {
+        button(*dialog, QStringLiteral("Automatic backups"));
+        button(*dialog, QStringLiteral("Cloud backups"));
+        qobject_cast<QDialog*>(dialog)->reject();
+    });
+    button(window, QStringLiteral("Backup options"))->click();
+    // No menu bar; Ctrl+Shift+T switches the theme.
+    if (!window.findChildren<QMenuBar*>().isEmpty()) {
+        qFatal("The window still has a menu bar");
+    }
+    {
+        QSettings ui(QStringLiteral("Vaultwerk"), QStringLiteral("UI"));
+        const bool hadTheme = ui.contains(QStringLiteral("darkMode"));
+        const auto storedTheme = ui.value(QStringLiteral("darkMode"));
+        auto* themeShortcut = window.findChild<QShortcut*>(QStringLiteral("themeShortcut"));
+        const auto before = qApp->styleSheet();
+        if (!themeShortcut || themeShortcut->key() != QKeySequence(QStringLiteral("Ctrl+Shift+T"))
+            || !QMetaObject::invokeMethod(themeShortcut, "activated", Qt::DirectConnection)
+            || qApp->styleSheet() == before) {
+            qFatal("Ctrl+Shift+T did not switch the theme");
+        }
+        QMetaObject::invokeMethod(themeShortcut, "activated", Qt::DirectConnection);
+        if (hadTheme) {
+            ui.setValue(QStringLiteral("darkMode"), storedTheme);
+        } else {
+            ui.remove(QStringLiteral("darkMode"));
+        }
+    }
     button(window, QStringLiteral("Create encrypted vault"));
     button(window, QStringLiteral("Restore from backup"));
     auto* sampleButton = button(window, QStringLiteral("Open sample vault"));
@@ -1989,7 +2000,7 @@ void testUnlockPage()
         qFatal("Create title missing");
     }
 
-    // Tab order on the unlock page: key, confirm, create, restore, sample, theme toggle.
+    // Tab order on the unlock page: key, confirm, create, restore, backup options, sample, theme toggle.
     auto* key = passwordField(window, QStringLiteral("Master key"));
     auto* confirm = passwordField(window, QStringLiteral("Confirm master key"));
     {
@@ -1998,6 +2009,7 @@ void testUnlockPage()
                                        confirm,
                                        button(window, QStringLiteral("Create encrypted vault")),
                                        button(window, QStringLiteral("Restore from backup")),
+                                       button(window, QStringLiteral("Backup options")),
                                        sampleButton,
                                        findButton(window, QStringLiteral("Switch to dark mode"))
                                            ? findButton(window, QStringLiteral("Switch to dark mode"))
@@ -2276,19 +2288,6 @@ int main(int argc, char** argv)
         sample.show();
         application.processEvents();
         button(sample, QStringLiteral("Open sample vault"))->click();
-        bool refused = false;
-        openAutomaticBackups(sample, [&refused](QWidget* shown) {
-            auto* notice = qobject_cast<QMessageBox*>(shown);
-            if (!notice) {
-                qFatal("Automatic backup settings opened without an unlocked catalog");
-            }
-            refused = true;
-            notice->accept();
-        });
-        if (!refused || QFileInfo::exists(backupSettings)) {
-            qFatal("Locked vault changed automatic backup settings");
-        }
-
         // The vault opens on the Overview page, not on the list.
         application.processEvents();
         {
@@ -2332,7 +2331,33 @@ int main(int argc, char** argv)
                 navEntry(sample, QStringLiteral("Overview"))->click();
             }
         }
+        bool refused = false;
+        openAutomaticBackups(sample, [&refused](QWidget* shown) {
+            auto* notice = qobject_cast<QMessageBox*>(shown);
+            if (!notice) {
+                qFatal("Automatic backup settings opened without an unlocked catalog");
+            }
+            refused = true;
+            notice->accept();
+        });
+        if (!refused || QFileInfo::exists(backupSettings)) {
+            qFatal("Locked vault changed automatic backup settings");
+        }
+
         navEntry(sample, QStringLiteral("All items"))->click();
+
+        // The sidebar's Settings entry opens a page in the content area, not a popup menu.
+        button(sample, QStringLiteral("Settings"))->click();
+        auto* settingsPage = sample.findChild<QWidget*>(QStringLiteral("settingsPage"));
+        if (!settingsPage || !settingsPage->isVisible() || credentials(sample)->isVisible()
+            || !button(sample, QStringLiteral("Settings"))->isChecked()
+            || button(*settingsPage, QStringLiteral("Save encrypted backup"))->isEnabled()) {
+            qFatal("Settings did not open as a page, or the sample vault can be backed up");
+        }
+        navEntry(sample, QStringLiteral("All items"))->click();
+        if (settingsPage->isVisible() || button(sample, QStringLiteral("Settings"))->isChecked()) {
+            qFatal("Leaving Settings did not leave the page");
+        }
 
         // Three panes: sidebar 240px, item list 360px, inspector fluid.
         application.processEvents();
@@ -2716,6 +2741,8 @@ int main(int argc, char** argv)
         || QSettings(backupSettings, QSettings::IniFormat).value(QStringLiteral("enabled"), true).toBool()) {
         qFatal("Catalog password did not authorize the automatic backup settings change");
     }
+    navEntry(reopened, QStringLiteral("All items"))->click();
+    rows->setCurrentRow(0);
     const auto reveal = [&](const QString& enteredPassword) {
         QTimer::singleShot(0, [&] {
             auto* dialog = qobject_cast<QInputDialog*>(QApplication::activeModalWidget());

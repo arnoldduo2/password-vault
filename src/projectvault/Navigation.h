@@ -18,7 +18,8 @@ enum class Page
     Overview,
     List,
     Audit,
-    Generator
+    Generator,
+    Settings
 };
 
 enum class Category
