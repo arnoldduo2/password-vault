@@ -1,0 +1,560 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-only
+ */
+
+#include "CatalogStore.h"
+#include "PayloadStore.h"
+
+#include "core/CustomData.h"
+#include "core/Database.h"
+#include "core/Entry.h"
+#include "core/Group.h"
+#include "core/Metadata.h"
+#include "format/KeePass2.h"
+#include "format/KeePass2Reader.h"
+#include "format/KeePass2Writer.h"
+#include "keys/CompositeKey.h"
+#include "keys/PasswordKey.h"
+
+#include <QCoreApplication>
+#include <QCryptographicHash>
+#include <QDate>
+#include <QDir>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QSaveFile>
+#include <QSet>
+#include <QStringList>
+#include <QUrl>
+
+#include <algorithm>
+
+namespace ProjectVault
+{
+namespace
+{
+const auto SchemaKey = QStringLiteral("Vaultwerk.Catalog.Schema");
+const auto SchemaValue = QStringLiteral("2");
+const auto LegacySchemaValue = QStringLiteral("1");
+const auto ProjectTagsKey = QStringLiteral("ProjectTags");
+const auto AppTagsKey = QStringLiteral("AppTags");
+const auto HistoryKey = QStringLiteral("History");
+const auto AccountKey = QStringLiteral("IsAccount");
+const auto RotationDaysKey = QStringLiteral("RotationDays");
+const auto UpdatedKey = QStringLiteral("Updated");
+const auto LinkedIdKey = QStringLiteral("LinkedId");
+const auto LegacyProjectKey = QStringLiteral("Project");
+const int MaxRotationDays = 3650;
+const int MaxHistory = 20;
+const auto PayloadKey = QStringLiteral("Vaultwerk.Payload");
+const auto PayloadIdKey = QStringLiteral("Vaultwerk.PayloadId");
+const auto PayloadDigestKey = QStringLiteral("Vaultwerk.PayloadSha256");
+const auto AuthenticatorKey = QStringLiteral("Vaultwerk.Authenticator");
+const auto SharedPayload = QStringLiteral("shared");
+const auto PayloadStoreKey = QStringLiteral("Vaultwerk.PayloadStore");
+const auto SharedVaultKey = QStringLiteral("Vaultwerk.SharedVault");
+const auto SharedDigestKey = QStringLiteral("Vaultwerk.SharedVaultSha256");
+const QPair<QString, QString CatalogRecord::*> Fields[] = {
+    {QStringLiteral("Service"), &CatalogRecord::service},
+    {QStringLiteral("Environment"), &CatalogRecord::environment},
+    {QStringLiteral("Type"), &CatalogRecord::type},
+    {QStringLiteral("Variable"), &CatalogRecord::variable},
+    {QStringLiteral("Protection"), &CatalogRecord::protection},
+    {QStringLiteral("Algorithm"), &CatalogRecord::algorithm},
+    {QStringLiteral("Rotated"), &CatalogRecord::rotated},
+    {QStringLiteral("RotationDue"), &CatalogRecord::due},
+    {QStringLiteral("Notes"), &CatalogRecord::notes},
+    {QStringLiteral("Review"), &CatalogRecord::review},
+    {QStringLiteral("Account"), &CatalogRecord::account},
+    {QStringLiteral("ConsoleUrl"), &CatalogRecord::consoleUrl},
+    {QStringLiteral("Username"), &CatalogRecord::username},
+};
+
+QString message(const char* text)
+{
+    return QCoreApplication::translate("CatalogStore", text);
+}
+
+QByteArray fingerprint(QFile& file)
+{
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    return hash.addData(&file) ? hash.result() : QByteArray();
+}
+
+// Trims, drops empties and removes case-insensitive duplicates, keeping the first spelling.
+QStringList cleanTags(const QStringList& tags)
+{
+    QStringList cleaned;
+    QSet<QString> seen;
+    for (const auto& tag : tags) {
+        const auto trimmed = tag.trimmed();
+        if (!trimmed.isEmpty() && !seen.contains(trimmed.toCaseFolded())) {
+            seen.insert(trimmed.toCaseFolded());
+            cleaned.append(trimmed);
+        }
+    }
+    return cleaned;
+}
+
+QString encodeList(const QStringList& list)
+{
+    return QString::fromUtf8(QJsonDocument(QJsonArray::fromStringList(list)).toJson(QJsonDocument::Compact));
+}
+
+QStringList decodeList(const QString& json)
+{
+    QStringList list;
+    const auto array = QJsonDocument::fromJson(json.toUtf8()).array();
+    for (const auto& value : array) {
+        list.append(value.toString());
+    }
+    return list;
+}
+
+void normalize(CatalogRecord& record)
+{
+    record.projects = cleanTags(record.projects);
+    record.apps = cleanTags(record.apps);
+    record.rotationDays = std::clamp(record.rotationDays, 0, MaxRotationDays);
+    while (record.history.size() > MaxHistory) {
+        record.history.removeLast();
+    }
+}
+
+bool validRecord(const CatalogRecord& record)
+{
+    return !record.name.trimmed().isEmpty() && !record.type.isEmpty()
+           && (record.isAccount || (!record.linkedId.isNull() && record.type == QStringLiteral("OTP seed"))
+               || !record.projects.isEmpty() || !record.apps.isEmpty())
+           && (record.consoleUrl.isEmpty() || validConsoleUrl(record.consoleUrl));
+}
+} // namespace
+
+bool isProductionEnvironment(const QString& environment)
+{
+    const auto name = environment.trimmed();
+    return name.compare(QStringLiteral("Production"), Qt::CaseInsensitive) == 0
+           || name.compare(QStringLiteral("Prod"), Qt::CaseInsensitive) == 0;
+}
+
+bool validConsoleUrl(const QString& value)
+{
+    const QUrl url(value, QUrl::StrictMode);
+    return url.isValid() && url.scheme() == QStringLiteral("https") && !url.host().isEmpty()
+           && !url.authority().contains(QLatin1Char('@')) && !url.hasQuery() && !url.hasFragment();
+}
+
+CatalogStore::CatalogStore(QString path)
+    : m_path(std::move(path))
+    , m_lock(m_path + QStringLiteral(".lock"))
+{
+    m_lock.setStaleLockTime(0);
+}
+
+bool CatalogStore::exists() const
+{
+    return QFileInfo::exists(m_path) || QFileInfo(m_path).isSymLink();
+}
+
+bool CatalogStore::isOpen() const
+{
+    return !m_key.isNull();
+}
+
+bool CatalogStore::usesKey(const CompositeKey& key) const
+{
+    if (!isOpen()) {
+        return false;
+    }
+    auto catalogKey = m_key->rawKey();
+    auto candidate = key.rawKey();
+    const bool same = !catalogKey.isEmpty() && catalogKey == candidate;
+    catalogKey.fill(0);
+    candidate.fill(0);
+    return same;
+}
+
+bool CatalogStore::open(const QString& password, bool create, QString& error)
+{
+    close();
+    if (password.isEmpty() || m_path.isEmpty()) {
+        error = message("A catalog password and a writable catalog location are required.");
+        return false;
+    }
+    if (create && !QDir().mkpath(QFileInfo(m_path).absolutePath())) {
+        error = message("The catalog directory could not be created.");
+        return false;
+    }
+    if (!m_lock.tryLock(0)) {
+        error = message("The catalog is busy or its directory cannot be written. Close any other Vaultwerk window and retry.");
+        return false;
+    }
+    if (QFileInfo(m_path).isSymLink() || create == exists()) {
+        error = message("The catalog location changed. Reopen the vault and try again.");
+        close();
+        return false;
+    }
+
+    auto key = QSharedPointer<CompositeKey>::create();
+    key->addKey(QSharedPointer<PasswordKey>::create(password));
+    m_key = key;
+    if (create) {
+        if (write({}, error, true)) {
+            return true;
+        }
+        close();
+        return false;
+    }
+
+    QFile source(m_path);
+    Database db;
+    KeePass2Reader reader;
+    if (!source.open(QIODevice::ReadOnly) || (m_fileHash = fingerprint(source)).isEmpty() || !source.seek(0)
+        || !reader.readDatabase(&source, m_key, &db)) {
+        error = message("Could not unlock the catalog. Check the master password and catalog file.");
+        close();
+        return false;
+    }
+    const auto schema = db.metadata()->customData()->value(SchemaKey);
+    if ((schema != SchemaValue && schema != LegacySchemaValue) || !db.rootGroup()->children().isEmpty()) {
+        error = message("This file is not a supported Vaultwerk catalog.");
+        close();
+        return false;
+    }
+    if (db.metadata()->customData()->contains(AuthenticatorKey)) {
+        m_authenticator = QJsonDocument::fromJson(db.metadata()->customData()->value(AuthenticatorKey).toUtf8()).object();
+        if (m_authenticator.isEmpty() || m_authenticator.value(QStringLiteral("seed")).toString().isEmpty()
+            || m_authenticator.value(QStringLiteral("recoveryHash")).toString().size() != 64
+            || !m_authenticator.value(QStringLiteral("lastStep")).isDouble()) {
+            error = message("The catalog authenticator settings are damaged.");
+            close();
+            return false;
+        }
+    }
+    const auto sharedId = db.metadata()->customData()->value(SharedVaultKey);
+    const auto sharedDigest = db.metadata()->customData()->value(SharedDigestKey).toLatin1();
+    if (!sharedId.isEmpty() || !sharedDigest.isEmpty()) {
+        m_shared = {QUuid(sharedId), QByteArray::fromHex(sharedDigest)};
+        if (m_shared.generation.isNull() || m_shared.digest.size() != 32 || m_shared.digest.toHex() != sharedDigest) {
+            error = message("The shared credential vault reference is damaged.");
+            close();
+            return false;
+        }
+    }
+    QSet<QUuid> ids;
+    for (const auto* entry : db.rootGroup()->entries()) {
+        CatalogRecord record;
+        record.id = entry->uuid();
+        record.name = entry->title();
+        const auto kind = entry->customData()->value(PayloadKey);
+        record.payloadFile = kind == QStringLiteral("file");
+        record.hasPayload = record.payloadFile || kind == QStringLiteral("1");
+        record.payloadShared = record.hasPayload && entry->customData()->value(PayloadStoreKey) == SharedPayload;
+        const auto storedId = entry->customData()->value(PayloadIdKey);
+        const auto storedDigest = entry->customData()->value(PayloadDigestKey).toLatin1();
+        record.payloadId = QUuid(storedId);
+        record.payloadDigest = QByteArray::fromHex(storedDigest);
+        if ((!storedId.isEmpty() && record.payloadId.isNull())
+            || (!storedDigest.isEmpty() && (record.payloadDigest.size() != 32 || record.payloadDigest.toHex() != storedDigest))) {
+            error = message("A credential file reference is damaged.");
+            close();
+            return false;
+        }
+        for (const auto& field : Fields) {
+            record.*(field.second) = entry->customData()->value(field.first);
+        }
+        if (schema == LegacySchemaValue) {
+            // Schema 1: one project, a rotated date plus a due date, no account concept. Persisted on the next save.
+            const auto project = entry->customData()->value(LegacyProjectKey).trimmed();
+            record.isAccount = record.type == QStringLiteral("Password") && !record.username.isEmpty()
+                               && record.variable.isEmpty();
+            if (!project.isEmpty()) {
+                record.projects = {project};
+            } else if (!record.isAccount) {
+                record.projects = {QStringLiteral("Unsorted")};
+            }
+            const auto rotated = QDate::fromString(record.rotated, Qt::ISODate);
+            const auto due = QDate::fromString(record.due, Qt::ISODate);
+            if (rotated.isValid() && due.isValid() && rotated.daysTo(due) > 0 && rotated.daysTo(due) <= MaxRotationDays) {
+                record.rotationDays = static_cast<int>(rotated.daysTo(due));
+                record.due.clear();
+            }
+        } else {
+            record.isAccount = entry->customData()->value(AccountKey) == QStringLiteral("1");
+            record.projects = decodeList(entry->customData()->value(ProjectTagsKey));
+            record.apps = decodeList(entry->customData()->value(AppTagsKey));
+            record.history = decodeList(entry->customData()->value(HistoryKey));
+            record.rotationDays = entry->customData()->value(RotationDaysKey).toInt();
+            record.updated = entry->customData()->value(UpdatedKey);
+            record.linkedId = QUuid(entry->customData()->value(LinkedIdKey));
+        }
+        normalize(record);
+        if (record.id.isNull() || ids.contains(record.id) || !validRecord(record) || !entry->password().isEmpty()
+            || (record.payloadShared && (m_shared.generation.isNull() || !record.payloadDigest.isEmpty()))) {
+            error = message("The catalog contains an invalid record.");
+            close();
+            return false;
+        }
+        ids.insert(record.id);
+        m_records.append(record);
+    }
+    return true;
+}
+
+void CatalogStore::close()
+{
+    m_records.clear();
+    m_authenticator = {};
+    m_shared = {};
+    m_key.clear();
+    m_fileHash.clear();
+    m_lock.unlock();
+}
+
+bool CatalogStore::saveRecord(CatalogRecord& record, QString& error, const SharedVaultReference* shared)
+{
+    auto replacement = record;
+    normalize(replacement);
+    replacement.updated = QDate::currentDate().toString(Qt::ISODate);
+    if (!isOpen() || !validRecord(replacement)) {
+        error = message("Unlock the catalog and enter valid credential metadata.");
+        if (shared) {
+            discardSharedVault(payloadDirectory(), shared->generation);
+        }
+        return false;
+    }
+    auto next = m_records;
+    if (record.id.isNull()) {
+        replacement.id = QUuid::createUuid();
+        next.append(replacement);
+    } else {
+        const auto index = std::find_if(next.begin(), next.end(), [&record](const CatalogRecord& current) {
+            return current.id == record.id;
+        });
+        if (index == next.end()) {
+            error = message("The credential no longer exists in this catalog.");
+            if (shared) {
+                discardSharedVault(payloadDirectory(), shared->generation);
+            }
+            return false;
+        }
+        *index = replacement;
+    }
+    if (!commit(next, shared, error)) {
+        return false;
+    }
+    m_records = std::move(next);
+    record = std::move(replacement);
+    return true;
+}
+
+const QVector<CatalogRecord>& CatalogStore::records() const
+{
+    return m_records;
+}
+
+bool CatalogStore::removeRecord(const QUuid& id, QString& error, const SharedVaultReference* shared)
+{
+    return removeRecords({id}, error, shared);
+}
+
+bool CatalogStore::removeRecords(const QVector<QUuid>& ids, QString& error, const SharedVaultReference* shared)
+{
+    auto next = m_records;
+    const bool allPresent = !ids.isEmpty() && std::all_of(ids.cbegin(), ids.cend(), [this](const QUuid& id) {
+        return std::any_of(m_records.cbegin(), m_records.cend(), [&id](const CatalogRecord& record) { return record.id == id; });
+    });
+    if (!isOpen() || !allPresent) {
+        error = message("The credential no longer exists in the unlocked catalog.");
+        if (shared) {
+            discardSharedVault(payloadDirectory(), shared->generation);
+        }
+        return false;
+    }
+    next.erase(std::remove_if(next.begin(), next.end(), [&ids](const CatalogRecord& record) { return ids.contains(record.id); }),
+               next.end());
+    if (!commit(next, shared, error)) {
+        return false;
+    }
+    m_records = std::move(next);
+    return true;
+}
+
+const SharedVaultReference& CatalogStore::sharedVault() const
+{
+    return m_shared;
+}
+
+QDir CatalogStore::payloadDirectory() const
+{
+    return QFileInfo(m_path).dir().filePath(QStringLiteral("payloads"));
+}
+
+bool CatalogStore::commit(const QVector<CatalogRecord>& records, const SharedVaultReference* shared, QString& error)
+{
+    if (!shared) {
+        return write(records, error);
+    }
+    // The staged shared generation is already committed to disk (shared vault first); the catalog
+    // commit below is what makes it live.
+    const auto previous = m_shared;
+    m_shared = *shared;
+    if (!write(records, error)) {
+        m_shared = previous;
+        discardSharedVault(payloadDirectory(), shared->generation);
+        return false;
+    }
+    removeStaleSharedVaults(payloadDirectory(), m_shared.generation);
+    return true;
+}
+
+const QJsonObject& CatalogStore::authenticator() const
+{
+    return m_authenticator;
+}
+
+bool CatalogStore::saveAuthenticator(const QJsonObject& state, QString& error)
+{
+    if (!isOpen() || state.isEmpty()) {
+        error = message("Unlock the catalog before changing Authenticator.");
+        return false;
+    }
+    const auto previous = m_authenticator;
+    m_authenticator = state;
+    if (write(m_records, error)) {
+        return true;
+    }
+    m_authenticator = previous;
+    return false;
+}
+
+QByteArray CatalogStore::encryptedSnapshot(QString& error) const
+{
+    QFile source(m_path);
+    if (isOpen() && !QFileInfo(m_path).isSymLink() && source.open(QIODevice::ReadOnly)
+        && source.size() <= 64 * 1024 * 1024) {
+        const auto bytes = source.readAll();
+        if (!m_fileHash.isEmpty() && QCryptographicHash::hash(bytes, QCryptographicHash::Sha256) == m_fileHash) {
+            return bytes;
+        }
+    }
+    error = message("The catalog snapshot could not be read. Lock and reopen the catalog before backing up.");
+    return {};
+}
+
+bool CatalogStore::changePassword(const QString& password, QString& error)
+{
+    if (!isOpen() || password.trimmed().isEmpty()) {
+        error = message("An unlocked catalog and a new password are required.");
+        return false;
+    }
+    const auto oldKey = m_key;
+    auto newKey = QSharedPointer<CompositeKey>::create();
+    newKey->addKey(QSharedPointer<PasswordKey>::create(password));
+    std::optional<SharedVaultReference> rekeyed;
+    if (!m_shared.generation.isNull()) {
+        // Shared vault first, as a new generation; the old generation stays until the catalog commits.
+        rekeyed = rekeySharedVault(payloadDirectory(), m_shared, oldKey, newKey);
+        if (!rekeyed) {
+            error = message("Could not re-key the shared credential vault. The previous password still applies.");
+            return false;
+        }
+    }
+    m_key = newKey;
+    if (commit(m_records, rekeyed ? &*rekeyed : nullptr, error)) {
+        return true;
+    }
+    m_key = oldKey;
+    return false;
+}
+
+bool CatalogStore::write(const QVector<CatalogRecord>& records, QString& error, bool creating)
+{
+    // All changes are staged in memory and published only after the KDBX commit succeeds.
+    Database db;
+    db.metadata()->setName(QStringLiteral("Vaultwerk Catalog"));
+    db.metadata()->customData()->set(SchemaKey, SchemaValue);
+    if (!m_authenticator.isEmpty()) {
+        db.metadata()->customData()->set(
+            AuthenticatorKey, QString::fromUtf8(QJsonDocument(m_authenticator).toJson(QJsonDocument::Compact)));
+    }
+    if (!m_shared.generation.isNull()) {
+        db.metadata()->customData()->set(SharedVaultKey, m_shared.generation.toString(QUuid::WithoutBraces));
+        db.metadata()->customData()->set(SharedDigestKey, QString::fromLatin1(m_shared.digest.toHex()));
+    }
+    db.rootGroup()->setAutoTypeEnabled(Group::Disable);
+    db.setKdf(KeePass2::uuidToKdf(KeePass2::KDF_ARGON2ID));
+    if (!db.setKey(m_key)) {
+        error = message("The catalog key could not be initialized.");
+        return false;
+    }
+    for (const auto& record : records) {
+        auto* entry = new Entry();
+        entry->setUuid(record.id);
+        entry->setTitle(record.name);
+        if (record.hasPayload) {
+            entry->customData()->set(PayloadKey, record.payloadFile ? QStringLiteral("file") : QStringLiteral("1"));
+            if (record.payloadShared) {
+                entry->customData()->set(PayloadStoreKey, SharedPayload);
+            }
+            if (!record.payloadId.isNull()) {
+                entry->customData()->set(PayloadIdKey, record.payloadId.toString(QUuid::WithoutBraces));
+            }
+            if (!record.payloadDigest.isEmpty()) {
+                entry->customData()->set(PayloadDigestKey, QString::fromLatin1(record.payloadDigest.toHex()));
+            }
+        }
+        for (const auto& field : Fields) {
+            const auto& value = record.*(field.second);
+            if (!value.isEmpty()) {
+                entry->customData()->set(field.first, value);
+            }
+        }
+        if (record.isAccount) {
+            entry->customData()->set(AccountKey, QStringLiteral("1"));
+        }
+        if (!record.projects.isEmpty()) {
+            entry->customData()->set(ProjectTagsKey, encodeList(record.projects));
+        }
+        if (!record.apps.isEmpty()) {
+            entry->customData()->set(AppTagsKey, encodeList(record.apps));
+        }
+        if (!record.history.isEmpty()) {
+            entry->customData()->set(HistoryKey, encodeList(record.history));
+        }
+        if (record.rotationDays > 0) {
+            entry->customData()->set(RotationDaysKey, QString::number(record.rotationDays));
+        }
+        if (!record.updated.isEmpty()) {
+            entry->customData()->set(UpdatedKey, record.updated);
+        }
+        if (!record.linkedId.isNull()) {
+            entry->customData()->set(LinkedIdKey, record.linkedId.toString(QUuid::WithoutBraces));
+        }
+        entry->setGroup(db.rootGroup());
+    }
+
+    QFile current(m_path);
+    QSaveFile output(m_path);
+    output.setDirectWriteFallback(false);
+    KeePass2Writer writer;
+    if (!output.open(QIODevice::WriteOnly) || !writer.writeDatabase(&output, &db)) {
+        error = message("Could not write the encrypted catalog. The previous version was retained.");
+        return false;
+    }
+    if (QFileInfo(m_path).isSymLink()
+        || (creating ? exists()
+                     : m_fileHash.isEmpty() || !current.open(QIODevice::ReadOnly) || fingerprint(current) != m_fileHash)) {
+        error = message("The catalog changed on disk. Lock and reopen it before saving.");
+        return false;
+    }
+    current.close();
+    if (!output.commit()) {
+        error = message("Could not commit the catalog. The previous version was retained.");
+        return false;
+    }
+    m_fileHash = current.open(QIODevice::ReadOnly) ? fingerprint(current) : QByteArray();
+    return true;
+}
+} // namespace ProjectVault

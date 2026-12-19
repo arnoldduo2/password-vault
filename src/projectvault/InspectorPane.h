@@ -1,0 +1,140 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-only
+ */
+
+#ifndef PROJECTVAULT_INSPECTORPANE_H
+#define PROJECTVAULT_INSPECTORPANE_H
+
+#include "AuditEngine.h"
+#include "CatalogStore.h"
+#include "VaultIcons.h"
+
+#include <QVector>
+#include <QWidget>
+
+class QFrame;
+class QGridLayout;
+class QLabel;
+class QProgressBar;
+class QPushButton;
+class QScrollArea;
+class QStackedWidget;
+class QTabWidget;
+class QVBoxLayout;
+class QVariantAnimation;
+
+namespace ProjectVault
+{
+// Pane 3: the selected record's metadata and actions, or "Select an item". It never reads a secret.
+// The only secret it ever holds is the one value passed to setRevealed(), which mask() overwrites.
+//
+// Layout (Stitch "Main Vault" and "Key & Credential Inspector"): a header (type tile, name, protection pill,
+// environment pill, age of the last rotation, Edit / Copy as .env / Copy), then the tabs Credentials,
+// Rotation history and Notes. Credentials holds a fields card, SSH/certificate spec cards, metadata cards
+// and the secondary actions (export, delete). Values are stored through the Edit dialog.
+class InspectorPane final : public QWidget
+{
+    Q_OBJECT
+
+public:
+    explicit InspectorPane(QWidget* parent = nullptr);
+
+    // Sample mode shows the sample actions (Reveal and Copy need sample approval, no storage actions).
+    void setSampleMode(bool sample);
+    void setDarkMode(bool dark);
+    void showRecord(const CatalogRecord& record, const QVector<Finding>& findings);
+    void showEmpty();
+    // Shows a revealed value until mask(). The label then holds the only reference to it.
+    void setRevealed(const QString& value);
+    // Shows the current one-time code line (overwrites the previous text).
+    void setOtpText(const QString& text);
+    // Overwrites the revealed value and the one-time code, and resets the Reveal button.
+    void mask();
+    void setStatus(const QString& text);
+    void startCountdown(int durationMs);
+    void stopCountdown();
+    void showRotationTab();
+
+signals:
+    void revealRequested();
+    void copyRequested();
+    void copyEnvRequested();
+    void editRequested();
+    void removeRequested();
+    void exportFileRequested();
+    void openConsoleRequested();
+    void tabChanged();
+
+private:
+    QFrame* addRow(QVBoxLayout* card, const QString& caption, QLabel** captionOut = nullptr);
+    void updateRowDividers();
+    void refreshIcons();
+    void setBlockMode(bool block, const QString& caption);
+    void fillChips(const QStringList& chips);
+    void fillHistory(const CatalogRecord& record, const QVector<Finding>& findings);
+
+    bool m_sample = false;
+    bool m_dark = false;
+    bool m_shown = false;
+    bool m_block = false;
+    NavIcon m_icon = NavIcon::Vault;
+    QString m_maskText;
+    QStackedWidget* m_stack = nullptr;
+    QWidget* m_empty = nullptr;
+    QWidget* m_content = nullptr;
+    QTabWidget* m_tabs = nullptr;
+    // Header.
+    QLabel* m_tile = nullptr;
+    QLabel* m_recordTitle = nullptr;
+    QLabel* m_envBadge = nullptr;
+    QLabel* m_protectionBadge = nullptr;
+    QLabel* m_rotatedAge = nullptr;
+    QPushButton* m_edit = nullptr;
+    QPushButton* m_copyEnv = nullptr;
+    QPushButton* m_copy = nullptr;
+    // Fields card rows.
+    QFrame* m_fieldsCard = nullptr;
+    QVector<QFrame*> m_rows;
+    QFrame* m_userRow = nullptr;
+    QLabel* m_userCaption = nullptr;
+    QLabel* m_userValue = nullptr;
+    QFrame* m_secretRow = nullptr;
+    QLabel* m_secretCaption = nullptr;
+    QLabel* m_sensitive = nullptr;
+    QLabel* m_secret = nullptr;
+    QScrollArea* m_secretPanel = nullptr;
+    QPushButton* m_revealText = nullptr;
+    QPushButton* m_revealIcon = nullptr;
+    QPushButton* m_copyIcon = nullptr;
+    QProgressBar* m_countdownBar = nullptr;
+    QVariantAnimation* m_countdownAnim = nullptr;
+    QFrame* m_variableRow = nullptr;
+    QLabel* m_variableValue = nullptr;
+    QFrame* m_accountRow = nullptr;
+    QLabel* m_accountValue = nullptr;
+    QFrame* m_linkRow = nullptr;
+    QPushButton* m_link = nullptr;
+    QFrame* m_otpRow = nullptr;
+    QLabel* m_otpCode = nullptr;
+    // Spec cards (SSH keys and certificates).
+    QWidget* m_specGrid = nullptr;
+    QLabel* m_specAlgorithm = nullptr;
+    QLabel* m_specProtection = nullptr;
+    QLabel* m_specFile = nullptr;
+    // Metadata cards.
+    QGridLayout* m_chipGrid = nullptr;
+    QWidget* m_chipHost = nullptr;
+    QLabel* m_policy = nullptr;
+    // Secondary actions.
+    QLabel* m_status = nullptr;
+    QPushButton* m_export = nullptr;
+    QPushButton* m_delete = nullptr;
+    // Rotation history and notes tabs.
+    QLabel* m_historyPolicy = nullptr;
+    QVBoxLayout* m_historyLayout = nullptr;
+    QWidget* m_historyHost = nullptr;
+    QLabel* m_notes = nullptr;
+};
+} // namespace ProjectVault
+
+#endif

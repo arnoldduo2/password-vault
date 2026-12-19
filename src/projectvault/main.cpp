@@ -1,0 +1,71 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-only
+ */
+
+#include "ProjectVaultWidget.h"
+#include "BackupService.h"
+#include "VaultFonts.h"
+#include "core/Bootstrap.h"
+#include "crypto/Crypto.h"
+
+#include <QApplication>
+#include <QCommandLineParser>
+#include <QDir>
+#include <QFile>
+#include <QFont>
+#include <QMessageBox>
+#include <QLockFile>
+#include <QStandardPaths>
+
+int main(int argc, char* argv[])
+{
+    // Harden the process before any window or plugin exists: restrict the process DACL so other
+    // non-elevated processes cannot read vault memory, disable crash dumps, and stop DLL loading
+    // from the current directory. Bootstrap::bootstrap() is not used because it installs
+    // KeePassXC translators.
+#ifdef QT_NO_DEBUG
+    Bootstrap::disableCoreDumps();
+#endif
+    Bootstrap::setupSearchPaths();
+    QApplication app(argc, argv);
+    QApplication::setApplicationName(QStringLiteral("Vaultwerk"));
+    QApplication::setApplicationVersion(QStringLiteral("1.0.0"));
+    QApplication::setStyle(QStringLiteral("Fusion"));
+    // Bundled fonts register before any stylesheet applies; without them the UI stays on Segoe UI.
+    const bool hasGeist = ProjectVault::loadBundledFonts().contains(QStringLiteral("Geist"));
+    QApplication::setFont(QFont(hasGeist ? QStringLiteral("Geist") : QStringLiteral("Segoe UI"), 10));
+
+    if (!Crypto::init()) {
+        QMessageBox::critical(nullptr, QObject::tr("Vaultwerk"), QObject::tr("The vault's cryptography could not be initialized."));
+        return 1;
+    }
+    QCommandLineParser parser;
+    parser.setApplicationDescription(QObject::tr("Encrypted project credential vault"));
+    parser.addHelpOption();
+    const QCommandLineOption dataDirectory(QStringLiteral("data-directory"),
+                                           QObject::tr("Open a separate local vault directory."),
+                                           QObject::tr("absolute path"));
+    parser.addOption(dataDirectory);
+    parser.process(app);
+    const auto directory = parser.isSet(dataDirectory) ? parser.value(dataDirectory)
+                                                       : QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+    if (!QDir::isAbsolutePath(directory) || !QDir().mkpath(directory)) {
+        QMessageBox::critical(nullptr, QObject::tr("Vaultwerk"), QObject::tr("Could not create the vault directory."));
+        return 1;
+    }
+    const QDir root(directory);
+    QLockFile instance(root.filePath(QStringLiteral("vaultwerk.instance")));
+    instance.setStaleLockTime(0);
+    if (!instance.tryLock(0)) {
+        QMessageBox::warning(nullptr, QObject::tr("Vaultwerk"), QObject::tr("The vault is already open or its directory is unavailable."));
+        return 1;
+    }
+    QString error;
+    const auto catalogPath = ProjectVault::BackupService::activeCatalog(root, error);
+    if (catalogPath.isEmpty()) {
+        QMessageBox::warning(nullptr, QObject::tr("Vaultwerk"), error);
+    }
+    ProjectVault::ProjectVaultWidget window(catalogPath, directory);
+    window.show();
+    return app.exec();
+}

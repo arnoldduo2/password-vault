@@ -1,0 +1,202 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-only
+ */
+
+#ifndef PROJECTVAULT_PROJECTVAULTWIDGET_H
+#define PROJECTVAULT_PROJECTVAULTWIDGET_H
+
+#include "AccessController.h"
+#include "AuditEngine.h"
+#include "Authenticator.h"
+#include "CatalogStore.h"
+#include "Navigation.h"
+#include "ProtectedClipboard.h"
+
+#include <QDir>
+#include <QMainWindow>
+#include <QStringList>
+#include <QUuid>
+#include <QVector>
+
+#include <functional>
+#include <memory>
+#include <optional>
+
+class QAction;
+class QComboBox;
+class QCloseEvent;
+class QDialog;
+class QLabel;
+class QLineEdit;
+class QPushButton;
+class QStackedWidget;
+class QTimer;
+
+namespace ProjectVault
+{
+class AuditPage;
+class GeneratorPage;
+class InspectorPane;
+class ItemListPane;
+class OverviewPage;
+class Sidebar;
+
+// Controller: owns the catalog, every secret action (reveal, copy, store, approve, mask) and the pages.
+// The Sidebar, ItemListPane and InspectorPane views only show metadata and emit requests.
+class ProjectVaultWidget final : public QMainWindow
+{
+public:
+    explicit ProjectVaultWidget(const QString& catalogPath, const QString& storageRoot = {});
+
+private:
+    friend class ProjectVaultWidgetTestAccess; // tests replace m_publishOverride; production never sets it
+    void closeEvent(QCloseEvent* event) override;
+    void changeEvent(QEvent* event) override;
+    bool eventFilter(QObject* object, QEvent* event) override;
+
+    QVector<CatalogRecord> sampleRecords() const;
+    QWidget* createUnlockPage();
+    void setMasterKeyVisible(bool visible);
+    void refreshUnlockIcons();
+    QWidget* createWorkspace();
+    void updateUnlockPage();
+    void openCatalog();
+    void enterWorkspace(bool sample);
+    void refreshSidebar();
+    // Shows the record under All items (or clears the page selection) and opens it in the inspector.
+    void showRecord(const QUuid& id);
+    // Findings for the current records, including reuse groups from the last approved "Run audit".
+    QVector<Finding> currentFindings() const;
+    // Forgets the last reuse check (lock, value or catalog change): passwords are "unchecked" again.
+    void clearReuse();
+    // "Run audit": catalog password and Authenticator once, then compares Standard account passwords in memory.
+    void runAudit();
+    void navigate(const NavSelection& selection);
+    QString titleFor(const NavSelection& selection) const;
+    void refreshList();
+    void openSettingsMenu();
+    void showSelected();
+    void maskSecret(bool clearClipboard = true);
+    void revokeClipboard();
+    void requestSampleAction(bool reveal);
+    void revealPayload();
+    void copyPayload(bool asEnv = false);
+    void copyGenerated(const QString& value);
+    bool publishSecret(const QString& text);
+    // Stores the values from the add/edit dialog for the selected record: its value (text or a file) and, for an
+    // account, a 2FA seed as a linked OTP seed record. Every secret argument is wiped.
+    void storeValues(QString& value, const QString& filePath, QString& otpSeed);
+    // Independent vault: the record's own KDBX file and password. Returns true when the value was saved.
+    bool storeIndependentValue(QString& value, const QString& filePath);
+    // Standard tier: asks for the catalog password (and the Authenticator code) before a shared-vault write.
+    QSharedPointer<CompositeKey> approveSharedWrite(const CatalogRecord& record);
+    bool writeSharedValue(CatalogRecord& record, QString& value, const QString& filePath, const QSharedPointer<CompositeKey>& key);
+    bool storeLinkedSeed(const CatalogRecord& account, QString& seed, const QSharedPointer<CompositeKey>& key);
+    std::optional<QString> readTextValue(const CatalogRecord& record, const QSharedPointer<CompositeKey>& key) const;
+    void refreshOtpCode();
+    QStringList environmentChoices() const;
+    void exportPayload();
+    void deleteCredential();
+    void backupSettings();
+    void cloudBackupSettings();
+    void saveBackup();
+    void automaticBackupSettings();
+    void runAutomaticBackup();
+    QString backupSettingsPath() const;
+    void restoreBackup();
+    void restoreBackupFrom(const QString& source);
+    bool confirmCatalogPassword(QWidget* parent, const QString& title);
+    void configureAuthenticator();
+    bool approveAuthenticator(const CatalogRecord& record, SecretAction action);
+    // The Authenticator step for any one-shot request: stillCurrent() must hold after the prompt; report() shows errors.
+    bool approveSecondFactor(const std::string& requestId,
+                             SecretAction action,
+                             const std::function<bool()>& stillCurrent,
+                             const std::function<void(const QString&)>& report);
+    QSharedPointer<CompositeKey> approvePayload(const CatalogRecord& record, SecretAction action, const QString& title);
+    void editMetadata(bool add, const QString& focusField = {});
+    void lock();
+    int selectedRecord() const;
+    void applyTheme(bool dark, bool persist = true);
+    void toggleTheme();
+    void animateReveal(QWidget* target, int durationMs = 180);
+    void animateShake(QWidget* target);
+    void prepareDialog(QDialog& dialog, int minWidth, int maxWidth = 720) const;
+    QString promptText(QWidget* parent,
+                       const QString& title,
+                       const QString& labelText,
+                       int echoMode,
+                       const QString& initial,
+                       bool* accepted,
+                       int minWidth = 440,
+                       int maxLength = 0) const;
+    QString promptItem(QWidget* parent,
+                       const QString& title,
+                       const QString& labelText,
+                       const QStringList& items,
+                       bool* accepted,
+                       int minWidth = 460) const;
+
+    const QStringList m_projects{QStringLiteral("Website"), QStringLiteral("Mobile app"), QStringLiteral("Internal tools")};
+    const QStringList m_services{QStringLiteral("Anthropic"), QStringLiteral("ElevenLabs"), QStringLiteral("Hostinger")};
+    const QStringList m_environments{
+        QStringLiteral("Production"), QStringLiteral("Development"), QStringLiteral("Staging")};
+    const QStringList m_types{QStringLiteral("API key"),
+                              QStringLiteral("Password"),
+                              QStringLiteral("OAuth token"),
+                              QStringLiteral("SSH private key"),
+                              QStringLiteral("Encryption key"),
+                              QStringLiteral("OTP seed"),
+                              QStringLiteral("Recovery codes"),
+                              QStringLiteral("Secure note")};
+    std::unique_ptr<CatalogStore> m_store;
+    QDir m_storageRoot;
+    QDir m_payloadDirectory;
+    AccessController m_access;
+    ProtectedClipboard m_clipboard;
+    std::function<bool(const QString&)> m_publishOverride;
+    QVector<CatalogRecord> m_records;
+    QVector<OtpCode> m_otpCodes;
+    NavSelection m_selection;
+    // Filter pill on All items; Category::All when no pill narrows the list.
+    Category m_filter = Category::All;
+    QUuid m_selectedId;
+    // Last "Run audit" result: groups of record ids only (no value, no hash), for one shared-vault generation.
+    QVector<QVector<QUuid>> m_reuseGroups;
+    QUuid m_reuseGeneration;
+    bool m_reuseChecked = false;
+    bool m_revealed = false;
+    bool m_sample = false;
+    bool m_createCatalog = false;
+    bool m_runningBackup = false;
+    bool m_darkMode = false;
+    QStackedWidget* m_pages = nullptr;
+    QStackedWidget* m_views = nullptr;
+    QWidget* m_unlockCard = nullptr;
+    QWidget* m_workspace = nullptr;
+    QWidget* m_listPage = nullptr;
+    OverviewPage* m_overviewPage = nullptr;
+    AuditPage* m_auditPage = nullptr;
+    GeneratorPage* m_generatorPage = nullptr;
+    Sidebar* m_sidebar = nullptr;
+    ItemListPane* m_list = nullptr;
+    InspectorPane* m_inspector = nullptr;
+    QLabel* m_unlockLogo = nullptr;
+    QLabel* m_unlockIcon = nullptr;
+    QLabel* m_unlockTitle = nullptr;
+    QLabel* m_unlockSubtitle = nullptr;
+    QAction* m_showKey = nullptr;
+    QLabel* m_unlockStatus = nullptr;
+    QLineEdit* m_password = nullptr;
+    QLineEdit* m_confirm = nullptr;
+    QPushButton* m_open = nullptr;
+    QPushButton* m_unlockThemeToggle = nullptr;
+    QTimer* m_expiry = nullptr;
+    QTimer* m_idle = nullptr;
+    QTimer* m_clipExpiry = nullptr;
+    QTimer* m_otpTimer = nullptr;
+    QTimer* m_backupSchedule = nullptr;
+};
+} // namespace ProjectVault
+
+#endif
