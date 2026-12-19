@@ -115,7 +115,10 @@ private:
                              const std::function<bool()>& stillCurrent,
                              const std::function<void(const QString&)>& report);
     QSharedPointer<CompositeKey> approvePayload(const CatalogRecord& record, SecretAction action, const QString& title);
-    void editMetadata(bool add, const QString& focusField = {});
+    void editMetadata(bool add, const QString& focusField = {}, const CatalogRecord* codesFor = nullptr);
+    void linkExistingCodes();
+    // Sets or clears (null accountId) the login that recovery codes belong to.
+    void setCodesLink(const QUuid& codesId, const QUuid& accountId);
     void lock();
     int selectedRecord() const;
     void applyTheme(bool dark, bool persist = true);

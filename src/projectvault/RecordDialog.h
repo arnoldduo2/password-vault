@@ -65,7 +65,8 @@ void markRotated(CatalogRecord& record, const QDate& today);
 // environment choices. In sample mode the value section is hidden. Returns nothing when cancelled.
 // The value editor keeps no undo history and is cleared when the dialog closes; only the returned draft
 // holds the secret. `focusField` (an object name such as "recordValue" or "recordOtpSeed") picks the field that
-// has focus when the dialog opens; the name field otherwise.
+// has focus when the dialog opens; the name field otherwise. With `codesFor` (an account, and no `existing`) the
+// dialog creates that account's recovery codes: linked to it, with name, service and username filled in.
 std::optional<RecordDraft> editRecord(QWidget* parent,
                                       const CatalogRecord* existing,
                                       const NavSelection& context,
@@ -73,7 +74,8 @@ std::optional<RecordDraft> editRecord(QWidget* parent,
                                       const QStringList& knownApps,
                                       const QStringList& environments = {},
                                       bool sample = false,
-                                      const QString& focusField = {});
+                                      const QString& focusField = {},
+                                      const CatalogRecord* codesFor = nullptr);
 } // namespace ProjectVault
 
 #endif

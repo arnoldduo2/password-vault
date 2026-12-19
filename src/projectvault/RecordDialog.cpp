@@ -49,6 +49,8 @@ constexpr int MaxHistory = 20;
 const auto IndependentVault = QStringLiteral("Independent vault");
 const auto ConfigJson = QStringLiteral("Config (JSON)");
 
+const auto RecoveryCodes = QStringLiteral("Recovery codes");
+
 QStringList secretTypes()
 {
     return {QStringLiteral("API key"),
@@ -133,7 +135,8 @@ public:
                  const QStringList& knownProjects,
                  const QStringList& knownApps,
                  const QStringList& environments,
-                 bool sample);
+                 bool sample,
+                 const CatalogRecord* codesFor);
     ~RecordDialog() override;
     // Moves the secret material out of the editors into a draft and clears them.
     RecordDraft takeDraft();
@@ -165,6 +168,8 @@ private:
     QStringList m_apps;
     QString m_filePath;
     QString m_importedName;
+    // The account new recovery codes are created for; null otherwise.
+    QUuid m_codesFor;
     QFormLayout* m_form = nullptr;
     QPushButton* m_accountKind = nullptr;
     QPushButton* m_secretKind = nullptr;
@@ -207,7 +212,8 @@ RecordDialog::RecordDialog(QWidget* parent,
                            const QStringList& knownProjects,
                            const QStringList& knownApps,
                            const QStringList& environments,
-                           bool sample)
+                           bool sample,
+                           const CatalogRecord* codesFor)
     : QDialog(parent)
     , m_sample(sample)
 {
@@ -453,7 +459,10 @@ RecordDialog::RecordDialog(QWidget* parent,
     connect(kindGroup, &QButtonGroup::buttonClicked, this, [this] { applyKind(); });
     connect(m_tier, &QComboBox::activated, this, [this] { m_tierChosen = true; });
     connect(m_environment, &QComboBox::currentTextChanged, this, [this] { followDefaultTier(); });
-    connect(m_type, &QComboBox::currentTextChanged, this, [this] { followDefaultTier(); });
+    connect(m_type, &QComboBox::currentTextChanged, this, [this] {
+        followDefaultTier();
+        applyKind();
+    });
     connect(m_paste, &QPushButton::clicked, this, [this] {
         auto text = QGuiApplication::clipboard()->text();
         if (!text.isEmpty()) {
@@ -480,6 +489,17 @@ RecordDialog::RecordDialog(QWidget* parent,
     // The kind of an existing record is fixed; only a new item chooses it.
     m_accountKind->setEnabled(!existing);
     m_secretKind->setEnabled(!existing);
+    if (codesFor) {
+        m_codesFor = codesFor->id;
+        m_secretKind->setChecked(true);
+        m_accountKind->setEnabled(false);
+        m_secretKind->setEnabled(false);
+        m_type->setCurrentText(RecoveryCodes);
+        m_type->setEnabled(false);
+        m_name->setText(tr("%1 recovery codes").arg(codesFor->name).left(m_name->maxLength()));
+        m_username->setText(codesFor->username);
+        m_service->setText(codesFor->service.isEmpty() ? codesFor->name : codesFor->service);
+    }
     applyKind();
     followDefaultTier();
 
@@ -615,9 +635,9 @@ void RecordDialog::applyKind()
         clearFile();
         return;
     }
-    for (QWidget* field : {static_cast<QWidget*>(m_username), static_cast<QWidget*>(m_otpSeed)}) {
-        m_form->setRowVisible(field, isAccount);
-    }
+    // Recovery codes keep the username of the login they belong to.
+    m_form->setRowVisible(m_username, isAccount || m_type->currentText() == RecoveryCodes);
+    m_form->setRowVisible(m_otpSeed, isAccount);
     for (QWidget* field : {static_cast<QWidget*>(m_type),
                            static_cast<QWidget*>(m_variable),
                            static_cast<QWidget*>(m_service),
@@ -772,13 +792,15 @@ void RecordDialog::save()
     }
     // A linked 2FA seed belongs to its account and needs no tag.
     const bool linkedSeed = m_existing && !m_existing->linkedId.isNull() && m_existing->type == QStringLiteral("OTP seed");
+    // Recovery codes may be personal, linked or not.
+    const bool codes = !isAccount && m_type->currentText() == RecoveryCodes;
     if (!isAccount) {
         // A typed but not yet added tag counts.
         addTag(true, m_projectInput->currentText());
         addTag(false, m_appInput->currentText());
         m_projectInput->clearEditText();
         m_appInput->clearEditText();
-        if (m_projects.isEmpty() && m_apps.isEmpty() && !linkedSeed) {
+        if (m_projects.isEmpty() && m_apps.isEmpty() && !linkedSeed && !codes) {
             fail(tr("Add at least one project or app tag."));
             m_projectInput->setFocus();
             return;
@@ -836,6 +858,12 @@ RecordDraft RecordDialog::takeDraft()
         record.projects = m_projects;
         record.apps = m_apps;
         record.rotationDays = m_rotation->value();
+        record.username = record.type == RecoveryCodes ? m_username->text().trimmed() : QString();
+        if (!m_codesFor.isNull()) {
+            record.linkedId = m_codesFor;
+        } else if (record.type != RecoveryCodes && record.type != QStringLiteral("OTP seed")) {
+            record.linkedId = {};
+        }
         if (!record.hasPayload) {
             record.protection = m_tier->currentIndex() == 1 ? IndependentVault : QStringLiteral("Standard");
         }
@@ -952,9 +980,10 @@ std::optional<RecordDraft> editRecord(QWidget* parent,
                                       const QStringList& knownApps,
                                       const QStringList& environments,
                                       bool sample,
-                                      const QString& focusField)
+                                      const QString& focusField,
+                                      const CatalogRecord* codesFor)
 {
-    RecordDialog dialog(parent, existing, context, knownProjects, knownApps, environments, sample);
+    RecordDialog dialog(parent, existing, context, knownProjects, knownApps, environments, sample, codesFor);
     if (!focusField.isEmpty()) {
         if (auto* target = dialog.findChild<QWidget*>(focusField); target && target->isEnabled()) {
             target->setFocus();

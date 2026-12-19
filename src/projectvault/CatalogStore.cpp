@@ -128,8 +128,10 @@ void normalize(CatalogRecord& record)
 
 bool validRecord(const CatalogRecord& record)
 {
+    // Recovery codes may be personal, so like accounts and linked 2FA seeds they need no project or app tag.
     return !record.name.trimmed().isEmpty() && !record.type.isEmpty()
-           && (record.isAccount || (!record.linkedId.isNull() && record.type == QStringLiteral("OTP seed"))
+           && (record.isAccount || record.type == QStringLiteral("Recovery codes")
+               || (!record.linkedId.isNull() && record.type == QStringLiteral("OTP seed"))
                || !record.projects.isEmpty() || !record.apps.isEmpty())
            && (record.consoleUrl.isEmpty() || validConsoleUrl(record.consoleUrl));
 }
@@ -414,6 +416,12 @@ bool CatalogStore::removeRecords(const QVector<QUuid>& ids, QString& error, cons
     }
     next.erase(std::remove_if(next.begin(), next.end(), [&ids](const CatalogRecord& record) { return ids.contains(record.id); }),
                next.end());
+    // Recovery codes outlive their login; they lose the link in the same commit.
+    for (auto& record : next) {
+        if (record.type == QStringLiteral("Recovery codes") && ids.contains(record.linkedId)) {
+            record.linkedId = {};
+        }
+    }
     if (!commit(next, shared, error)) {
         return false;
     }

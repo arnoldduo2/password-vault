@@ -1671,6 +1671,22 @@ QWidget* ProjectVaultWidget::createWorkspace()
     connect(m_inspector, &InspectorPane::exportFileRequested, this, &ProjectVaultWidget::exportPayload);
     connect(m_inspector, &InspectorPane::editRequested, this, [this] { editMetadata(false); });
     connect(m_inspector, &InspectorPane::removeRequested, this, &ProjectVaultWidget::deleteCredential);
+    connect(m_inspector, &InspectorPane::addCodesRequested, this, [this] {
+        const auto index = selectedRecord();
+        if (index >= 0 && m_records[index].isAccount) {
+            const auto account = m_records[index];
+            editMetadata(true, {}, &account);
+        }
+    });
+    connect(m_inspector, &InspectorPane::linkCodesRequested, this, &ProjectVaultWidget::linkExistingCodes);
+    connect(m_inspector, &InspectorPane::openLinkedRequested, this, &ProjectVaultWidget::showRecord);
+    connect(m_inspector, &InspectorPane::unlinkRequested, this, [this](const QUuid& id) {
+        const auto index = selectedRecord();
+        if (index >= 0) {
+            // The row shows the other side of the link: codes under a login, or the login above its codes.
+            setCodesLink(m_records[index].isAccount ? id : m_records[index].id, {});
+        }
+    });
     connect(m_inspector, &InspectorPane::openConsoleRequested, this, [this] {
         const auto index = selectedRecord();
         if (index >= 0 && validConsoleUrl(m_records[index].consoleUrl)) {
@@ -1784,7 +1800,21 @@ void ProjectVaultWidget::showSelected()
         m_inspector->showEmpty();
         return;
     }
-    m_inspector->showRecord(m_records[index], currentFindings());
+    const auto& record = m_records[index];
+    m_inspector->showRecord(record, currentFindings());
+    const auto isCodes = [](const CatalogRecord& item) {
+        return !item.isAccount && item.type == QStringLiteral("Recovery codes");
+    };
+    QVector<InspectorPane::LinkedRecord> links;
+    for (const auto& other : std::as_const(m_records)) {
+        if (record.isAccount ? isCodes(other) && other.linkedId == record.id
+                             : isCodes(record) && other.isAccount && other.id == record.linkedId) {
+            links.append({other.id, other.name});
+        }
+    }
+    if (record.isAccount || isCodes(record)) {
+        m_inspector->setLinks(record.isAccount, links, !m_sample);
+    }
     animateReveal(m_inspector, 100);
 }
 
@@ -2146,13 +2176,21 @@ void ProjectVaultWidget::deleteCredential()
             seedNames.append(other.name);
         }
     }
+    // Its recovery codes are kept: the catalog unlinks them when the account is removed.
+    const bool hasCodes = std::any_of(m_records.cbegin(), m_records.cend(), [&record](const CatalogRecord& other) {
+        return other.linkedId == record.id && other.type == QStringLiteral("Recovery codes");
+    });
+    auto question =
+        seeds.isEmpty() ? tr("Permanently delete the selected credential from this vault? Existing backups are retained.")
+                        : tr("Permanently delete the selected credential and its 2FA seed \"%1\" from this vault? "
+                             "Existing backups are retained.")
+                              .arg(seedNames.join(QStringLiteral(", ")));
+    if (hasCodes) {
+        question += QLatin1Char(' ') + tr("Its recovery codes are kept and unlinked.");
+    }
     QMessageBox confirm(QMessageBox::Warning,
                         tr("Delete credential"),
-                        seeds.isEmpty()
-                            ? tr("Permanently delete the selected credential from this vault? Existing backups are retained.")
-                            : tr("Permanently delete the selected credential and its 2FA seed \"%1\" from this vault? "
-                                 "Existing backups are retained.")
-                                  .arg(seedNames.join(QStringLiteral(", "))),
+                        question,
                         QMessageBox::Yes | QMessageBox::Cancel,
                         this);
     confirm.setTextFormat(Qt::PlainText);
@@ -2664,7 +2702,7 @@ void ProjectVaultWidget::requestSampleAction(bool reveal)
     }
 }
 
-void ProjectVaultWidget::editMetadata(bool add, const QString& focusField)
+void ProjectVaultWidget::editMetadata(bool add, const QString& focusField, const CatalogRecord* codesFor)
 {
     maskSecret();
     const auto index = selectedRecord();
@@ -2673,8 +2711,10 @@ void ProjectVaultWidget::editMetadata(bool add, const QString& focusField)
     }
     const std::optional<CatalogRecord> existing = add ? std::nullopt : std::optional<CatalogRecord>(m_records[index]);
     const auto counts = countRecords(m_records);
-    auto draft = editRecord(this, existing ? &*existing : nullptr, m_selection, counts.projects.keys(), counts.apps.keys(),
-                            environmentChoices(), m_sample, focusField);
+    // New recovery codes belong to their login, not to whatever list is on screen.
+    auto draft = editRecord(this, existing ? &*existing : nullptr, codesFor ? NavSelection{} : m_selection,
+                            counts.projects.keys(), counts.apps.keys(), environmentChoices(), m_sample, focusField,
+                            codesFor);
     if (!draft) {
         return;
     }
@@ -2715,6 +2755,69 @@ void ProjectVaultWidget::editMetadata(bool add, const QString& focusField)
     if (const auto current = selectedRecord(); current >= 0 && m_records[current].id == record.id) {
         storeValues(draft->value, draft->filePath, draft->otpSeed, draft->originalName);
     }
+}
+
+void ProjectVaultWidget::linkExistingCodes()
+{
+    maskSecret();
+    const auto index = selectedRecord();
+    if (index < 0 || !m_store->isOpen() || !m_records[index].isAccount) {
+        return;
+    }
+    const auto accountId = m_records[index].id;
+    QStringList names;
+    QVector<QUuid> ids;
+    for (const auto& record : std::as_const(m_records)) {
+        if (record.type != QStringLiteral("Recovery codes") || record.isAccount || !record.linkedId.isNull()) {
+            continue;
+        }
+        auto name = record.username.isEmpty() ? record.name : tr("%1 (%2)").arg(record.name, record.username);
+        // Two records may share a name; the choice must still point at one of them.
+        for (int copy = 2; names.contains(name); ++copy) {
+            name = tr("%1 #%2").arg(record.name).arg(copy);
+        }
+        names.append(name);
+        ids.append(record.id);
+    }
+    if (names.isEmpty()) {
+        m_inspector->setStatus(tr("No unlinked recovery codes. Use Add codes."));
+        return;
+    }
+    bool accepted = false;
+    const auto chosen = QInputDialog::getItem(this, tr("Link recovery codes"), tr("Recovery codes"), names, 0, false,
+                                              &accepted);
+    const auto position = names.indexOf(chosen);
+    if (accepted && position >= 0) {
+        setCodesLink(ids[position], accountId);
+    }
+}
+
+void ProjectVaultWidget::setCodesLink(const QUuid& codesId, const QUuid& accountId)
+{
+    maskSecret();
+    const auto selected = selectedRecord();
+    if (selected < 0 || !m_store->isOpen()) {
+        return;
+    }
+    const auto selectedId = m_records[selected].id;
+    const auto found = std::find_if(m_records.cbegin(), m_records.cend(),
+                                    [&codesId](const CatalogRecord& record) { return record.id == codesId; });
+    if (found == m_records.cend()) {
+        return;
+    }
+    auto codes = *found;
+    codes.linkedId = accountId;
+    QString error;
+    if (!m_store->saveRecord(codes, error)) {
+        m_inspector->setStatus(error);
+        return;
+    }
+    m_records = m_store->records();
+    clearReuse();
+    refreshSidebar();
+    navigate(m_selection);
+    m_list->selectRecord(selectedId);
+    showSelected();
 }
 
 void ProjectVaultWidget::lock()

@@ -2198,6 +2198,95 @@ void testEmptyStateGeometry()
     }
 }
 
+// Recovery codes added from a login arrive linked and pre-filled, can be unlinked and linked again, need no
+// tag, and survive the deletion of the login.
+void testLinkedRecoveryCodes()
+{
+    using Access = ProjectVault::ProjectVaultWidgetTestAccess;
+    QTemporaryDir directory;
+    if (!directory.isValid()) {
+        qFatal("Test directory creation failed");
+    }
+    ProjectVault::ProjectVaultWidget window(directory.filePath(QStringLiteral("catalog.kdbx")));
+    window.resize(1280, 800);
+    window.show();
+    QApplication::processEvents();
+    const auto password = QStringLiteral("dummy-linking-password");
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    passwordField(window, QStringLiteral("Confirm master key"))->setText(password);
+    button(window, QStringLiteral("Create encrypted vault"))->click();
+    QApplication::processEvents();
+
+    QTimer::singleShot(0, [] {
+        auto* dialog = recordDialog();
+        button(*dialog, QStringLiteral("Account"))->click();
+        field<QLineEdit>(dialog, "recordName")->setText(QStringLiteral("Synthetic mail"));
+        field<QLineEdit>(dialog, "recordUsername")->setText(QStringLiteral("someone@example.test"));
+        saveDialog(dialog);
+    });
+    button(window, QStringLiteral("New secret"))->click();
+    if (Access::records(window).size() != 1 || !Access::records(window)[0].isAccount) {
+        qFatal("Could not create the login fixture");
+    }
+    const auto account = Access::records(window)[0].id;
+
+    QTimer::singleShot(0, [] {
+        auto* dialog = recordDialog();
+        if (field<QLineEdit>(dialog, "recordName")->text() != QStringLiteral("Synthetic mail recovery codes")
+            || field<QLineEdit>(dialog, "recordUsername")->text() != QStringLiteral("someone@example.test")
+            || field<QLineEdit>(dialog, "recordService")->text() != QStringLiteral("Synthetic mail")
+            || field<QComboBox>(dialog, "recordType")->currentText() != QStringLiteral("Recovery codes")) {
+            qFatal("Codes added from a login were not pre-filled");
+        }
+        saveDialog(dialog);
+    });
+    button(window, QStringLiteral("Add codes"))->click();
+    const auto codes = [&window] { return Access::records(window).last(); };
+    if (Access::records(window).size() != 2 || codes().linkedId != account || !codes().projects.isEmpty()
+        || !codes().apps.isEmpty() || codes().type != QStringLiteral("Recovery codes")) {
+        qFatal("Add codes did not create linked, untagged recovery codes");
+    }
+    if (!labelWithText(window, QStringLiteral("Linked to Synthetic mail"))) {
+        qFatal("The codes do not show their login");
+    }
+    button(window, QStringLiteral("Unlink"))->click();
+    if (!codes().linkedId.isNull() || labelWithText(window, QStringLiteral("Linked to Synthetic mail"))) {
+        qFatal("Unlink did not remove the link");
+    }
+    navEntry(window, QStringLiteral("Logins"))->click();
+    credentials(window)->setCurrentRow(0);
+    whenShown([] { return qobject_cast<QInputDialog*>(QApplication::activeModalWidget()); }, [](QWidget* shown) {
+        auto* dialog = qobject_cast<QInputDialog*>(shown);
+        dialog->setTextValue(dialog->comboBoxItems().value(0));
+        dialog->accept();
+    });
+    button(window, QStringLiteral("Link existing"))->click();
+    if (codes().linkedId != account || !labelWithText(window, QStringLiteral("Synthetic mail recovery codes"))) {
+        qFatal("Link existing did not link the codes to the login");
+    }
+    button(window, QStringLiteral("Open"))->click();
+    if (!labelWithText(window, QStringLiteral("Linked to Synthetic mail"))) {
+        qFatal("Open did not show the linked codes");
+    }
+    button(window, QStringLiteral("Open"))->click();
+    bool warned = false;
+    whenShown(modal(QStringLiteral("Delete credential")), [&warned](QWidget* shown) {
+        auto* confirm = qobject_cast<QMessageBox*>(shown);
+        warned = confirm->text().contains(QStringLiteral("recovery codes are kept"), Qt::CaseInsensitive);
+        whenShown([] { return qobject_cast<QInputDialog*>(QApplication::activeModalWidget()); }, [](QWidget* prompt) {
+            auto* dialog = qobject_cast<QInputDialog*>(prompt);
+            dialog->setTextValue(QStringLiteral("dummy-linking-password"));
+            dialog->accept();
+        });
+        confirm->button(QMessageBox::Yes)->click();
+    });
+    button(window, QStringLiteral("Delete credential"))->click();
+    if (!warned || Access::records(window).size() != 1 || !codes().linkedId.isNull()
+        || codes().type != QStringLiteral("Recovery codes")) {
+        qFatal("Deleting the login did not keep and unlink its codes");
+    }
+}
+
 // Optional visual check: with VAULTWERK_SCREENSHOT_DIR set, saves offscreen grabs of every page in both
 // themes (sample vault only). Not a pass/fail check; skipped when the variable is unset.
 void saveScreenshots()
@@ -2232,6 +2321,8 @@ void saveScreenshots()
     navEntry(window, QStringLiteral("All items"))->click();
     credentials(window)->setCurrentRow(0);
     shoot(QStringLiteral("list-inspector"));
+    button(window, QStringLiteral("Settings"))->click();
+    shoot(QStringLiteral("settings"));
     navEntry(window, QStringLiteral("Security audit"))->click();
     shoot(QStringLiteral("audit"));
     navEntry(window, QStringLiteral("Key generator"))->click();
@@ -2266,6 +2357,7 @@ int main(int argc, char** argv)
     testBundledFonts();
     testUnlockPage();
     testEmptyStateGeometry();
+    testLinkedRecoveryCodes();
     saveScreenshots();
     testInspectorLayouts();
     testOverviewPage();

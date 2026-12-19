@@ -774,6 +774,45 @@ int main(int argc, char** argv)
             require(!fresh.saveRecord(linkedKey, error), "linkedIdExemptsOnlyOtpSeeds");
             fresh.close();
             require(fresh.open(schemaPassword, false, error) && fresh.records().size() == 5, "linked seed loads back");
+
+            // Recovery codes may be personal: no project or app tag, linked or not.
+            const auto find = [&fresh](const QUuid& id) {
+                for (const auto& record : fresh.records()) {
+                    if (record.id == id) {
+                        return record;
+                    }
+                }
+                return ProjectVault::CatalogRecord();
+            };
+            const auto account = fresh.records()[0].id;
+            ProjectVault::CatalogRecord codes;
+            codes.name = QStringLiteral("Hosting recovery codes");
+            codes.type = QStringLiteral("Recovery codes");
+            codes.username = QStringLiteral("someone@example.test");
+            require(fresh.saveRecord(codes, error), "personal recovery codes need no tag");
+            // Link, unlink, link again; each survives a reload.
+            codes.linkedId = account;
+            require(fresh.saveRecord(codes, error), "link codes to a login");
+            fresh.close();
+            require(fresh.open(schemaPassword, false, error) && find(codes.id).linkedId == account
+                        && find(codes.id).username == codes.username,
+                    "link loads back");
+            codes.linkedId = QUuid();
+            require(fresh.saveRecord(codes, error) && find(codes.id).linkedId.isNull(), "unlink codes");
+            codes.linkedId = account;
+            require(fresh.saveRecord(codes, error), "relink codes");
+            // Deleting the login keeps its codes and unlinks them in the same commit; its seed goes with it.
+            QVector<QUuid> removed{account};
+            for (const auto& record : fresh.records()) {
+                if (record.linkedId == account && record.type == QStringLiteral("OTP seed")) {
+                    removed.append(record.id);
+                }
+            }
+            require(fresh.removeRecords(removed, error), "delete a login with linked codes");
+            fresh.close();
+            require(fresh.open(schemaPassword, false, error) && find(codes.id).id == codes.id
+                        && find(codes.id).linkedId.isNull() && find(account).id.isNull(),
+                    "codes are kept and unlinked");
         }
     }
     return 0;

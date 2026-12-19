@@ -348,6 +348,33 @@ InspectorPane::InspectorPane(QWidget* parent)
     m_otpRow->layout()->addWidget(m_otpCode);
     fields->addWidget(m_fieldsCard);
 
+    m_linksCard = card(QStringLiteral("metaCard"));
+    auto* linksLayout = new QVBoxLayout(m_linksCard);
+    linksLayout->setContentsMargins(16, 14, 16, 14);
+    linksLayout->setSpacing(10);
+    linksLayout->addWidget(label(tr("2FA and recovery codes"), QStringLiteral("cardTitle")));
+    m_linksHost = new QWidget();
+    m_linksHost->setObjectName(QStringLiteral("chipHost"));
+    m_linksLayout = new QVBoxLayout(m_linksHost);
+    m_linksLayout->setContentsMargins(0, 0, 0, 0);
+    m_linksLayout->setSpacing(6);
+    linksLayout->addWidget(m_linksHost);
+    m_linksActions = new QWidget();
+    m_linksActions->setObjectName(QStringLiteral("chipHost"));
+    auto* linksActions = new QHBoxLayout(m_linksActions);
+    linksActions->setContentsMargins(0, 0, 0, 0);
+    linksActions->setSpacing(8);
+    auto* addCodes = new QPushButton(tr("Add codes"));
+    auto* linkCodes = new QPushButton(tr("Link existing"));
+    connect(addCodes, &QPushButton::clicked, this, &InspectorPane::addCodesRequested);
+    connect(linkCodes, &QPushButton::clicked, this, &InspectorPane::linkCodesRequested);
+    linksActions->addWidget(addCodes);
+    linksActions->addWidget(linkCodes);
+    linksActions->addStretch(1);
+    linksLayout->addWidget(m_linksActions);
+    m_linksCard->hide();
+    fields->addWidget(m_linksCard);
+
     // Metadata cards: tags, services and environment; rotation policy.
     auto* metaGrid = new QHBoxLayout();
     metaGrid->setSpacing(8);
@@ -633,6 +660,7 @@ void InspectorPane::showRecord(const CatalogRecord& record, const QVector<Findin
     m_otpRow->hide();
     wipeText(m_otpCode);
     updateRowDividers();
+    m_linksCard->hide();
 
     // SSH and certificate spec cards.
     m_specGrid->setVisible(isSpecType(record));
@@ -677,6 +705,44 @@ void InspectorPane::showRecord(const CatalogRecord& record, const QVector<Findin
     fillHistory(record, findings);
     m_notes->setText(record.notes.isEmpty() ? tr("No notes for this credential.") : record.notes);
     refreshIcons();
+}
+
+void InspectorPane::setLinks(bool account, const QVector<LinkedRecord>& links, bool editable)
+{
+    // A row's button may be the one that led here, so the old rows are deleted later.
+    while (auto* item = m_linksLayout->takeAt(0)) {
+        if (auto* row = item->widget()) {
+            row->hide();
+            row->deleteLater();
+        }
+        delete item;
+    }
+    for (const auto& link : links) {
+        auto* row = new QWidget();
+        row->setObjectName(QStringLiteral("chipHost"));
+        auto* layout = new QHBoxLayout(row);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(8);
+        auto* name = label(account ? link.name : tr("Linked to %1").arg(link.name), QStringLiteral("fieldValue"));
+        name->setWordWrap(true);
+        layout->addWidget(name, 1);
+        auto* open = new QPushButton(tr("Open"));
+        open->setAccessibleName(tr("Open %1").arg(link.name));
+        connect(open, &QPushButton::clicked, this, [this, id = link.id] { emit openLinkedRequested(id); });
+        layout->addWidget(open);
+        if (editable) {
+            auto* unlink = new QPushButton(tr("Unlink"));
+            unlink->setAccessibleName(tr("Unlink %1").arg(link.name));
+            connect(unlink, &QPushButton::clicked, this, [this, id = link.id] { emit unlinkRequested(id); });
+            layout->addWidget(unlink);
+        }
+        m_linksLayout->addWidget(row);
+    }
+    if (account && links.isEmpty()) {
+        m_linksLayout->addWidget(label(tr("No recovery codes linked."), QStringLiteral("muted")));
+    }
+    m_linksActions->setVisible(account && editable);
+    m_linksCard->setVisible(account || !links.isEmpty());
 }
 
 void InspectorPane::setRevealed(const QString& value)

@@ -43,6 +43,14 @@ public:
     void setSampleMode(bool sample);
     void setDarkMode(bool dark);
     void showRecord(const CatalogRecord& record, const QVector<Finding>& findings);
+    struct LinkedRecord
+    {
+        QUuid id;
+        QString name;
+    };
+    // The "2FA and recovery codes" card, filled after showRecord(): an account lists its codes (with Add and
+    // Link), recovery codes show their account. `editable` is false in sample mode.
+    void setLinks(bool account, const QVector<LinkedRecord>& links, bool editable);
     void showEmpty();
     // Shows a revealed value until mask(). The label then holds the only reference to it.
     void setRevealed(const QString& value);
@@ -63,6 +71,11 @@ signals:
     void removeRequested();
     void exportFileRequested();
     void openConsoleRequested();
+    void addCodesRequested();
+    void linkCodesRequested();
+    void openLinkedRequested(const QUuid& id);
+    // `id` is the linked record shown in the row that was clicked.
+    void unlinkRequested(const QUuid& id);
     void tabChanged();
 
 private:
@@ -121,6 +134,11 @@ private:
     QLabel* m_specAlgorithm = nullptr;
     QLabel* m_specProtection = nullptr;
     QLabel* m_specFile = nullptr;
+    // Linked records.
+    QFrame* m_linksCard = nullptr;
+    QWidget* m_linksHost = nullptr;
+    QVBoxLayout* m_linksLayout = nullptr;
+    QWidget* m_linksActions = nullptr;
     // Metadata cards.
     QGridLayout* m_chipGrid = nullptr;
     QWidget* m_chipHost = nullptr;

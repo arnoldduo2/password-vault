@@ -52,7 +52,7 @@ struct CatalogRecord
     QString updated;
     // ISO dates of value saves, newest first, at most 20.
     QStringList history;
-    // For an OTP seed: the account record it belongs to.
+    // For an OTP seed or recovery codes: the account record it belongs to.
     QUuid linkedId;
     // Schema 3. The name of the file the value was imported from; only used to suggest the export name.
     QString originalName;
