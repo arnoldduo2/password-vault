@@ -9,6 +9,7 @@
 #include <QDir>
 #include <QTemporaryDir>
 
+#include <functional>
 #include <memory>
 
 namespace ProjectVault
@@ -21,17 +22,23 @@ public:
     explicit PreparedRestore(const QString& stagingTemplate);
     QDateTime created() const;
     bool activate(const QDir& root, QString& error);
+    // The restored vault also needs Windows Hello or its recovery key.
+    bool isProtected() const;
 
 private:
     friend class BackupService;
     QTemporaryDir m_stage;
     QDateTime m_created;
     bool m_authenticator = false;
+    bool m_protected = false;
 };
 
 class BackupService
 {
 public:
+    // Supplies the second-factor secret for a Hello-protected catalog from its wrapped blob; empty to give up.
+    using SecondFactor = std::function<QByteArray(const QByteArray& blob, QString& error)>;
+
     static QString activeCatalog(const QDir& root, QString& error);
     static bool authenticatorRequired(const QDir& root);
     static bool rememberAuthenticator(const QDir& root, QString& error);
@@ -45,7 +52,8 @@ public:
                                                      const QString& recoveryPassword,
                                                      const QString& originalCatalogPassword,
                                                      const QString& newCatalogPassword,
-                                                     QString& error);
+                                                     QString& error,
+                                                     const SecondFactor& secondFactor = {});
 };
 } // namespace ProjectVault
 

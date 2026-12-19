@@ -9,6 +9,7 @@
 #include "AuditEngine.h"
 #include "Authenticator.h"
 #include "CatalogStore.h"
+#include "HelloProtection.h"
 #include "Navigation.h"
 #include "ProtectedClipboard.h"
 
@@ -63,6 +64,24 @@ private:
     QWidget* createWorkspace();
     void updateUnlockPage();
     void openCatalog();
+    void openWithRecoveryKey();
+    // Opens or creates the catalog with the typed master key; `secret` is wiped.
+    void unlockWith(QByteArray& secret);
+    HelloProvider& hello();
+    // Runs `work`, which may show a Windows Hello prompt, with the current page disabled.
+    void duringHelloPrompt(const std::function<void()>& work);
+    void refreshHelloSettings();
+    void toggleHello();
+    void enableHello();
+    void disableHello();
+    // Shows the recovery key once; true only after the user typed part of it back.
+    bool confirmRecoveryKey(const QByteArray& secret);
+    // Asks for a recovery key; empty when cancelled. `problem` says why it is being asked for, if anything.
+    QByteArray askRecoveryKey(QWidget* parent, const QString& problem, bool* accepted = nullptr);
+    // The verified catalog password, or empty after telling the user why.
+    QString askCatalogPassword(QWidget* parent, const QString& title);
+    // The key the typed master password stands for (with the second factor when on). Wipes `password`.
+    QSharedPointer<CompositeKey> masterKey(QString& password) const;
     void enterWorkspace(bool sample);
     void refreshSidebar();
     // Shows the record under All items (or clears the page selection) and opens it in the inspector.
@@ -157,6 +176,8 @@ private:
                               QStringLiteral("Recovery codes"),
                               QStringLiteral("Secure note")};
     std::unique_ptr<CatalogStore> m_store;
+    // Made on first use; tests put a fake here so Windows is never asked.
+    std::unique_ptr<HelloProvider> m_hello;
     QDir m_storageRoot;
     QDir m_payloadDirectory;
     AccessController m_access;
@@ -199,6 +220,7 @@ private:
     QLineEdit* m_password = nullptr;
     QLineEdit* m_confirm = nullptr;
     QPushButton* m_open = nullptr;
+    QPushButton* m_useRecovery = nullptr;
     QPushButton* m_unlockThemeToggle = nullptr;
     QTimer* m_expiry = nullptr;
     QTimer* m_idle = nullptr;

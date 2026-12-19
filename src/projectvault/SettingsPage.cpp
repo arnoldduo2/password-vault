@@ -68,6 +68,17 @@ SettingsPage::SettingsPage(QWidget* parent)
     connect(addButton(authenticator, tr("Authenticator (QR && recovery)")), &QPushButton::clicked, this,
             &SettingsPage::authenticatorRequested);
 
+    auto* hello = addSection(
+        tr("Windows Hello"),
+        tr("A second key in the encryption, next to your master key. Windows asks for your face, fingerprint or PIN; "
+           "the app cannot choose which. Backups and older copies made before you turn it on still open with the "
+           "master key alone. Vaultwerk 1.0.0 cannot open a protected vault."));
+    m_helloStatus = plainLabel({}, QStringLiteral("muted"));
+    hello->addWidget(m_helloStatus);
+    m_hello = addButton(hello, tr("Turn on Windows Hello"));
+    m_hello->setObjectName(QStringLiteral("settingsHello"));
+    connect(m_hello, &QPushButton::clicked, this, &SettingsPage::helloToggleRequested);
+
     auto* appearance = addSection(tr("Appearance"), tr("Ctrl+Shift+T switches between the light and dark theme."));
     m_theme = addButton(appearance, tr("Switch to dark mode"));
     connect(m_theme, &QPushButton::clicked, this, &SettingsPage::themeToggleRequested);
@@ -100,6 +111,17 @@ void SettingsPage::setVaultOpen(bool open)
 {
     m_saveBackup->setEnabled(open);
     m_import->setEnabled(open);
+}
+
+void SettingsPage::setHello(bool vaultOpen, bool enabled, const QString& unavailable)
+{
+    m_hello->setText(enabled ? tr("Turn off Windows Hello") : tr("Turn on Windows Hello"));
+    m_hello->setEnabled(vaultOpen && (enabled || unavailable.isEmpty()));
+    m_helloStatus->setText(!vaultOpen             ? tr("Unlock your vault to change this.")
+                           : enabled              ? tr("On. Unlocking needs your master key and Windows Hello, "
+                                                       "or the recovery key.")
+                           : unavailable.isEmpty() ? tr("Off.")
+                                                   : unavailable);
 }
 
 void SettingsPage::setDarkMode(bool dark)

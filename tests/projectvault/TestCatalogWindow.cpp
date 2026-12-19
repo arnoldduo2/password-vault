@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-only
  */
 
+#include "FakeHello.h"
 #include "core/PassphraseGenerator.h"
 #include "projectvault/AuditEngine.h"
 #include "projectvault/AuditPage.h"
@@ -62,6 +63,18 @@ namespace ProjectVault
 class ProjectVaultWidgetTestAccess
 {
 public:
+    // Every test that reaches a Windows Hello action uses a fake; the widget then never talks to Windows.
+    static FakeHello* useFakeHello(ProjectVaultWidget& widget)
+    {
+        auto fake = std::make_unique<FakeHello>();
+        auto* raw = fake.get();
+        widget.m_hello = std::move(fake);
+        return raw;
+    }
+    static bool isProtected(const ProjectVaultWidget& widget)
+    {
+        return widget.m_store->isProtected();
+    }
     static void setPublisher(ProjectVaultWidget& widget, std::function<bool(const QString&)> publisher)
     {
         widget.m_publishOverride = std::move(publisher);
@@ -2383,6 +2396,182 @@ void testImport()
 
 // Optional visual check: with VAULTWERK_SCREENSHOT_DIR set, saves offscreen grabs of every page in both
 // themes (sample vault only). Not a pass/fail check; skipped when the variable is unset.
+std::function<QWidget*()> inputPrompt()
+{
+    return []() -> QWidget* {
+        auto* widget = qobject_cast<QInputDialog*>(QApplication::activeModalWidget());
+        return widget && widget->isVisible() ? widget : nullptr;
+    };
+}
+
+// Answers the next text prompt; `then` runs first so it can queue the following step.
+void answerPrompt(const QString& text, const std::function<void()>& then = {})
+{
+    whenShown(inputPrompt(), [text, then](QWidget* shown) {
+        auto* dialog = qobject_cast<QInputDialog*>(shown);
+        if (then) {
+            then();
+        }
+        dialog->setTextValue(text);
+        dialog->accept();
+    });
+}
+
+void lockVault(QWidget& window)
+{
+    auto* shortcut = window.findChild<QShortcut*>(QStringLiteral("lockShortcut"));
+    QMetaObject::invokeMethod(shortcut, "activated", Qt::DirectConnection);
+    QApplication::processEvents();
+}
+
+// Turns Windows Hello on from Settings and returns the recovery key the dialog showed.
+QString turnOnHello(QWidget& window, const QString& password)
+{
+    QString recovery;
+    button(window, QStringLiteral("Settings"))->click();
+    answerPrompt(password, [&recovery] {
+        whenShown(modal(QStringLiteral("Turn on Windows Hello")), [&recovery](QWidget* dialog) {
+            auto* shown = dialog->findChild<QLabel*>(QStringLiteral("recoveryKey"));
+            auto* check = dialog->findChild<QLineEdit*>(QStringLiteral("recoveryCheck"));
+            if (!shown || !check) {
+                qFatal("The recovery key dialog is incomplete");
+            }
+            recovery = shown->text();
+            const auto group = check->property("group").toInt();
+            auto* accept = button(*dialog, QStringLiteral("Turn on"));
+            check->setText(QStringLiteral("00000000"));
+            accept->click();
+            if (!dialog->isVisible()) {
+                qFatal("A wrong recovery key part was accepted");
+            }
+            check->setText(recovery.section(QLatin1Char(' '), group - 1, group - 1).toLower());
+            accept->click();
+        });
+    });
+    button(window, QStringLiteral("Turn on Windows Hello"))->click();
+    return recovery;
+}
+
+// Hello as a second factor, end to end with a fake provider: enable, both unlock paths, disable.
+void testWindowsHello()
+{
+    using Access = ProjectVault::ProjectVaultWidgetTestAccess;
+    QTemporaryDir directory;
+    if (!directory.isValid()) {
+        qFatal("Test directory creation failed");
+    }
+    ProjectVault::ProjectVaultWidget window(directory.filePath(QStringLiteral("catalog.kdbx")));
+    auto* hello = Access::useFakeHello(window);
+    window.resize(1280, 800);
+    window.show();
+    QApplication::processEvents();
+    const auto password = QStringLiteral("dummy-hello-window-password");
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    passwordField(window, QStringLiteral("Confirm master key"))->setText(password);
+    button(window, QStringLiteral("Create encrypted vault"))->click();
+    QApplication::processEvents();
+    answerStore({password});
+    QTimer::singleShot(0, [] {
+        fillMetadata(QStringLiteral("Synthetic protected key"), QStringLiteral("API key"), QStringLiteral("Production"),
+                     -1, QStringLiteral("New project"), {}, QStringLiteral("dummy protected value"));
+    });
+    button(window, QStringLiteral("New secret"))->click();
+
+    hello->reason = QStringLiteral("No Windows Hello PIN");
+    button(window, QStringLiteral("Settings"))->click();
+    if (button(window, QStringLiteral("Turn on Windows Hello"))->isEnabled()
+        || !anyLabelContains(window, QStringLiteral("No Windows Hello PIN"))) {
+        qFatal("An unavailable Windows Hello is not explained");
+    }
+    hello->reason.clear();
+
+    // A credential that does not sign the same way twice is never turned on.
+    hello->unstable = true;
+    bool warned = false;
+    button(window, QStringLiteral("Settings"))->click();
+    answerPrompt(password, [&warned] {
+        whenShown(modal(QStringLiteral("Turn on Windows Hello")), [&warned](QWidget* shown) {
+            warned = qobject_cast<QMessageBox*>(shown) != nullptr;
+            static_cast<QDialog*>(shown)->accept();
+        });
+    });
+    button(window, QStringLiteral("Turn on Windows Hello"))->click();
+    if (!warned || Access::isProtected(window)) {
+        qFatal("An unstable Windows Hello signature was accepted");
+    }
+    hello->unstable = false;
+
+    const auto recovery = turnOnHello(window, password);
+    if (recovery.size() != 71 || !Access::isProtected(window)
+        || !findButton(window, QStringLiteral("Turn off Windows Hello"))) {
+        qFatal("Windows Hello was not turned on");
+    }
+    if (Access::sharedValue(window, Access::records(window).first(), password) != QString()) {
+        qFatal("The master key alone still opens the shared vault");
+    }
+
+    // Unlock: a cancelled prompt leaves the vault locked, then Hello opens it.
+    lockVault(window);
+    if (!findButton(window, QStringLiteral("Use recovery key"))) {
+        qFatal("The unlock page offers no recovery key");
+    }
+    hello->cancel = true;
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    button(window, QStringLiteral("Unlock vault"))->click();
+    QApplication::processEvents();
+    if (credentials(window)->isVisible() || !anyLabelContains(window, QStringLiteral("cancelled"))) {
+        qFatal("A cancelled Windows Hello prompt opened the vault");
+    }
+    hello->cancel = false;
+    const auto prompts = hello->prompts;
+    button(window, QStringLiteral("Unlock vault"))->click();
+    QApplication::processEvents();
+    if (!findButton(window, QStringLiteral("Lock vault")) || hello->prompts != prompts + 1
+        || Access::records(window).size() != 1) {
+        qFatal("Windows Hello did not unlock the vault");
+    }
+
+    // The recovery key works without Hello; a wrong one does not.
+    lockVault(window);
+    hello->cancel = true;
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    answerPrompt(QString(QStringLiteral("AB")).repeated(32));
+    button(window, QStringLiteral("Use recovery key"))->click();
+    QApplication::processEvents();
+    if (findButton(window, QStringLiteral("Lock vault"))) {
+        qFatal("A wrong recovery key opened the vault");
+    }
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    answerPrompt(recovery);
+    button(window, QStringLiteral("Use recovery key"))->click();
+    QApplication::processEvents();
+    if (!findButton(window, QStringLiteral("Lock vault"))) {
+        qFatal("The recovery key did not unlock the vault");
+    }
+    hello->cancel = false;
+
+    // Turning it off goes back to the master key alone.
+    button(window, QStringLiteral("Settings"))->click();
+    answerPrompt(password);
+    button(window, QStringLiteral("Turn off Windows Hello"))->click();
+    if (Access::isProtected(window)
+        || Access::sharedValue(window, Access::records(window).first(), password)
+               != QStringLiteral("dummy protected value")) {
+        qFatal("Windows Hello was not turned off");
+    }
+    lockVault(window);
+    if (findButton(window, QStringLiteral("Use recovery key"))) {
+        qFatal("A password-only vault offers a recovery key");
+    }
+    const auto before = hello->prompts;
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    button(window, QStringLiteral("Unlock vault"))->click();
+    QApplication::processEvents();
+    if (!findButton(window, QStringLiteral("Lock vault")) || hello->prompts != before) {
+        qFatal("A password-only vault asked for Windows Hello");
+    }
+}
+
 void saveScreenshots()
 {
     const auto target = qEnvironmentVariable("VAULTWERK_SCREENSHOT_DIR");
@@ -2453,6 +2642,7 @@ int main(int argc, char** argv)
     testEmptyStateGeometry();
     testLinkedRecoveryCodes();
     testImport();
+    testWindowsHello();
     saveScreenshots();
     testInspectorLayouts();
     testOverviewPage();

@@ -26,6 +26,7 @@
 #include "VaultIcons.h"
 #include "gui/osutils/ScreenLockListener.h"
 #include "core/PasswordGenerator.h"
+#include "crypto/Random.h"
 #include "keys/CompositeKey.h"
 #include "keys/PasswordKey.h"
 
@@ -660,6 +661,10 @@ QWidget* ProjectVaultWidget::createUnlockPage()
     m_open->setObjectName(QStringLiteral("primary"));
     m_open->setProperty("unlock", true);
     form->addWidget(m_open);
+    m_useRecovery = new QPushButton(tr("Use recovery key"));
+    m_useRecovery->setObjectName(QStringLiteral("linkButton"));
+    m_useRecovery->setCursor(Qt::PointingHandCursor);
+    form->addWidget(m_useRecovery, 0, Qt::AlignHCenter);
     auto* links = new QHBoxLayout();
     links->setSpacing(16);
     auto* restore = new QPushButton(tr("Restore from backup"));
@@ -707,7 +712,8 @@ QWidget* ProjectVaultWidget::createUnlockPage()
     // Tab order: master key, confirm, unlock, restore, backup options, sample, theme toggle.
     setTabOrder(m_password, m_confirm);
     setTabOrder(m_confirm, m_open);
-    setTabOrder(m_open, restore);
+    setTabOrder(m_open, m_useRecovery);
+    setTabOrder(m_useRecovery, restore);
     setTabOrder(restore, backups);
     setTabOrder(backups, sample);
     setTabOrder(sample, m_unlockThemeToggle);
@@ -716,6 +722,7 @@ QWidget* ProjectVaultWidget::createUnlockPage()
     connect(m_showKey, &QAction::toggled, this, &ProjectVaultWidget::setMasterKeyVisible);
     connect(m_open, &QPushButton::clicked, this, &ProjectVaultWidget::openCatalog);
     connect(m_password, &QLineEdit::returnPressed, this, &ProjectVaultWidget::openCatalog);
+    connect(m_useRecovery, &QPushButton::clicked, this, &ProjectVaultWidget::openWithRecoveryKey);
     connect(m_confirm, &QLineEdit::returnPressed, this, &ProjectVaultWidget::openCatalog);
     connect(sample, &QPushButton::clicked, this, [this] { enterWorkspace(true); });
     connect(restore, &QPushButton::clicked, this, &ProjectVaultWidget::restoreBackup);
@@ -970,7 +977,7 @@ void ProjectVaultWidget::automaticBackupSettings()
     connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
         auto password = catalogPassword->text();
         wipeText(catalogPassword);
-        if (password.isEmpty() || !m_store->isOpen() || !m_store->usesKey(*payloadKey(password))) {
+        if (password.isEmpty() || !m_store->isOpen() || !m_store->usesKey(*masterKey(password))) {
             password.fill(QChar());
             status->setText(tr("Enter the current catalog password to change automatic backups."));
             return;
@@ -1092,21 +1099,27 @@ void ProjectVaultWidget::runAutomaticBackup()
 
 bool ProjectVaultWidget::confirmCatalogPassword(QWidget* parent, const QString& title)
 {
+    auto password = askCatalogPassword(parent, title);
+    const ScopedWipe wipePassword(password);
+    return !password.isEmpty();
+}
+
+QString ProjectVaultWidget::askCatalogPassword(QWidget* parent, const QString& title)
+{
     if (!m_store->isOpen()) {
         QMessageBox::information(parent, title, tr("Unlock your real vault first."));
-        return false;
+        return {};
     }
     bool accepted = false;
     auto password = promptText(parent, title, tr("Catalog password"), QLineEdit::Password, {}, &accepted, 440);
-    const ScopedWipe wipePassword(password);
-    if (!accepted) {
-        return false;
+    if (accepted && !password.isEmpty() && m_store->isOpen() && m_store->usesKey(*m_store->keyFor(password))) {
+        return password;
     }
-    if (password.isEmpty() || !m_store->isOpen() || !m_store->usesKey(*payloadKey(password))) {
+    password.fill(QChar());
+    if (accepted) {
         QMessageBox::warning(parent, title, tr("Enter the current catalog password."));
-        return false;
     }
-    return true;
+    return {};
 }
 
 void ProjectVaultWidget::configureAuthenticator()
@@ -1202,7 +1215,7 @@ void ProjectVaultWidget::configureAuthenticator()
     connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
         auto password = catalogPassword->text();
         catalogPassword->setText({});
-        if (password.isEmpty() || !m_store->usesKey(*payloadKey(password))) {
+        if (password.isEmpty() || !m_store->usesKey(*masterKey(password))) {
             status->setText(tr("Enter the current catalog password."));
             return;
         }
@@ -1335,7 +1348,7 @@ void ProjectVaultWidget::runAudit()
         m_access.invalidate();
         return;
     }
-    auto key = payloadKey(password);
+    auto key = masterKey(password);
     if (!m_store->usesKey(*key)) {
         report(tr("Wrong catalog password. No values were read; passwords stay unchecked."));
         return;
@@ -1445,7 +1458,22 @@ void ProjectVaultWidget::restoreBackupFrom(const QString& source)
     }
     std::unique_ptr<PreparedRestore> prepared;
     if (accepted && !original.isEmpty()) {
-        prepared = BackupService::prepare(m_storageRoot, source, recovery, original, newPassword, error);
+        const auto secondFactor = [this](const QByteArray& blob, QString& reason) {
+            QByteArray secret;
+            QString problem = hello().unavailableReason();
+            if (problem.isEmpty()) {
+                duringHelloPrompt([&] { secret = unwrapSecret(hello(), blob, problem); });
+            }
+            if (secret.isEmpty()) {
+                bool entered = false;
+                secret = askRecoveryKey(this, problem, &entered);
+                if (secret.isEmpty()) {
+                    reason = entered ? tr("That is not a recovery key.") : tr("This backup needs the recovery key.");
+                }
+            }
+            return secret;
+        };
+        prepared = BackupService::prepare(m_storageRoot, source, recovery, original, newPassword, error, secondFactor);
     }
     recovery.fill(QChar());
     original.fill(QChar());
@@ -1456,8 +1484,12 @@ void ProjectVaultWidget::restoreBackupFrom(const QString& source)
         }
         return;
     }
-    const auto question = tr("Activate the backup from %1? The previous vault files will be kept.")
-                              .arg(QLocale().toString(prepared->created().toLocalTime(), QLocale::ShortFormat));
+    auto question = tr("Activate the backup from %1? The previous vault files will be kept.")
+                        .arg(QLocale().toString(prepared->created().toLocalTime(), QLocale::ShortFormat));
+    if (!m_store->protectionBlob().isEmpty() && !prepared->isProtected()) {
+        question += QLatin1Char(' ') + tr("This backup was made without Windows Hello, so the restored vault opens "
+                                          "with the master key alone until you turn it on again.");
+    }
     if (QMessageBox::question(this, tr("Activate restored vault"), question, QMessageBox::Yes | QMessageBox::Cancel,
                               QMessageBox::Cancel) != QMessageBox::Yes) {
         return;
@@ -1483,19 +1515,64 @@ void ProjectVaultWidget::updateUnlockPage()
                                   : tr("Enter your master key to decrypt the vault on this PC."));
     m_open->setText(m_createCatalog ? tr("Create encrypted vault") : tr("Unlock vault"));
     m_confirm->setVisible(m_createCatalog);
+    m_useRecovery->setVisible(!m_createCatalog && !m_store->protectionBlob().isEmpty());
     m_unlockStatus->setText(m_createCatalog ? tr("Use a separate master key, not one you use anywhere else.") : QString());
     setMasterKeyVisible(false);
 }
 
 void ProjectVaultWidget::openCatalog()
 {
+    // Disabled while a Windows Hello prompt is up.
+    if (!m_pages->currentWidget()->isEnabled()) {
+        return;
+    }
     if (m_createCatalog && (m_password->text().trimmed().isEmpty() || m_password->text() != m_confirm->text())) {
         m_unlockStatus->setText(tr("Enter the same non-empty master key in both fields."));
         animateShake(m_unlockCard);
         return;
     }
+    QByteArray secret;
+    const auto blob = m_createCatalog ? QByteArray() : m_store->protectionBlob();
+    if (!blob.isEmpty()) {
+        if (m_password->text().isEmpty()) {
+            m_unlockStatus->setText(tr("Enter your master key, then confirm with Windows Hello."));
+            animateShake(m_unlockCard);
+            return;
+        }
+        QString error;
+        duringHelloPrompt([&] { secret = unwrapSecret(hello(), blob, error); });
+        if (secret.isEmpty()) {
+            m_unlockStatus->setText(error);
+            animateShake(m_unlockCard);
+            return;
+        }
+    }
+    unlockWith(secret);
+}
+
+void ProjectVaultWidget::openWithRecoveryKey()
+{
+    if (m_password->text().isEmpty()) {
+        m_unlockStatus->setText(tr("Enter your master key, then the recovery key."));
+        return;
+    }
+    bool accepted = false;
+    auto secret = askRecoveryKey(this, {}, &accepted);
+    if (secret.isEmpty()) {
+        if (accepted) {
+            m_unlockStatus->setText(tr("That is not a recovery key. It is 64 letters and digits."));
+        }
+        return;
+    }
+    unlockWith(secret);
+}
+
+void ProjectVaultWidget::unlockWith(QByteArray& secret)
+{
     QString error;
-    if (m_store->open(m_password->text(), m_createCatalog, error)) {
+    const bool opened = m_store->open(m_password->text(), m_createCatalog, error, secret);
+    secret.fill(0);
+    if (opened) {
         enterWorkspace(false);
         return;
     }
@@ -1505,6 +1582,173 @@ void ProjectVaultWidget::openCatalog()
     m_confirm->setText({});
     m_password->setFocus();
     animateShake(m_unlockCard);
+}
+
+HelloProvider& ProjectVaultWidget::hello()
+{
+    if (!m_hello) {
+        m_hello = createWindowsHelloProvider();
+    }
+    return *m_hello;
+}
+
+void ProjectVaultWidget::duringHelloPrompt(const std::function<void()>& work)
+{
+    auto* page = m_pages->currentWidget();
+    page->setEnabled(false);
+    work();
+    page->setEnabled(true);
+}
+
+QSharedPointer<CompositeKey> ProjectVaultWidget::masterKey(QString& password) const
+{
+    auto key = m_store->keyFor(password);
+    password.fill(QChar());
+    password.clear();
+    return key;
+}
+
+QByteArray ProjectVaultWidget::askRecoveryKey(QWidget* parent, const QString& problem, bool* accepted)
+{
+    bool entered = false;
+    const auto prompt = problem.isEmpty() ? tr("Recovery key") : tr("%1\nRecovery key").arg(problem);
+    auto text = promptText(parent, tr("Recovery key"), prompt, QLineEdit::Password, {}, &entered, 520);
+    const ScopedWipe wipeText(text);
+    if (accepted) {
+        *accepted = entered;
+    }
+    return entered ? parseRecoveryKey(text) : QByteArray();
+}
+
+void ProjectVaultWidget::refreshHelloSettings()
+{
+    const bool open = !m_sample && m_store->isOpen();
+    const bool enabled = open && m_store->isProtected();
+    m_settingsPage->setHello(open, enabled, open && !enabled ? hello().unavailableReason() : QString());
+}
+
+void ProjectVaultWidget::toggleHello()
+{
+    maskSecret();
+    if (m_sample || !m_store->isOpen()) {
+        return;
+    }
+    if (m_store->isProtected()) {
+        disableHello();
+    } else {
+        enableHello();
+    }
+    refreshHelloSettings();
+}
+
+void ProjectVaultWidget::enableHello()
+{
+    const auto title = tr("Turn on Windows Hello");
+    if (const auto reason = hello().unavailableReason(); !reason.isEmpty()) {
+        QMessageBox::warning(this, title, reason);
+        return;
+    }
+    auto password = askCatalogPassword(this, title);
+    const ScopedWipe wipePassword(password);
+    if (password.isEmpty()) {
+        return;
+    }
+    auto secret = newVaultSecret();
+    const auto wipeSecret = qScopeGuard([&secret] { secret.fill(0); });
+    QByteArray blob;
+    QString error;
+    bool tested = false;
+    // Two prompts: one to protect the key, one to prove Windows Hello opens it again.
+    duringHelloPrompt([&] {
+        blob = wrapSecret(hello(), secret, error);
+        if (!blob.isEmpty()) {
+            auto check = unwrapSecret(hello(), blob, error);
+            tested = check == secret;
+            check.fill(0);
+        }
+    });
+    if (!m_store->isOpen()) {
+        return;
+    }
+    if (!tested) {
+        QMessageBox::warning(this, title, tr("Windows Hello was not turned on. %1").arg(error));
+        return;
+    }
+    if (!confirmRecoveryKey(secret) || !m_store->isOpen()) {
+        return;
+    }
+    if (!m_store->setProtection(password, secret, blob, error)) {
+        QMessageBox::warning(this, title, error);
+        return;
+    }
+    m_toast->showMessage(tr("Windows Hello is on."));
+}
+
+void ProjectVaultWidget::disableHello()
+{
+    const auto title = tr("Turn off Windows Hello");
+    auto password = askCatalogPassword(this, title);
+    const ScopedWipe wipePassword(password);
+    if (password.isEmpty()) {
+        return;
+    }
+    QString error;
+    if (!m_store->setProtection(password, {}, {}, error)) {
+        QMessageBox::warning(this, title, error);
+        return;
+    }
+    m_toast->showMessage(tr("Windows Hello is off. The vault opens with the master key alone."));
+}
+
+bool ProjectVaultWidget::confirmRecoveryKey(const QByteArray& secret)
+{
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Turn on Windows Hello"));
+    auto* layout = new QVBoxLayout(&dialog);
+    layout->setSpacing(8);
+    layout->addWidget(label(tr("Write down this recovery key and keep it away from this PC. You need it after a new "
+                               "PC or a Windows Hello reset, and to restore a backup on another PC. Without it and "
+                               "without Windows Hello the vault cannot be opened. It is shown only now.")));
+    auto* shown = label(formatRecoveryKey(secret), QStringLiteral("mono"));
+    shown->setObjectName(QStringLiteral("recoveryKey"));
+    shown->setProperty("mono", true);
+    shown->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    layout->addWidget(shown);
+    layout->addWidget(label(tr("Backups and older copies made before now still open with the master key alone. "
+                               "Vaultwerk 1.0.0 cannot open the vault after this. Items with their own password "
+                               "keep it."),
+                            QStringLiteral("muted")));
+    const int group = 1 + static_cast<int>(randomGen()->randomUInt(8));
+    layout->addWidget(label(tr("To check you have it, type group %1 of 8:").arg(group)));
+    auto* check = new QLineEdit();
+    check->setObjectName(QStringLiteral("recoveryCheck"));
+    check->setProperty("group", group);
+    check->setAccessibleName(tr("Recovery key group"));
+    check->setMaxLength(8);
+    layout->addWidget(check);
+    auto* status = label({}, QStringLiteral("muted"));
+    layout->addWidget(status);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Cancel);
+    buttons->addButton(tr("Turn on"), QDialogButtonBox::AcceptRole);
+    layout->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+        const auto expected = formatRecoveryKey(secret).section(QLatin1Char(' '), group - 1, group - 1);
+        if (check->text().trimmed().compare(expected, Qt::CaseInsensitive) != 0) {
+            status->setText(tr("That does not match group %1.").arg(group));
+            return;
+        }
+        dialog.accept();
+    });
+    prepareDialog(dialog, 640, 720);
+    // Writing the key down by hand takes longer than the usual idle lock.
+    const auto idle = m_idle->interval();
+    m_idle->start(10 * 60 * 1000);
+    const bool accepted = dialog.exec() == QDialog::Accepted;
+    m_idle->setInterval(idle);
+    wipeText(shown);
+    wipeText(check);
+    return accepted;
 }
 
 void ProjectVaultWidget::enterWorkspace(bool sample)
@@ -1612,6 +1856,7 @@ QWidget* ProjectVaultWidget::createWorkspace()
     connect(m_settingsPage, &SettingsPage::authenticatorRequested, this, &ProjectVaultWidget::configureAuthenticator);
     connect(m_settingsPage, &SettingsPage::themeToggleRequested, this, &ProjectVaultWidget::toggleTheme);
     connect(m_settingsPage, &SettingsPage::importRequested, this, &ProjectVaultWidget::importPasswords);
+    connect(m_settingsPage, &SettingsPage::helloToggleRequested, this, &ProjectVaultWidget::toggleHello);
 
     connect(m_sidebar, &Sidebar::selected, this, [this](const NavSelection& selection) { navigate(selection); });
     connect(m_overviewPage, &OverviewPage::navigate, this, [this](const NavSelection& selection) { navigate(selection); });
@@ -1734,6 +1979,7 @@ void ProjectVaultWidget::navigate(const NavSelection& selection)
         m_views->setCurrentWidget(m_generatorPage);
         break;
     case Page::Settings:
+        refreshHelloSettings();
         m_views->setCurrentWidget(m_settingsPage);
         break;
     case Page::List:
@@ -1995,7 +2241,7 @@ ProjectVaultWidget::approvePayload(const CatalogRecord& record, SecretAction act
     }
     // Hash the password into the key now so the plaintext is not held during the second prompt,
     // but approve the second factor before the credential's KDBX is decrypted.
-    auto key = payloadKey(password);
+    auto key = record.payloadShared ? masterKey(password) : payloadKey(password);
     if (record.payloadShared && !m_store->usesKey(*key)) {
         m_inspector->setStatus(tr("Enter the catalog password. Standard credentials open with it."));
         return {};
@@ -2103,8 +2349,8 @@ void ProjectVaultWidget::importPasswords()
     if (!accepted || !m_store->isOpen()) {
         return;
     }
-    // payloadKey() wipes the typed text, so the empty check comes first.
-    const auto key = password.isEmpty() ? QSharedPointer<CompositeKey>() : payloadKey(password);
+    // masterKey() wipes the typed text, so the empty check comes first.
+    const auto key = password.isEmpty() ? QSharedPointer<CompositeKey>() : masterKey(password);
     if (!key || !m_store->usesKey(*key)) {
         QMessageBox::warning(this, title, tr("Enter the current catalog password. Nothing was imported."));
         return;
@@ -2302,7 +2548,7 @@ void ProjectVaultWidget::deleteCredential()
             m_access.invalidate();
             return;
         }
-        auto catalogKey = payloadKey(password);
+        auto catalogKey = masterKey(password);
         if (!m_store->usesKey(*catalogKey) || !approveAuthenticator(record, SecretAction::Delete)) {
             return;
         }
@@ -2320,7 +2566,7 @@ void ProjectVaultWidget::deleteCredential()
         if (!accepted || password.isEmpty() || !m_store->isOpen()) {
             return;
         }
-        auto catalogKey = payloadKey(password);
+        auto catalogKey = masterKey(password);
         if (!m_store->usesKey(*catalogKey)) {
             m_inspector->setStatus(tr("Enter the catalog password. The 2FA seed is a Standard credential."));
             return;
@@ -2466,7 +2712,7 @@ QSharedPointer<CompositeKey> ProjectVaultWidget::approveSharedWrite(const Catalo
         m_access.invalidate();
         return {};
     }
-    auto key = payloadKey(text);
+    auto key = masterKey(text);
     if (!m_store->usesKey(*key)) {
         m_inspector->setStatus(tr("Enter the catalog password. Standard credentials are stored with it."));
         return {};
@@ -2680,8 +2926,9 @@ bool ProjectVaultWidget::storeIndependentValue(QString& value, const QString& fi
         m_access.invalidate();
         return false;
     }
+    const bool isCatalogPassword = m_store->usesKey(*m_store->keyFor(text));
     const auto key = payloadKey(text);
-    if (!record.hasPayload && !recover && m_store->usesKey(*key)) {
+    if (!record.hasPayload && !recover && isCatalogPassword) {
         m_inspector->setStatus(tr("Use a credential password different from the catalog password."));
         return false;
     }

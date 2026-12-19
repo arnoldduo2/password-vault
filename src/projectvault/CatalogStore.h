@@ -79,7 +79,18 @@ public:
     bool exists() const;
     bool isOpen() const;
     bool usesKey(const CompositeKey& key) const;
-    bool open(const QString& password, bool create, QString& error);
+    // `secret` is the second factor of a Hello-protected catalog (see HelloProtection.h); ignored for others.
+    bool open(const QString& password, bool create, QString& error, const QByteArray& secret = {});
+    // The wrapped second-factor secret, read from the unencrypted file header so it is known before unlocking.
+    // Empty when the catalog opens with the password alone.
+    QByteArray protectionBlob() const;
+    bool isProtected() const;
+    bool matchesSecret(const QByteArray& secret) const;
+    // The key `password` stands for in this unlocked catalog: with the second factor when it is protected.
+    QSharedPointer<CompositeKey> keyFor(const QString& password) const;
+    // Turns the second factor on (secret and its blob) or off (both empty) and re-keys the shared vault and the
+    // catalog: all or nothing. `password` must be the current one.
+    bool setProtection(const QString& password, const QByteArray& secret, const QByteArray& blob, QString& error);
     void close();
     // A non-null shared reference publishes a staged shared-vault generation together with the
     // catalog change. The previous generation is removed only after the catalog commit; on failure
@@ -102,11 +113,14 @@ public:
 
 private:
     bool write(const QVector<CatalogRecord>& records, QString& error, bool creating = false);
+    bool rekey(const QString& password, const QByteArray& secret, const QByteArray& blob, QString& error);
     bool commit(const QVector<CatalogRecord>& records, const SharedVaultReference* shared, QString& error);
 
     QString m_path;
     QLockFile m_lock;
     QSharedPointer<const CompositeKey> m_key;
+    // Set together with the second part of m_key while the catalog is Hello-protected.
+    QByteArray m_protectionBlob;
     QByteArray m_fileHash;
     QVector<CatalogRecord> m_records;
     QJsonObject m_authenticator;

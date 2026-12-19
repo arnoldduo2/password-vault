@@ -14,6 +14,7 @@
 #include "format/KeePass2Reader.h"
 #include "format/KeePass2Writer.h"
 #include "keys/CompositeKey.h"
+#include "keys/FileKey.h"
 #include "keys/PasswordKey.h"
 
 #include <QCoreApplication>
@@ -56,6 +57,9 @@ const auto PayloadDigestKey = QStringLiteral("Vaultwerk.PayloadSha256");
 const auto AuthenticatorKey = QStringLiteral("Vaultwerk.Authenticator");
 const auto SharedPayload = QStringLiteral("shared");
 const auto PayloadStoreKey = QStringLiteral("Vaultwerk.PayloadStore");
+// Public header data: readable before unlocking, authenticated by the file's HMAC.
+const auto ProtectionKey = QStringLiteral("Vaultwerk.Hello");
+const int SecretSize = 32;
 const auto SharedVaultKey = QStringLiteral("Vaultwerk.SharedVault");
 const auto SharedDigestKey = QStringLiteral("Vaultwerk.SharedVaultSha256");
 const QPair<QString, QString CatalogRecord::*> Fields[] = {
@@ -124,6 +128,19 @@ void normalize(CatalogRecord& record)
     while (record.history.size() > MaxHistory) {
         record.history.removeLast();
     }
+}
+
+// The password, plus the second-factor secret as the key's second part (what KDBX calls a raw key file).
+QSharedPointer<CompositeKey> compositeKey(const QString& password, const QByteArray& secret)
+{
+    auto key = QSharedPointer<CompositeKey>::create();
+    key->addKey(QSharedPointer<PasswordKey>::create(password));
+    if (secret.size() == SecretSize) {
+        auto part = QSharedPointer<FileKey>::create();
+        part->setRawKey(secret);
+        key->addKey(part);
+    }
+    return key;
 }
 
 bool validRecord(const CatalogRecord& record)
@@ -216,7 +233,43 @@ bool CatalogStore::usesKey(const CompositeKey& key) const
     return same;
 }
 
-bool CatalogStore::open(const QString& password, bool create, QString& error)
+QByteArray CatalogStore::protectionBlob() const
+{
+    QFile source(m_path);
+    Database db;
+    KeePass2Reader reader;
+    // With no key the reader stops after the unencrypted header.
+    if (QFileInfo(m_path).isSymLink() || !source.open(QIODevice::ReadOnly) || !reader.readDatabase(&source, {}, &db)) {
+        return {};
+    }
+    return db.publicCustomData().value(ProtectionKey).toByteArray();
+}
+
+bool CatalogStore::isProtected() const
+{
+    return isOpen() && !m_protectionBlob.isEmpty();
+}
+
+bool CatalogStore::matchesSecret(const QByteArray& secret) const
+{
+    if (!isProtected() || secret.size() != SecretSize || m_key->keys().size() != 2) {
+        return false;
+    }
+    FileKey part;
+    part.setRawKey(secret);
+    return m_key->keys().at(1)->rawKey() == part.rawKey();
+}
+
+QSharedPointer<CompositeKey> CatalogStore::keyFor(const QString& password) const
+{
+    auto key = compositeKey(password, {});
+    if (isProtected() && m_key->keys().size() == 2) {
+        key->addKey(m_key->keys().at(1));
+    }
+    return key;
+}
+
+bool CatalogStore::open(const QString& password, bool create, QString& error, const QByteArray& secret)
 {
     close();
     if (password.isEmpty() || m_path.isEmpty()) {
@@ -237,9 +290,14 @@ bool CatalogStore::open(const QString& password, bool create, QString& error)
         return false;
     }
 
-    auto key = QSharedPointer<CompositeKey>::create();
-    key->addKey(QSharedPointer<PasswordKey>::create(password));
-    m_key = key;
+    const auto blob = create ? QByteArray() : protectionBlob();
+    if (!blob.isEmpty() && secret.size() != SecretSize) {
+        error = message("This vault also needs Windows Hello or its recovery key.");
+        close();
+        return false;
+    }
+    m_key = compositeKey(password, blob.isEmpty() ? QByteArray() : secret);
+    m_protectionBlob = blob;
     if (create) {
         if (write({}, error, true)) {
             return true;
@@ -253,7 +311,9 @@ bool CatalogStore::open(const QString& password, bool create, QString& error)
     KeePass2Reader reader;
     if (!source.open(QIODevice::ReadOnly) || (m_fileHash = fingerprint(source)).isEmpty() || !source.seek(0)
         || !reader.readDatabase(&source, m_key, &db)) {
-        error = message("Could not unlock the catalog. Check the master password and catalog file.");
+        error = blob.isEmpty()
+                    ? message("Could not unlock the catalog. Check the master password and catalog file.")
+                    : message("Could not unlock the catalog. Check the master password, recovery key and catalog file.");
         close();
         return false;
     }
@@ -350,6 +410,7 @@ void CatalogStore::close()
     m_authenticator = {};
     m_shared = {};
     m_key.clear();
+    m_protectionBlob.clear();
     m_fileHash.clear();
     m_lock.unlock();
 }
@@ -532,23 +593,49 @@ bool CatalogStore::changePassword(const QString& password, QString& error)
         error = message("An unlocked catalog and a new password are required.");
         return false;
     }
+    // The second factor, when on, carries over to the new password.
+    const auto secret = isProtected() ? m_key->keys().at(1)->rawKey() : QByteArray();
+    return rekey(password, secret, m_protectionBlob, error);
+}
+
+bool CatalogStore::setProtection(const QString& password,
+                                 const QByteArray& secret,
+                                 const QByteArray& blob,
+                                 QString& error)
+{
+    if (!isOpen() || !usesKey(*keyFor(password))) {
+        error = message("Enter the current catalog password.");
+        return false;
+    }
+    if (secret.isEmpty() != blob.isEmpty() || (!secret.isEmpty() && secret.size() != SecretSize)) {
+        error = message("The second factor could not be set up.");
+        return false;
+    }
+    return rekey(password, secret, blob, error);
+}
+
+bool CatalogStore::rekey(const QString& password, const QByteArray& secret, const QByteArray& blob, QString& error)
+{
     const auto oldKey = m_key;
-    auto newKey = QSharedPointer<CompositeKey>::create();
-    newKey->addKey(QSharedPointer<PasswordKey>::create(password));
+    const auto oldBlob = m_protectionBlob;
+    const auto newKey = compositeKey(password, secret);
     std::optional<SharedVaultReference> rekeyed;
     if (!m_shared.generation.isNull()) {
-        // Shared vault first, as a new generation; the old generation stays until the catalog commits.
+        // Shared vault first, as a new generation; the old generation stays until the catalog commits. That
+        // commit is one atomic file replacement, so an interrupted re-key leaves the old key on both.
         rekeyed = rekeySharedVault(payloadDirectory(), m_shared, oldKey, newKey);
         if (!rekeyed) {
-            error = message("Could not re-key the shared credential vault. The previous password still applies.");
+            error = message("Could not re-key the shared credential vault. Nothing changed.");
             return false;
         }
     }
     m_key = newKey;
+    m_protectionBlob = blob;
     if (commit(m_records, rekeyed ? &*rekeyed : nullptr, error)) {
         return true;
     }
     m_key = oldKey;
+    m_protectionBlob = oldBlob;
     return false;
 }
 
@@ -565,6 +652,9 @@ bool CatalogStore::write(const QVector<CatalogRecord>& records, QString& error, 
     if (!m_shared.generation.isNull()) {
         db.metadata()->customData()->set(SharedVaultKey, m_shared.generation.toString(QUuid::WithoutBraces));
         db.metadata()->customData()->set(SharedDigestKey, QString::fromLatin1(m_shared.digest.toHex()));
+    }
+    if (!m_protectionBlob.isEmpty()) {
+        db.publicCustomData().insert(ProtectionKey, m_protectionBlob);
     }
     db.rootGroup()->setAutoTypeEnabled(Group::Disable);
     db.setKdf(KeePass2::uuidToKdf(KeePass2::KDF_ARGON2ID));

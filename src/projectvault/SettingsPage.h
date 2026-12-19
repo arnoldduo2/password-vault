@@ -7,6 +7,7 @@
 
 #include <QWidget>
 
+class QLabel;
 class QPushButton;
 class QVBoxLayout;
 
@@ -24,6 +25,8 @@ public:
     // Saving a backup and importing need an unlocked catalog (not the sample vault).
     void setVaultOpen(bool open);
     void setDarkMode(bool dark);
+    // `unavailable` says why Windows Hello cannot be turned on here; empty when it can.
+    void setHello(bool vaultOpen, bool enabled, const QString& unavailable);
 
 signals:
     void saveBackupRequested();
@@ -32,6 +35,7 @@ signals:
     void cloudBackupsRequested();
     void importRequested();
     void authenticatorRequested();
+    void helloToggleRequested();
     void themeToggleRequested();
 
 private:
@@ -43,6 +47,8 @@ private:
     QPushButton* m_saveBackup = nullptr;
     QPushButton* m_import = nullptr;
     QPushButton* m_theme = nullptr;
+    QLabel* m_helloStatus = nullptr;
+    QPushButton* m_hello = nullptr;
 };
 } // namespace ProjectVault
 

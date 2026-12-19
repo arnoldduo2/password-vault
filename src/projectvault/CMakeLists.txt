@@ -12,6 +12,8 @@ add_library(vaultwerk_ui STATIC
     DeviceProtection.cpp
     EnvLine.cpp
     GeneratorPage.cpp
+    HelloProtection.cpp
+    WindowsHelloProvider.cpp
     ImportDialog.cpp
     ImportParsers.cpp
     ImportService.cpp
@@ -34,6 +36,8 @@ add_library(vaultwerk_ui STATIC
 find_package(QREncode REQUIRED)
 target_include_directories(vaultwerk_ui PRIVATE ${QRENCODE_INCLUDE_DIR})
 target_link_libraries(vaultwerk_ui PUBLIC keepassxc_core Qt6::Widgets PRIVATE Qt6::Network ${QRENCODE_LIBRARY} Wtsapi32 User32 Crypt32 Dwmapi)
+# Windows Hello (C++/WinRT): the SDK library KeePassXC's own Hello support links.
+target_link_libraries(vaultwerk_ui PRIVATE WindowsApp.lib)
 option(VAULTWERK_ENABLE_PROTECTED_CLIPBOARD "Protected clipboard Copy action (history/sync exclusion still needs a release check on Windows)" ON)
 if(VAULTWERK_ENABLE_PROTECTED_CLIPBOARD)
     target_compile_definitions(vaultwerk_ui PRIVATE VAULTWERK_ENABLE_PROTECTED_CLIPBOARD)

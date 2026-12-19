@@ -91,6 +91,11 @@ QDateTime PreparedRestore::created() const
     return m_created;
 }
 
+bool PreparedRestore::isProtected() const
+{
+    return m_protected;
+}
+
 bool PreparedRestore::activate(const QDir& root, QString& error)
 {
     if (BackupService::authenticatorRequired(root) && !m_authenticator) {
@@ -246,7 +251,8 @@ std::unique_ptr<PreparedRestore> BackupService::prepare(const QDir& root,
                                                         const QString& recoveryPassword,
                                                         const QString& originalCatalogPassword,
                                                         const QString& newCatalogPassword,
-                                                        QString& error)
+                                                        QString& error,
+                                                        const SecondFactor& secondFactor)
 {
     Database archive;
     KeePass2Reader reader;
@@ -291,7 +297,22 @@ std::unique_ptr<PreparedRestore> BackupService::prepare(const QDir& root,
     }
 
     CatalogStore catalog(stage.filePath(CatalogName));
-    if (!catalog.open(originalCatalogPassword, false, error)) {
+    QByteArray secret;
+    const auto blob = catalog.protectionBlob();
+    if (!blob.isEmpty()) {
+        QString reason;
+        if (secondFactor) {
+            secret = secondFactor(blob, reason);
+        }
+        if (secret.isEmpty()) {
+            error = reason.isEmpty() ? message("This backup needs Windows Hello or the recovery key.") : reason;
+            return {};
+        }
+        prepared->m_protected = true;
+    }
+    const bool opened = catalog.open(originalCatalogPassword, false, error, secret);
+    secret.fill(0);
+    if (!opened) {
         return {};
     }
     QSet<QString> expected{CatalogName};
