@@ -12,6 +12,9 @@ add_library(vaultwerk_ui STATIC
     DeviceProtection.cpp
     EnvLine.cpp
     GeneratorPage.cpp
+    ImportDialog.cpp
+    ImportParsers.cpp
+    ImportService.cpp
     InspectorPane.cpp
     ItemListPane.cpp
     OverviewPage.cpp

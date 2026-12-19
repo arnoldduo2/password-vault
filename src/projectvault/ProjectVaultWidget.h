@@ -97,6 +97,9 @@ private:
     void refreshOtpCode();
     QStringList environmentChoices() const;
     void exportPayload();
+    void importPasswords();
+    // After an import the exported file still holds every password in plain text.
+    void offerToDeleteImportFile(const QString& path, const QByteArray& digest);
     void deleteCredential();
     void backupSettings();
     void cloudBackupSettings();

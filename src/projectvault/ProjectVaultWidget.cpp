@@ -9,6 +9,8 @@
 #include "AuditEngine.h"
 #include "AuditPage.h"
 #include "GeneratorPage.h"
+#include "ImportDialog.h"
+#include "ImportService.h"
 #include "DeviceProtection.h"
 #include "EnvLine.h"
 #include "InspectorPane.h"
@@ -1609,11 +1611,13 @@ QWidget* ProjectVaultWidget::createWorkspace()
     connect(m_settingsPage, &SettingsPage::cloudBackupsRequested, this, &ProjectVaultWidget::cloudBackupSettings);
     connect(m_settingsPage, &SettingsPage::authenticatorRequested, this, &ProjectVaultWidget::configureAuthenticator);
     connect(m_settingsPage, &SettingsPage::themeToggleRequested, this, &ProjectVaultWidget::toggleTheme);
+    connect(m_settingsPage, &SettingsPage::importRequested, this, &ProjectVaultWidget::importPasswords);
 
     connect(m_sidebar, &Sidebar::selected, this, [this](const NavSelection& selection) { navigate(selection); });
     connect(m_overviewPage, &OverviewPage::navigate, this, [this](const NavSelection& selection) { navigate(selection); });
     connect(m_overviewPage, &OverviewPage::openRecord, this, &ProjectVaultWidget::showRecord);
     connect(m_overviewPage, &OverviewPage::newSecretRequested, this, [this] { editMetadata(true); });
+    connect(m_overviewPage, &OverviewPage::importRequested, this, &ProjectVaultWidget::importPasswords);
     connect(m_auditPage, &AuditPage::runRequested, this, &ProjectVaultWidget::runAudit);
     connect(m_auditPage, &AuditPage::openRecord, this, &ProjectVaultWidget::showRecord);
     // Every finding action opens the edit dialog on its record: a new value (rotation, reuse) or the 2FA seed.
@@ -2074,6 +2078,84 @@ void ProjectVaultWidget::exportPayload()
         m_toast->showMessage(tr("Exported %1 to %2").arg(exported.fileName(),
                                                          QDir::toNativeSeparators(exported.absolutePath())),
                              exported.absolutePath());
+    }
+}
+
+void ProjectVaultWidget::importPasswords()
+{
+    maskSecret();
+    const auto title = tr("Import passwords");
+    if (m_sample || !m_store->isOpen()) {
+        QMessageBox::information(this, title, tr("Unlock your real vault first."));
+        return;
+    }
+    ImportDialog dialog(this, m_records);
+    prepareDialog(dialog, 560, 680);
+    if (dialog.exec() != QDialog::Accepted || !m_store->isOpen()) {
+        return;
+    }
+    auto items = dialog.takeItems();
+    const auto wipeItems = qScopeGuard([&items] { wipeImport(items); });
+    bool accepted = false;
+    auto password = promptText(this, title, tr("Catalog password (Standard credentials)"), QLineEdit::Password, {},
+                               &accepted, 440);
+    const ScopedWipe wipePassword(password);
+    if (!accepted || !m_store->isOpen()) {
+        return;
+    }
+    // payloadKey() wipes the typed text, so the empty check comes first.
+    const auto key = password.isEmpty() ? QSharedPointer<CompositeKey>() : payloadKey(password);
+    if (!key || !m_store->usesKey(*key)) {
+        QMessageBox::warning(this, title, tr("Enter the current catalog password. Nothing was imported."));
+        return;
+    }
+    if (!approveSecondFactor("import", SecretAction::Edit, [this] { return m_store->isOpen(); },
+                             [this, &title](const QString& text) { QMessageBox::warning(this, title, text); })) {
+        return;
+    }
+    QString error;
+    if (!commitImport(*m_store, m_payloadDirectory, key, items, error)) {
+        QMessageBox::warning(this, title, tr("%1 Nothing was imported.").arg(error));
+        return;
+    }
+    const auto summary = summarizeImport(items);
+    m_records = m_store->records();
+    clearReuse();
+    refreshSidebar();
+    navigate(m_selection);
+    m_toast->showMessage(tr("Imported. Logins: %1. Secure notes: %2. 2FA seeds: %3.")
+                             .arg(summary.logins)
+                             .arg(summary.notes)
+                             .arg(summary.seeds));
+    offerToDeleteImportFile(dialog.sourcePath(), dialog.sourceDigest());
+}
+
+void ProjectVaultWidget::offerToDeleteImportFile(const QString& path, const QByteArray& digest)
+{
+    const auto title = tr("Delete the exported file?");
+    QMessageBox box(QMessageBox::Warning, title,
+                    tr("%1 still holds your passwords in plain text. Deleting it here is permanent. Other copies, "
+                       "such as cloud sync, are not affected.")
+                        .arg(QFileInfo(path).fileName()),
+                    QMessageBox::NoButton, this);
+    box.setObjectName(QStringLiteral("deleteImportFile"));
+    box.setTextFormat(Qt::PlainText);
+    auto* remove = box.addButton(tr("Delete file"), QMessageBox::DestructiveRole);
+    auto* keep = box.addButton(tr("Keep file"), QMessageBox::RejectRole);
+    box.setDefaultButton(keep);
+    box.setEscapeButton(keep);
+    box.exec();
+    if (box.clickedButton() != remove) {
+        return;
+    }
+    // Only the very file that was read is deleted, not whatever sits at that path now.
+    QFile file(path);
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    const bool same = !QFileInfo(path).isSymLink() && file.open(QIODevice::ReadOnly) && hash.addData(&file)
+                      && hash.result() == digest;
+    file.close();
+    if (!same || !file.remove()) {
+        QMessageBox::warning(this, title, tr("The file could not be deleted or has changed. Delete it yourself."));
     }
 }
 

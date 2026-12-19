@@ -391,6 +391,41 @@ bool CatalogStore::saveRecord(CatalogRecord& record, QString& error, const Share
     return true;
 }
 
+bool CatalogStore::addRecords(QVector<CatalogRecord>& records, QString& error, const SharedVaultReference* shared)
+{
+    auto next = m_records;
+    QSet<QUuid> ids;
+    for (const auto& record : std::as_const(next)) {
+        ids.insert(record.id);
+    }
+    auto added = records;
+    const auto today = QDate::currentDate().toString(Qt::ISODate);
+    bool valid = isOpen() && !added.isEmpty();
+    for (auto& record : added) {
+        normalize(record);
+        record.updated = today;
+        if (record.id.isNull()) {
+            record.id = QUuid::createUuid();
+        }
+        valid = valid && !ids.contains(record.id) && validRecord(record);
+        ids.insert(record.id);
+        next.append(record);
+    }
+    if (!valid) {
+        error = message("Unlock the catalog and enter valid credential metadata.");
+        if (shared) {
+            discardSharedVault(payloadDirectory(), shared->generation);
+        }
+        return false;
+    }
+    if (!commit(next, shared, error)) {
+        return false;
+    }
+    m_records = std::move(next);
+    records = std::move(added);
+    return true;
+}
+
 const QVector<CatalogRecord>& CatalogStore::records() const
 {
     return m_records;

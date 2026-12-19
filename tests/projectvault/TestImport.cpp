@@ -1,0 +1,336 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-only
+ */
+
+// Every fixture here is made up.
+
+#include "projectvault/CatalogStore.h"
+#include "projectvault/ImportParsers.h"
+#include "projectvault/ImportService.h"
+#include "projectvault/PayloadStore.h"
+#include "crypto/Crypto.h"
+#include "keys/CompositeKey.h"
+#include "keys/PasswordKey.h"
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QTemporaryDir>
+
+#include <algorithm>
+#include <cstdlib>
+
+using namespace ProjectVault;
+
+namespace
+{
+void require(bool condition, const char* context)
+{
+    if (!condition) {
+        qCritical("Import regression: %s", context);
+        std::exit(1);
+    }
+}
+
+QString s(const char* text)
+{
+    return QString::fromUtf8(text);
+}
+
+void rejected(ImportFormat format, const QByteArray& data, const char* context, const ImportMapping& mapping = {})
+{
+    const auto result = parseImport(format, data, mapping);
+    require(!result.error.isEmpty() && result.items.isEmpty(), context);
+}
+
+void testBrowserCsv()
+{
+    const auto result = parseImport(
+        ImportFormat::BrowserCsv,
+        "\xEF\xBB\xBFname,url,username,password,note\r\n"
+        "Example,https://example.test/login?next=a#top,ada@example.test,\"pa,ss \"\"one\"\"\",\"line one\r\nline two\"\r\n"
+        ",http://plain.example.test/,bob,pw-two,\r\n"
+        "Phone app,android://AbC==@com.example.app/,cleo,pw-three,\r\n"
+        "#hash,example.test/path,#dana,#pw,\r\n"
+        "Empty row,,,,\r\n");
+    require(result.error.isEmpty() && result.items.size() == 4, "browser rows");
+    const auto& first = result.items[0];
+    require(first.name == s("Example") && first.url == s("https://example.test/login"), "query and fragment dropped");
+    require(first.username == s("ada@example.test") && first.password == s("pa,ss \"one\""), "quoted values");
+    require(first.notes == s("line one\nline two") && !first.secureNote, "multi-line note");
+    const auto& plain = result.items[1];
+    require(plain.name == s("plain.example.test") && plain.url.isEmpty(), "name from the host; http is not a console URL");
+    require(plain.notes.contains(s("http://plain.example.test/")), "http link kept in notes");
+    require(result.items[2].url.isEmpty() && result.items[2].notes.contains(s("android://")), "android link kept in notes");
+    require(!result.items[2].notes.contains(s("AbC==")), "link sign-in information dropped");
+    require(result.items[3].name == s("#hash") && result.items[3].url == s("https://example.test/path")
+                && result.items[3].password == s("#pw"),
+            "a leading # is data, and a bare address becomes https");
+
+    rejected(ImportFormat::BrowserCsv, "name,website\nx,y\n", "wrong headers");
+    rejected(ImportFormat::BrowserCsv, "name,url,username,password\nx,y,z,\"open\n", "unterminated quote");
+    rejected(ImportFormat::BrowserCsv, "name,url,username,password\nx,y,z,p,extra\n", "too many columns");
+    rejected(ImportFormat::BrowserCsv, "name,url,username,password\nx,y,z,\"a\"b\n", "text after a quote");
+    rejected(ImportFormat::BrowserCsv, QByteArray(), "empty file");
+    rejected(ImportFormat::BrowserCsv, "name,url,username,password\n", "header only");
+    rejected(ImportFormat::BrowserCsv, QByteArray("name,url,username,password\nx,y,z,a\0b\n", 36), "NUL byte");
+    rejected(ImportFormat::BrowserCsv, "name,url,username,password\nx,y,z,\xff\xfe\n", "not UTF-8");
+    rejected(ImportFormat::BrowserCsv,
+             "name,url,username,password\n" + QByteArray(MaxImportBytes, 'a'),
+             "oversized file");
+    rejected(ImportFormat::BrowserCsv,
+             "name,url,username,password\n" + QByteArray("n,u,x,p\n").repeated(MaxImportItems + 1),
+             "too many rows");
+
+    QElapsedTimer timer;
+    timer.start();
+    const auto large = parseImport(
+        ImportFormat::BrowserCsv,
+        "name,url,username,password\n"
+            + QByteArray("Example site,https://example.test/login,someone@example.test,a-made-up-password\n")
+                  .repeated(MaxImportItems));
+    require(large.items.size() == MaxImportItems, "largest accepted file");
+    require(timer.elapsed() < 20000, "largest accepted file parses in reasonable time");
+}
+
+void testBitwardenJson()
+{
+    const auto result = parseImport(ImportFormat::BitwardenJson, R"({
+  "encrypted": false,
+  "folders": [],
+  "items": [
+    {"type": 1, "name": "Forge", "notes": "work",
+     "fields": [{"name": "team", "value": "blue", "type": 0}, {"name": "pin", "value": "0042", "type": 1}],
+     "login": {"uris": [{"uri": "https://forge.example.test/in?x=1"}, {"uri": "androidapp://com.example.forge"}],
+               "username": "ada", "password": "pw-forge", "totp": "JBSWY3DPEHPK3PXP"}},
+    {"type": 2, "name": "Door", "notes": "the code is 1234", "secureNote": {"type": 0}},
+    {"type": 3, "name": "Card", "card": {"number": "4111111111111111"}},
+    {"type": 4, "name": "Me", "identity": {"firstName": "A"}}
+  ]
+})");
+    require(result.error.isEmpty() && result.items.size() == 2 && result.unsupported == 2, "bitwarden items");
+    const auto& login = result.items[0];
+    require(login.url == s("https://forge.example.test/in") && login.password == s("pw-forge")
+                && login.totp == s("JBSWY3DPEHPK3PXP"),
+            "bitwarden login");
+    require(login.notes.contains(s("work")) && login.notes.contains(s("team: blue"))
+                && login.notes.contains(s("androidapp://com.example.forge")),
+            "bitwarden notes, fields and extra links");
+    require(login.secret == s("pin: 0042") && !login.notes.contains(s("0042")), "hidden field stays out of the notes");
+    require(result.items[1].secureNote && result.items[1].secret == s("the code is 1234")
+                && result.items[1].notes.isEmpty(),
+            "bitwarden secure note");
+
+    rejected(ImportFormat::BitwardenJson, R"({"encrypted": true, "items": []})", "encrypted export");
+    rejected(ImportFormat::BitwardenJson, R"({"items": [{"type": 1, "name": "x")", "truncated JSON");
+    rejected(ImportFormat::BitwardenJson, "[1,2]", "not an object");
+    rejected(ImportFormat::BitwardenJson, R"({"items": "none"})", "items is not a list");
+    rejected(ImportFormat::BitwardenJson, QByteArray(100000, '['), "deeply nested JSON");
+    rejected(ImportFormat::BitwardenJson, R"({"items": []})", "no items");
+}
+
+void testOtherCsv()
+{
+    auto result = parseImport(
+        ImportFormat::BitwardenCsv,
+        "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\n"
+        ",,login,Forge,,pin: 0042,0,\"https://forge.example.test/,https://alt.example.test/\",ada,pw,JBSWY3DPEHPK3PXP\n"
+        ",,note,Door,code 1234,,0,,,,\n");
+    require(result.error.isEmpty() && result.items.size() == 2, "bitwarden csv rows");
+    require(result.items[0].url == s("https://forge.example.test/")
+                && result.items[0].notes.contains(s("https://alt.example.test/"))
+                && result.items[0].secret == s("pin: 0042") && result.items[0].totp == s("JBSWY3DPEHPK3PXP"),
+            "bitwarden csv login");
+    require(result.items[1].secureNote && result.items[1].secret == s("code 1234"), "bitwarden csv note");
+
+    result = parseImport(ImportFormat::LastPassCsv,
+                         "url,username,password,totp,extra,name,grouping,fav\n"
+                         "https://shop.example.test,ada,pw,JBSWY3DPEHPK3PXP,memo,Shop,,0\n"
+                         "http://sn,,,,alarm 9876,Alarm,Home,0\n");
+    require(result.error.isEmpty() && result.items.size() == 2, "lastpass rows");
+    require(result.items[0].name == s("Shop") && result.items[0].notes == s("memo")
+                && result.items[0].totp == s("JBSWY3DPEHPK3PXP"),
+            "lastpass login");
+    require(result.items[1].secureNote && result.items[1].secret == s("alarm 9876") && result.items[1].url.isEmpty()
+                && result.items[1].notes.isEmpty(),
+            "lastpass secure note");
+
+    result = parseImport(ImportFormat::OnePasswordCsv,
+                         "Title,Url,Username,Password,OTPAuth,Favorite,Archived,Tags,Notes\n"
+                         "Mail,mail.example.test,ada,pw,otpauth://totp/x?secret=JBSWY3DPEHPK3PXP,false,false,,hi\n"
+                         "Note,,,,,false,false,,only text\n");
+    require(result.error.isEmpty() && result.items.size() == 2, "1password rows");
+    require(result.items[0].url == s("https://mail.example.test") && result.items[0].totp.startsWith(s("otpauth://"))
+                && result.items[0].notes == s("hi"),
+            "1password login");
+    require(result.items[1].secureNote && result.items[1].secret == s("only text"), "1password note");
+    rejected(ImportFormat::LastPassCsv, "Title,Url,Username,Password\na,b,c,d\n", "lastpass headers");
+    rejected(ImportFormat::OnePasswordCsv, "a,b\n1,2\n", "1password headers");
+
+    const QByteArray generic = "Site;Who;Secret\n";
+    QString error;
+    require(importCsvHeaders("Site,Who,Secret\na,b,c\n", error) == QStringList({s("Site"), s("Who"), s("Secret")})
+                && error.isEmpty(),
+            "generic headers");
+    require(importCsvHeaders("\"open\n", error).isEmpty() && !error.isEmpty(), "malformed headers");
+    ImportMapping mapping;
+    mapping.url = 0;
+    mapping.username = 1;
+    mapping.password = 2;
+    result = parseImport(ImportFormat::GenericCsv, "Site,Who,Secret\nhttps://a.example.test,ada,pw\n", mapping);
+    require(result.error.isEmpty() && result.items.size() == 1 && result.items[0].username == s("ada")
+                && result.items[0].password == s("pw") && result.items[0].name == s("a.example.test"),
+            "generic mapping");
+    rejected(ImportFormat::GenericCsv, "Site,Who\na,b\n", "no column chosen");
+    mapping.password = 7;
+    rejected(ImportFormat::GenericCsv, "Site,Who\na,b\n", "column outside the file", mapping);
+}
+
+ImportItem login(const char* name, const char* url, const char* username, const char* password)
+{
+    ImportItem item;
+    item.name = s(name);
+    item.url = s(url);
+    item.username = s(username);
+    item.password = s(password);
+    return item;
+}
+
+void testDuplicates()
+{
+    CatalogRecord saved;
+    saved.name = s("Forge");
+    saved.isAccount = true;
+    saved.consoleUrl = s("https://forge.example.test/in");
+    saved.username = s("Ada");
+    const QVector<ImportItem> items{login("Other", "https://www.forge.example.test/x", "ada", "1"),
+                                    login("Forge", "https://forge.example.test", "bob", "2"),
+                                    login("Forge", "https://forge.example.test", "bob", "3"),
+                                    login("Forge", "https://else.example.test", "ada", "4")};
+    require(importDuplicates(items, {saved}) == QSet<int>({0, 2}), "duplicates by site and username");
+}
+
+QSharedPointer<CompositeKey> keyFor(const QString& password)
+{
+    auto key = QSharedPointer<CompositeKey>::create();
+    key->addKey(QSharedPointer<PasswordKey>::create(password));
+    return key;
+}
+
+QStringList payloadFiles(const CatalogStore& store)
+{
+    return store.payloadDirectory().entryList(QDir::Files, QDir::Name);
+}
+
+void testBatchSave()
+{
+    QTemporaryDir directory;
+    require(directory.isValid(), "temporary directory");
+    const auto path = directory.filePath(s("catalog.kdbx"));
+    const auto password = s("made-up master password");
+    const auto key = keyFor(password);
+    CatalogStore store(path);
+    QString error;
+    require(store.open(password, true, error), "create");
+
+    auto first = login("Forge", "https://forge.example.test", "ada", "pw-forge");
+    first.totp = s("JBSWY3DPEHPK3PXP");
+    first.secret = s("pin: 0042");
+    first.notes = QString(5000, QLatin1Char('n'));
+    ImportItem note;
+    note.name = s("Door");
+    note.secureNote = true;
+    note.secret = s("the code is 1234");
+    const auto second = login("Empty password", "", "bob", "");
+
+    // A wrong key writes nothing.
+    require(!commitImport(store, store.payloadDirectory(), keyFor(s("other")), {first}, error) && !error.isEmpty(),
+            "wrong key");
+    require(store.records().isEmpty() && payloadFiles(store).isEmpty(), "wrong key left nothing");
+
+    require(commitImport(store, store.payloadDirectory(), key, {first, note, second}, error), "import");
+    const auto records = store.records();
+    const auto find = [&records](const QString& name) {
+        const auto found = std::find_if(records.cbegin(), records.cend(),
+                                        [&name](const CatalogRecord& record) { return record.name == name; });
+        require(found != records.cend(), "imported record");
+        return *found;
+    };
+    const auto value = [&store, &key](const CatalogRecord& record) {
+        return readSharedPassword(store.payloadDirectory(), store.sharedVault(), payloadForRecord(record).entryId, key)
+            .value_or(QString());
+    };
+    const auto forge = find(s("Forge"));
+    require(forge.isAccount && forge.username == s("ada") && forge.type == s("Password")
+                && forge.protection == s("Standard") && forge.payloadShared && value(forge) == s("pw-forge"),
+            "login saved in the Standard tier");
+    require(forge.notes.size() <= 4000, "notes stay editable");
+    const auto seed = find(s("Forge 2FA seed"));
+    require(seed.linkedId == forge.id && seed.type == s("OTP seed") && value(seed) == s("JBSWY3DPEHPK3PXP"),
+            "linked seed");
+    require(value(find(s("Forge hidden fields"))) == s("pin: 0042"), "hidden fields stored as a value");
+    require(value(find(s("Forge notes"))) == first.notes, "long notes kept in full");
+    const auto door = find(s("Door"));
+    require(door.type == s("Secure note") && !door.isAccount && door.projects == QStringList{s("Imported")}
+                && value(door) == s("the code is 1234"),
+            "secure note");
+    require(!find(s("Empty password")).hasPayload, "no empty value is stored");
+    require(payloadFiles(store).size() == 1, "one shared generation");
+
+    const auto reopenCount = records.size();
+    const auto generation = store.sharedVault().generation;
+    const auto files = payloadFiles(store);
+    const auto unchanged = [&](const char* context) {
+        require(store.records().size() == reopenCount && store.sharedVault().generation == generation
+                    && payloadFiles(store) == files,
+                context);
+    };
+
+    // One bad record refuses the whole batch and discards the staged vault.
+    {
+        CatalogRecord good = forge;
+        good.id = QUuid::createUuid();
+        good.hasPayload = good.payloadShared = false;
+        CatalogRecord bad = good;
+        bad.id = QUuid::createUuid();
+        bad.name = s("   ");
+        const auto staged = stageSharedPasswords(
+            store.payloadDirectory(), store.sharedVault(), {{QUuid::createUuid(), s("x")}}, key);
+        require(staged.has_value(), "stage");
+        QVector<CatalogRecord> batch{good, bad};
+        require(!store.addRecords(batch, error, &*staged), "invalid record refused");
+        unchanged("invalid record left the previous vault");
+    }
+    // An entry that already exists cannot be staged over.
+    require(!stageSharedPasswords(store.payloadDirectory(), store.sharedVault(),
+                                  {{payloadForRecord(forge).entryId, s("x")}}, key),
+            "no overwrite");
+    require(!stageSharedPasswords(store.payloadDirectory(), store.sharedVault(),
+                                  {{QUuid::createUuid(), QString()}}, key),
+            "no empty value");
+    unchanged("refused staging left nothing");
+
+    // The catalog changed on disk, so the final write fails: no record and no value is published.
+    {
+        QFile file(path);
+        require(file.open(QIODevice::Append) && file.write("x") == 1, "modify catalog");
+    }
+    require(!commitImport(store, store.payloadDirectory(), key, {login("Late", "", "l", "pw")}, error)
+                && !error.isEmpty(),
+            "failed catalog write");
+    unchanged("failed catalog write left the previous vault");
+}
+} // namespace
+
+int main(int argc, char** argv)
+{
+    QCoreApplication application(argc, argv);
+    require(Crypto::init(), "crypto");
+    testBrowserCsv();
+    testBitwardenJson();
+    testOtherCsv();
+    testDuplicates();
+    testBatchSave();
+    return 0;
+}

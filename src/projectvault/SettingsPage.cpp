@@ -56,6 +56,12 @@ SettingsPage::SettingsPage(QWidget* parent)
     connect(addButton(backup, tr("Restore from file")), &QPushButton::clicked, this, &SettingsPage::restoreRequested);
     connect(addButton(backup, tr("Cloud backups")), &QPushButton::clicked, this, &SettingsPage::cloudBackupsRequested);
 
+    auto* import =
+        addSection(tr("Import"), tr("Bring in logins and notes from a browser or another password manager."));
+    m_import = addButton(import, tr("Import passwords"));
+    m_import->setObjectName(QStringLiteral("settingsImport"));
+    connect(m_import, &QPushButton::clicked, this, &SettingsPage::importRequested);
+
     auto* authenticator =
         addSection(tr("Authenticator"),
                    tr("Ask for a six-digit code before a stored value is revealed, copied, changed, exported or deleted."));
@@ -93,6 +99,7 @@ QPushButton* SettingsPage::addButton(QVBoxLayout* section, const QString& text)
 void SettingsPage::setVaultOpen(bool open)
 {
     m_saveBackup->setEnabled(open);
+    m_import->setEnabled(open);
 }
 
 void SettingsPage::setDarkMode(bool dark)

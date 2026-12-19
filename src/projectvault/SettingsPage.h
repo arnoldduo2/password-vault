@@ -21,7 +21,7 @@ class SettingsPage final : public QWidget
 public:
     explicit SettingsPage(QWidget* parent = nullptr);
 
-    // Saving a backup needs an unlocked catalog (not the sample vault).
+    // Saving a backup and importing need an unlocked catalog (not the sample vault).
     void setVaultOpen(bool open);
     void setDarkMode(bool dark);
 
@@ -30,6 +30,7 @@ signals:
     void automaticBackupsRequested();
     void restoreRequested();
     void cloudBackupsRequested();
+    void importRequested();
     void authenticatorRequested();
     void themeToggleRequested();
 
@@ -40,6 +41,7 @@ private:
 
     QVBoxLayout* m_sections = nullptr;
     QPushButton* m_saveBackup = nullptr;
+    QPushButton* m_import = nullptr;
     QPushButton* m_theme = nullptr;
 };
 } // namespace ProjectVault

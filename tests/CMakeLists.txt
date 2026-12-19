@@ -211,6 +211,11 @@ add_unit_test(NAME testprojectvaultcatalog
                 ../src/projectvault/CatalogStore.cpp ../src/projectvault/Navigation.cpp ../src/projectvault/PayloadStore.cpp
         LIBS keepassxc_core)
 
+add_unit_test(NAME testprojectvaultimport
+        SOURCES projectvault/TestImport.cpp ../src/projectvault/CatalogStore.cpp ../src/projectvault/ImportParsers.cpp
+                ../src/projectvault/ImportService.cpp ../src/projectvault/PayloadStore.cpp
+        LIBS keepassxc_core)
+
 add_unit_test(NAME testprojectvaultnavigation
         SOURCES projectvault/TestNavigation.cpp ../src/projectvault/Navigation.cpp
         LIBS Qt6::Core)

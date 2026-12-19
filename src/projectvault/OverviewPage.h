@@ -38,6 +38,7 @@ signals:
     void navigate(const ProjectVault::NavSelection& selection);
     void openRecord(const QUuid& id);
     void newSecretRequested();
+    void importRequested();
 
 private:
     struct IconSlot

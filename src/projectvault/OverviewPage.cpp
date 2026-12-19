@@ -146,6 +146,11 @@ void OverviewPage::refresh(const QVector<CatalogRecord>& records, const NavCount
         emptyLayout->addWidget(title);
         emptyLayout->addWidget(text);
         emptyLayout->addWidget(add, 0, Qt::AlignHCenter);
+        auto* import = new QPushButton(tr("Import passwords"));
+        import->setObjectName(QStringLiteral("overviewImport"));
+        import->setCursor(Qt::PointingHandCursor);
+        connect(import, &QPushButton::clicked, this, &OverviewPage::importRequested);
+        emptyLayout->addWidget(import, 0, Qt::AlignHCenter);
         layout->addWidget(empty);
         layout->addStretch(1);
         m_bodyLayout->addWidget(m_content);

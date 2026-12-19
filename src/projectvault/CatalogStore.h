@@ -85,6 +85,8 @@ public:
     // catalog change. The previous generation is removed only after the catalog commit; on failure
     // the staged generation is discarded and the previous one stays live.
     bool saveRecord(CatalogRecord& record, QString& error, const SharedVaultReference* shared = nullptr);
+    // Adds several new records in one catalog commit (an import): all of them or none. A null id gets a new one.
+    bool addRecords(QVector<CatalogRecord>& records, QString& error, const SharedVaultReference* shared = nullptr);
     bool removeRecord(const QUuid& id, QString& error, const SharedVaultReference* shared = nullptr);
     // Removes several records in one catalog commit (a record and its linked records).
     bool removeRecords(const QVector<QUuid>& ids, QString& error, const SharedVaultReference* shared = nullptr);

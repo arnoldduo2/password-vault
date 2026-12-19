@@ -14,6 +14,7 @@
 #include <QVector>
 
 #include <optional>
+#include <utility>
 
 class CompositeKey;
 class QDir;
@@ -101,6 +102,11 @@ std::optional<SharedVaultReference> stageSharedFile(const QDir& directory,
                                                     const QSharedPointer<const CompositeKey>& key,
                                                     const QByteArray& bytes,
                                                     bool replace);
+// Adds several new text entries in one new generation (an import). No entry may exist yet, and no value may be empty.
+std::optional<SharedVaultReference> stageSharedPasswords(const QDir& directory,
+                                                         const SharedVaultReference& vault,
+                                                         const QVector<std::pair<QUuid, QString>>& entries,
+                                                         const QSharedPointer<const CompositeKey>& key);
 std::optional<SharedVaultReference> stageSharedRemoval(const QDir& directory,
                                                        const SharedVaultReference& vault,
                                                        const QUuid& entryId,

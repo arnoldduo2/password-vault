@@ -6,6 +6,7 @@
 #include "projectvault/AuditEngine.h"
 #include "projectvault/AuditPage.h"
 #include "projectvault/GeneratorPage.h"
+#include "projectvault/ImportDialog.h"
 #include "projectvault/InspectorPane.h"
 #include "projectvault/Navigation.h"
 #include "projectvault/OverviewPage.h"
@@ -2287,6 +2288,99 @@ void testLinkedRecoveryCodes()
     }
 }
 
+// Import from the empty Overview: preview, password, one save, then the offer to delete the plaintext file.
+void testImport()
+{
+    using Access = ProjectVault::ProjectVaultWidgetTestAccess;
+    QTemporaryDir directory;
+    if (!directory.isValid()) {
+        qFatal("Test directory creation failed");
+    }
+    const auto source = directory.filePath(QStringLiteral("made-up-export.csv"));
+    {
+        QFile file(source);
+        if (!file.open(QIODevice::WriteOnly)
+            || file.write("name,url,username,password,note\n"
+                          "Synthetic shop,https://shop.example.test/,ada@example.test,made-up-value,\n") < 0) {
+            qFatal("Could not write the import fixture");
+        }
+    }
+    ProjectVault::ProjectVaultWidget window(directory.filePath(QStringLiteral("catalog.kdbx")));
+    window.resize(980, 640);
+    window.show();
+    QApplication::processEvents();
+    const auto password = QStringLiteral("dummy-import-password");
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    passwordField(window, QStringLiteral("Confirm master key"))->setText(password);
+    button(window, QStringLiteral("Create encrypted vault"))->click();
+    QApplication::processEvents();
+
+    const auto run = [&window, &source](const QString& typed, const QString& expectedPreview) {
+        whenShown(modal(QStringLiteral("Import passwords")), [=](QWidget* shown) {
+            auto* dialog = dynamic_cast<ProjectVault::ImportDialog*>(shown);
+            if (!dialog) {
+                qFatal("The import dialog did not open");
+            }
+            dialog->loadFile(source);
+            auto* preview = dialog->findChild<QLabel*>(QStringLiteral("importPreview"));
+            if (!preview || !preview->text().startsWith(expectedPreview)) {
+                qFatal("Unexpected preview: %s", preview ? qPrintable(preview->text()) : "none");
+            }
+            auto* accept = findButton(*dialog, QStringLiteral("Import"));
+            if (!accept->isEnabled()) {
+                dialog->reject();
+                return;
+            }
+            whenShown([] { return qobject_cast<QInputDialog*>(QApplication::activeModalWidget()); },
+                      [typed](QWidget* prompt) {
+                          auto* input = qobject_cast<QInputDialog*>(prompt);
+                          whenShown([] { return qobject_cast<QMessageBox*>(QApplication::activeModalWidget()); },
+                                    [](QWidget* message) {
+                                        auto* box = qobject_cast<QMessageBox*>(message);
+                                        if (auto* remove = findButton(*box, QStringLiteral("Delete file"))) {
+                                            remove->click();
+                                        } else {
+                                            box->accept();
+                                        }
+                                    });
+                          input->setTextValue(typed);
+                          input->accept();
+                      });
+            accept->click();
+        });
+        button(window, QStringLiteral("Import passwords"))->click();
+        QApplication::processEvents();
+    };
+
+    run(QStringLiteral("not the password"), QStringLiteral("Logins: 1."));
+    if (!Access::records(window).isEmpty() || !QFile::exists(source)) {
+        qFatal("A wrong password imported something");
+    }
+    run(password, QStringLiteral("Logins: 1."));
+    const auto records = Access::records(window);
+    if (records.size() != 1 || !records[0].isAccount
+        || Access::sharedValue(window, records[0], password) != QStringLiteral("made-up-value")) {
+        qFatal("The import did not save the login");
+    }
+    if (QFile::exists(source)) {
+        qFatal("The exported file was not deleted after confirmation");
+    }
+    // The same file again holds only a duplicate, so there is nothing to import.
+    {
+        QFile file(source);
+        if (!file.open(QIODevice::WriteOnly)
+            || file.write("name,url,username,password\nShop,https://shop.example.test/,ada@example.test,x\n") < 0) {
+            qFatal("Could not write the import fixture");
+        }
+    }
+    button(window, QStringLiteral("Settings"))->click();
+    QApplication::processEvents();
+    run(password, QStringLiteral("Logins: 0."));
+    if (Access::records(window).size() != 1) {
+        qFatal("A duplicate was imported");
+    }
+}
+
 // Optional visual check: with VAULTWERK_SCREENSHOT_DIR set, saves offscreen grabs of every page in both
 // themes (sample vault only). Not a pass/fail check; skipped when the variable is unset.
 void saveScreenshots()
@@ -2358,6 +2452,7 @@ int main(int argc, char** argv)
     testUnlockPage();
     testEmptyStateGeometry();
     testLinkedRecoveryCodes();
+    testImport();
     saveScreenshots();
     testInspectorLayouts();
     testOverviewPage();

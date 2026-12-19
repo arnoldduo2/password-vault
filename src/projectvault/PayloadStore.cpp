@@ -21,6 +21,7 @@
 #include <QFileInfo>
 #include <QMessageAuthenticationCode>
 #include <QSaveFile>
+#include <QSet>
 
 #include <algorithm>
 #include <utility>
@@ -230,7 +231,8 @@ enum class SharedChange
     Text,
     File,
     Remove,
-    Rekey
+    Rekey,
+    Add
 };
 
 // Decrypts the live generation only if its encrypted bytes match the catalog digest and its root
@@ -268,7 +270,8 @@ const Entry* sharedEntry(Database& db,
     return !entryId.isNull() && loadShared(db, directory, vault, key) ? db.rootGroup()->findEntryByUuid(entryId) : nullptr;
 }
 
-// entryIds: the one entry written (Text, File), the entries removed (Remove), or none (Rekey).
+// entryIds: the one entry written (Text, File), the entries removed (Remove) or added (Add), or none (Rekey).
+// additions: the text of each added entry, in the order of entryIds (Add only).
 std::optional<SharedVaultReference> stageShared(const QDir& directory,
                                                 const SharedVaultReference& vault,
                                                 const QVector<QUuid>& entryIds,
@@ -277,12 +280,14 @@ std::optional<SharedVaultReference> stageShared(const QDir& directory,
                                                 SharedChange change,
                                                 const QString& value,
                                                 const QByteArray& bytes,
-                                                bool replace)
+                                                bool replace,
+                                                const QVector<std::pair<QUuid, QString>>& additions = {})
 {
     if (!key || key->isEmpty() || !newKey || newKey->isEmpty() || (change == SharedChange::Text && value.isEmpty())
         || (change == SharedChange::File && bytes.isEmpty())
         || (change != SharedChange::Rekey
-            && (entryIds.isEmpty() || (change != SharedChange::Remove && entryIds.size() != 1)
+            && (entryIds.isEmpty()
+                || (change != SharedChange::Remove && change != SharedChange::Add && entryIds.size() != 1)
                 || std::any_of(entryIds.cbegin(), entryIds.cend(), [](const QUuid& id) { return id.isNull(); })))) {
         return std::nullopt;
     }
@@ -340,7 +345,11 @@ std::optional<SharedVaultReference> stageShared(const QDir& directory,
             }
         }
     }
-    if (change == SharedChange::Text) {
+    if (change == SharedChange::Add) {
+        for (const auto& [id, text] : additions) {
+            add(id, &text, nullptr);
+        }
+    } else if (change == SharedChange::Text) {
         add(entryId, &value, nullptr);
     } else if (change == SharedChange::File) {
         add(entryId, nullptr, &bytes);
@@ -486,6 +495,23 @@ std::optional<SharedVaultReference> stageSharedFile(const QDir& directory,
                                                     bool replace)
 {
     return stageShared(directory, vault, {entryId}, key, key, SharedChange::File, {}, bytes, replace);
+}
+
+std::optional<SharedVaultReference> stageSharedPasswords(const QDir& directory,
+                                                         const SharedVaultReference& vault,
+                                                         const QVector<std::pair<QUuid, QString>>& entries,
+                                                         const QSharedPointer<const CompositeKey>& key)
+{
+    QVector<QUuid> ids;
+    QSet<QUuid> unique;
+    for (const auto& [id, text] : entries) {
+        if (text.isEmpty() || unique.contains(id)) {
+            return std::nullopt;
+        }
+        unique.insert(id);
+        ids.append(id);
+    }
+    return stageShared(directory, vault, ids, key, key, SharedChange::Add, {}, {}, false, entries);
 }
 
 std::optional<SharedVaultReference> stageSharedRemoval(const QDir& directory,
