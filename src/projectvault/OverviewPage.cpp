@@ -134,7 +134,6 @@ void OverviewPage::refresh(const QVector<CatalogRecord>& records, const NavCount
         auto* emptyLayout = new QVBoxLayout(empty);
         emptyLayout->setContentsMargins(32, 32, 32, 32);
         emptyLayout->setSpacing(12);
-        emptyLayout->setAlignment(Qt::AlignHCenter);
         auto* title = plainLabel(tr("Your vault is empty"), QStringLiteral("overviewEmptyTitle"));
         title->setAlignment(Qt::AlignHCenter);
         auto* text = plainLabel(tr("Add your first login or developer secret to get started."), QStringLiteral("muted"));

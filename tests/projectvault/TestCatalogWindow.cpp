@@ -2139,6 +2139,52 @@ void testUnlockPage()
     cardFits("at 980x640");
 }
 
+// The empty Overview and a long record name are never cut: every label gets the height its text needs.
+void testEmptyStateGeometry()
+{
+    QTemporaryDir directory;
+    if (!directory.isValid()) {
+        qFatal("Test directory creation failed");
+    }
+    ProjectVault::ProjectVaultWidget window(directory.filePath(QStringLiteral("catalog.kdbx")));
+    window.resize(980, 640);
+    window.show();
+    QApplication::processEvents();
+    const auto password = QStringLiteral("dummy-geometry-password");
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    passwordField(window, QStringLiteral("Confirm master key"))->setText(password);
+    button(window, QStringLiteral("Create encrypted vault"))->click();
+    QApplication::processEvents();
+
+    auto* empty = window.findChild<QFrame*>(QStringLiteral("overviewEmpty"));
+    if (!empty || !empty->isVisible()) {
+        qFatal("Empty Overview prompt missing");
+    }
+    for (auto* text : empty->findChildren<QLabel*>()) {
+        const int needed = text->heightForWidth(text->width());
+        const int oneLine = text->fontMetrics().horizontalAdvance(text->text());
+        const int room = empty->contentsRect().width() - 64;
+        if (text->height() < needed || text->width() < std::min(oneLine, room)) {
+            qFatal("Empty state text is cut: \"%s\" %dx%d (needs height %d, width %d of %d)",
+                   qPrintable(text->text()), text->width(), text->height(), needed, oneLine, room);
+        }
+    }
+
+    // A 100-character name wraps in the inspector without losing lines.
+    QTimer::singleShot(0, [] {
+        fillMetadata(QStringLiteral("Very long record name ").repeated(5).left(100), QStringLiteral("API key"),
+                     QStringLiteral("Production"), -1);
+    });
+    button(window, QStringLiteral("New secret"))->click();
+    QApplication::processEvents();
+    auto* title = window.findChild<QLabel*>(QStringLiteral("recordTitle"));
+    if (!title || !title->isVisible() || title->height() < title->heightForWidth(title->width())
+        || title->mapTo(&window, QPoint(title->width(), 0)).x() > window.width()) {
+        qFatal("A long record name is cut: %dx%d needs height %d", title ? title->width() : -1,
+               title ? title->height() : -1, title ? title->heightForWidth(title->width()) : -1);
+    }
+}
+
 // Optional visual check: with VAULTWERK_SCREENSHOT_DIR set, saves offscreen grabs of every page in both
 // themes (sample vault only). Not a pass/fail check; skipped when the variable is unset.
 void saveScreenshots()
@@ -2206,6 +2252,7 @@ int main(int argc, char** argv)
     }
     testBundledFonts();
     testUnlockPage();
+    testEmptyStateGeometry();
     saveScreenshots();
     testInspectorLayouts();
     testOverviewPage();
