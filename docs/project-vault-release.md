@@ -2,7 +2,7 @@
 
 ## Build and package
 
-Build the **vaultwerk** target from the repository root with the Windows KeePassXC toolchain configured. Use **utils/projectvault/Package-Vaultwerk.ps1** with the configured build directory, Qt SDK root, and output directory. Extract the ZIP and run **Install-Vaultwerk.ps1** for a per-user installation, or open **app/vaultwerk.exe** directly. The installer stages each release separately and keeps catalog data under the user's local app data directory. The **--data-directory** option opens a separate vault directory for a restore drill.
+Build the **vaultwerk** target from the repository root with the Windows KeePassXC toolchain configured. Use **utils/projectvault/Package-Vaultwerk.ps1** with the configured build directory, Qt SDK root, and output directory. For a release, add **-Version** (x.y.z), **-CrtDirectory** (the MSVC runtime folder, to ship those DLLs with the app) and **-InnoCompiler** (the path to Inno Setup 6 **ISCC.exe**, to build a setup executable next to the ZIP; it needs **-Version**). Extract the ZIP and run **Install-Vaultwerk.ps1** for a per-user installation, or open **app/vaultwerk.exe** directly. The installer stages each release separately and keeps catalog data under the user's local app data directory. The **--data-directory** option opens a separate vault directory for a restore drill.
 
 Vaultwerk runs as a standalone Windows executable. KeePassXC and its notices are documented in [the baseline](project-vault-baseline.md).
 

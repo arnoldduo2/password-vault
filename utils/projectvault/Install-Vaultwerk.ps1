@@ -10,7 +10,7 @@ if (-not [System.IO.Path]::IsPathRooted($InstallRoot)) {
     throw 'Use an absolute installation directory.'
 }
 $package = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'release.json') -Raw | ConvertFrom-Json
-if ($package.version -notmatch '^[0-9a-z-]+$') {
+if ($package.version -notmatch '^[0-9a-z]+([.-][0-9a-z]+)*$') {
     throw 'Invalid package version.'
 }
 $source = Join-Path $PSScriptRoot 'app'

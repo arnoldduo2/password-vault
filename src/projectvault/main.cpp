@@ -29,6 +29,7 @@ int main(int argc, char* argv[])
     Bootstrap::setupSearchPaths();
     QApplication app(argc, argv);
     QApplication::setApplicationName(QStringLiteral("Vaultwerk"));
+    QApplication::setApplicationVersion(QStringLiteral("1.0.0"));
     QApplication::setStyle(QStringLiteral("Fusion"));
     // Bundled fonts register before any stylesheet applies; without them the UI stays on Segoe UI.
     const bool hasGeist = ProjectVault::loadBundledFonts().contains(QStringLiteral("Geist"));

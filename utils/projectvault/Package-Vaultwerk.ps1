@@ -3,14 +3,22 @@
 param(
     [Parameter(Mandatory)][string]$BuildDirectory,
     [Parameter(Mandatory)][string]$QtRoot,
-    [Parameter(Mandatory)][string]$OutputDirectory
+    [Parameter(Mandatory)][string]$OutputDirectory,
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version,
+    # Folder with the MSVC runtime DLLs (VC\Redist\MSVC\<version>\x64\Microsoft.VC*.CRT), shipped app-local.
+    [string]$CrtDirectory,
+    # Inno Setup compiler; when given, a setup executable is built next to the ZIP.
+    [string]$InnoCompiler
 )
 
 $ErrorActionPreference = 'Stop'
 $repository = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
 $source = (Resolve-Path -LiteralPath $BuildDirectory).Path
 $qt = (Resolve-Path -LiteralPath $QtRoot).Path
-$version = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss') + '-' + (Get-Random -Minimum 1000 -Maximum 9999)
+if (!$Version) {
+    if ($InnoCompiler) { throw 'A setup executable needs -Version.' }
+    $Version = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss') + '-' + (Get-Random -Minimum 1000 -Maximum 9999)
+}
 $root = New-Item -ItemType Directory -Path $OutputDirectory -Force
 $release = New-Item -ItemType Directory -Path (Join-Path $root.FullName "Vaultwerk-$version")
 $app = New-Item -ItemType Directory -Path (Join-Path $release.FullName 'app')
@@ -39,11 +47,22 @@ foreach ($library in @('botan-3.dll', 'z.dll', 'qrencode.dll')) {
         Copy-Item -LiteralPath $srcLib -Destination $app.FullName
     }
 }
-foreach ($name in @('COPYING', 'LICENSE.GPL-2', 'LICENSE.GPL-3', 'LICENSE.LGPL-3', 'LICENSE.BSD', 'LICENSE.MIT')) {
+if ($CrtDirectory) {
+    Copy-Item -Path (Join-Path (Resolve-Path -LiteralPath $CrtDirectory).Path '*.dll') -Destination $app.FullName
+}
+foreach ($name in @('COPYING', 'LICENSE.GPL-2', 'LICENSE.GPL-3', 'LICENSE.LGPL-2.1', 'LICENSE.LGPL-3', 'LICENSE.BSD', 'LICENSE.MIT')) {
     $path = Join-Path $repository $name
     if (Test-Path -LiteralPath $path -PathType Leaf) {
         Copy-Item -LiteralPath $path -Destination $release.FullName
     }
+}
+# Copyright notices of the vcpkg libraries shipped as DLLs.
+$installed = Select-String -LiteralPath (Join-Path $source 'CMakeCache.txt') -Pattern '^VCPKG_INSTALLED_DIR:\w+=(.+)$' |
+    ForEach-Object { $_.Matches[0].Groups[1].Value }
+$notices = New-Item -ItemType Directory -Path (Join-Path $release.FullName 'third-party') -Force
+foreach ($name in @('botan', 'zlib', 'libqrencode')) {
+    $notice = Join-Path $installed "x64-windows-release/share/$name/copyright"
+    Copy-Item -LiteralPath $notice -Destination (Join-Path $notices.FullName "$name-copyright.txt")
 }
 # The bundled fonts are embedded in vaultwerk.exe; the SIL OFL 1.1 requires their licences to ship too.
 $fontLicences = New-Item -ItemType Directory -Path (Join-Path $release.FullName 'fonts') -Force
@@ -72,3 +91,10 @@ $manifest | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $release.FullNa
 $zip = Join-Path $root.FullName "Vaultwerk-$version-win64.zip"
 Compress-Archive -LiteralPath $release.FullName -DestinationPath $zip -CompressionLevel Optimal
 Write-Output $zip
+if ($InnoCompiler) {
+    & $InnoCompiler /Qp "/DAppVersion=$Version" "/DReleaseDir=$($release.FullName)" "/O$($root.FullName)" (Join-Path $PSScriptRoot 'Vaultwerk.iss')
+    if ($LASTEXITCODE -ne 0) {
+        throw 'The setup compiler failed.'
+    }
+    Write-Output (Join-Path $root.FullName "Vaultwerk-$Version-setup.exe")
+}
