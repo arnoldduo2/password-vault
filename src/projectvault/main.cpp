@@ -5,6 +5,7 @@
 #include "ProjectVaultWidget.h"
 #include "BackupService.h"
 #include "UpdateInstaller.h"
+#include "UpdateService.h"
 #include "VaultFonts.h"
 #include "core/Bootstrap.h"
 #include "crypto/Crypto.h"
@@ -18,10 +19,18 @@
 #include <QLockFile>
 #include <QStandardPaths>
 
+#include <cstdio>
+#include <cstring>
 #include <memory>
 
 int main(int argc, char* argv[])
 {
+    // For Package-Vaultwerk.ps1: what this executable itself carries. Opens no window and no vault.
+    if (argc == 2 && std::strcmp(argv[1], "--build-info") == 0) {
+        const auto key = ProjectVault::defaultUpdateOptions(QStringLiteral(VAULTWERK_VERSION)).publicKey.toHex();
+        std::printf("version %s\npublickey %s\n", VAULTWERK_VERSION, key.constData());
+        return 0;
+    }
     // Harden the process before any window or plugin exists: restrict the process DACL so other
     // non-elevated processes cannot read vault memory, disable crash dumps, and stop DLL loading
     // from the current directory. Bootstrap::bootstrap() is not used because it installs

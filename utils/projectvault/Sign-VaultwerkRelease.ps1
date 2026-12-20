@@ -8,7 +8,7 @@ param(
     # Plain text shown to users before they update.
     [Parameter(Mandatory)][string]$NotesFile,
     [Parameter(Mandatory)][string]$OutputDirectory,
-    [string]$KeyFile = (Join-Path $env:USERPROFILE 'Vaultwerk-keys\vaultwerk-update.vwkey')
+    [string]$KeyFile = (Join-Path $env:LOCALAPPDATA 'Vaultwerk-keys\vaultwerk-update.vwkey')
 )
 
 $ErrorActionPreference = 'Stop'

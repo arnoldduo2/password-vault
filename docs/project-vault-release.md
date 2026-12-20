@@ -17,7 +17,7 @@ The commands below are run from the repository root in PowerShell, with **$build
 ### Once: create the signing key
 
 1. Build the targets **vaultwerk** and **vaultwerk-release**.
-2. Run **.\utils\projectvault\New-VaultwerkUpdateKey.ps1 -BuildDirectory $build -QtRoot $qt** and type a passphrase of at least 12 characters, twice. The encrypted private key is written to **%USERPROFILE%\Vaultwerk-keys\vaultwerk-update.vwkey** (**-KeyFile** changes that; a path inside this repository is refused, and a path inside any other Git repository, such as a home folder kept in Git, gets a warning: add **\*.vwkey** to that repository's ignore list) and the public key into **UpdatePublicKey.h**.
+2. Run **.\utils\projectvault\New-VaultwerkUpdateKey.ps1 -BuildDirectory $build -QtRoot $qt** and type a passphrase of at least 12 characters, twice. The encrypted private key is written to **%LOCALAPPDATA%\Vaultwerk-keys\vaultwerk-update.vwkey** (**-KeyFile** changes that; a path inside this repository is refused. A key inside any other Git repository, which includes this default if your home folder is kept in Git, gets a **.gitignore** for **\*.vwkey** written beside it unless that folder already has one) and the public key into **UpdatePublicKey.h**.
 3. **Back up the key file and the passphrase**, separately, somewhere other than this PC (for example the key file on an encrypted USB drive and the passphrase in your vault and on paper). If either is lost, no installed copy can be updated automatically again: you would have to ship a new key and ask everyone to install it by hand. If the key or passphrase leaks, treat it the same way, and remove the GitHub releases an attacker could have touched.
 4. Commit **UpdatePublicKey.h** and rebuild. Never commit the key file.
 
@@ -25,7 +25,7 @@ The commands below are run from the repository root in PowerShell, with **$build
 
 1. Set **VAULTWERK_VERSION** in **src/projectvault/CMakeLists.txt** (higher than any released one) and build **vaultwerk** and **vaultwerk-release**.
 2. Write the release notes as a plain text file (at most 16 KB).
-3. Package and sign (you are asked for the passphrase):
+3. Package and sign (the script builds both targets first, checks that **vaultwerk.exe** reports this version and key, and asks for the passphrase):
 
    **.\utils\projectvault\Package-Vaultwerk.ps1 -BuildDirectory $build -QtRoot $qt -OutputDirectory release-1.1.0 -Version 1.1.0 -CrtDirectory $crt -InnoCompiler $iscc -NotesFile notes.txt**
 
@@ -34,6 +34,8 @@ The commands below are run from the repository root in PowerShell, with **$build
 
    **gh release create vaultwerk-v1.1.0 --repo arnoldduo2/password-vault --target <commit> --title "Vaultwerk 1.1.0" --notes-file notes.txt release-1.1.0\Vaultwerk-1.1.0-setup.exe release-1.1.0\Vaultwerk-1.1.0-win64.zip release-1.1.0\vaultwerk-update.json release-1.1.0\vaultwerk-update.json.sig**
 5. Check it from an installed older build before telling anyone. The updater is the one part a later release cannot fix if it is broken.
+
+**Limit: manifests do not expire.** A signed manifest stays valid for good. Downgrades are refused, but someone who can change what GitHub serves could keep offering a genuine, older release that is still newer than the installed one, or hide newer releases, and the app cannot tell. Accepted for now.
 
 **Pulling a bad release:** installed copies never downgrade, so publish a fixed release with a higher version. Deleting the bad release stops copies that have not updated yet from being offered it.
 

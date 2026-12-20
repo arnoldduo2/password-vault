@@ -5,7 +5,7 @@
 param(
     [Parameter(Mandatory)][string]$BuildDirectory,
     [Parameter(Mandatory)][string]$QtRoot,
-    [string]$KeyFile = (Join-Path $env:USERPROFILE 'Vaultwerk-keys\vaultwerk-update.vwkey'),
+    [string]$KeyFile = (Join-Path $env:LOCALAPPDATA 'Vaultwerk-keys\vaultwerk-update.vwkey'),
     # Replacing the key means installed copies can never update themselves again.
     [switch]$ReplaceKey
 )

@@ -106,12 +106,6 @@ int keygen(const QHash<QString, QString>& options, bool replace)
     if (!keyRepository.isEmpty() && keyRepository.compare(repositoryOf(headerPath), Qt::CaseInsensitive) == 0) {
         return fail(QStringLiteral("Keep the private key outside the Vaultwerk repository."));
     }
-    // Some people keep their home folder in Git. That is their choice, but they must know.
-    if (!keyRepository.isEmpty()) {
-        err << "Warning: " << QDir::toNativeSeparators(keyPath) << " is inside the Git repository at "
-            << QDir::toNativeSeparators(keyRepository)
-            << ". Never commit it there; add *.vwkey to that repository's ignore list, or use -KeyFile." << Qt::endl;
-    }
     QByteArray header;
     if (!readFile(headerPath, 64 * 1024, header)) {
         return fail(QStringLiteral("Cannot read %1.").arg(headerPath));
@@ -135,6 +129,18 @@ int keygen(const QHash<QString, QString>& options, bool replace)
     again.fill('\0');
     if (!key) {
         return fail(error);
+    }
+    // Some people keep their home folder in Git, and then every default place is inside it. An ignore file beside
+    // the key keeps "git add" from picking it up; an existing one is left alone.
+    if (!keyRepository.isEmpty()) {
+        const auto folder = QFileInfo(keyPath).absolutePath();
+        const auto ignore = folder + QStringLiteral("/.gitignore");
+        const bool added = !QFile::exists(ignore) && QDir().mkpath(folder) && writeFile(ignore, "*.vwkey\n");
+        err << "Note: " << QDir::toNativeSeparators(keyPath) << " is inside the Git repository at "
+            << QDir::toNativeSeparators(keyRepository) << ". "
+            << (added ? "A .gitignore for *.vwkey was written beside the key."
+                      : "Check that it ignores *.vwkey.")
+            << " Never commit the key." << Qt::endl;
     }
     if (!QDir().mkpath(QFileInfo(keyPath).absolutePath()) || !writeFile(keyPath, key->encryptedPem)) {
         return fail(QStringLiteral("Could not write %1.").arg(keyPath));

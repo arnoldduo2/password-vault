@@ -25,6 +25,38 @@ const wchar_t* wide(const QString& value)
     return reinterpret_cast<const wchar_t*>(value.utf16());
 }
 
+// Where a handle really points, after every junction and link; empty when Windows cannot say.
+QString finalPath(HANDLE handle)
+{
+    wchar_t buffer[32768];
+    const auto length = GetFinalPathNameByHandleW(handle, buffer, 32768, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (length == 0 || length >= 32768) {
+        return {};
+    }
+    auto path = QString::fromWCharArray(buffer, static_cast<int>(length));
+    if (path.startsWith(QStringLiteral("\\\\?\\UNC\\"))) {
+        return QStringLiteral("\\\\") + path.mid(8);
+    }
+    return path.startsWith(QStringLiteral("\\\\?\\")) ? path.mid(4) : path;
+}
+
+QString canonicalDirectory(const QString& directory)
+{
+    const auto handle = CreateFileW(wide(QDir::toNativeSeparators(directory)),
+                                    0,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr,
+                                    OPEN_EXISTING,
+                                    FILE_FLAG_BACKUP_SEMANTICS,
+                                    nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        return {};
+    }
+    const auto path = finalPath(handle);
+    CloseHandle(handle);
+    return path;
+}
+
 bool writeNewFile(const QString& path, const QByteArray& bytes)
 {
     const auto file = CreateFileW(wide(path), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -64,6 +96,21 @@ std::unique_ptr<StagedInstaller> StagedInstaller::create(const QByteArray& bytes
         error = text("Could not save the downloaded installer.");
         return nullptr;
     }
+    auto staged = adopt(baseDirectory, folder, manifest, error);
+    if (!staged) {
+        discard();
+    }
+    return staged;
+}
+
+std::unique_ptr<StagedInstaller> StagedInstaller::adopt(const QString& baseDirectory,
+                                                        const QString& folder,
+                                                        const Update::Manifest& manifest,
+                                                        QString& error)
+{
+    const auto base = canonicalDirectory(baseDirectory);
+    const auto path = QDir::toNativeSeparators(
+        QDir(baseDirectory).absoluteFilePath(folder + QLatin1Char('/') + manifest.installer));
     // Sharing only reading blocks writing, deleting and renaming for as long as the handle lives.
     const auto handle = CreateFileW(wide(path),
                                     GENERIC_READ,
@@ -72,17 +119,28 @@ std::unique_ptr<StagedInstaller> StagedInstaller::create(const QByteArray& bytes
                                     OPEN_EXISTING,
                                     FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
                                     nullptr);
-    if (handle == INVALID_HANDLE_VALUE) {
-        discard();
+    if (base.isEmpty() || handle == INVALID_HANDLE_VALUE) {
+        if (handle != INVALID_HANDLE_VALUE) {
+            CloseHandle(handle);
+        }
         error = text("Could not open the downloaded installer.");
         return nullptr;
     }
-    std::unique_ptr<StagedInstaller> staged(new StagedInstaller(path, manifest, handle));
+    // A folder swapped for a junction would let the path be pointed elsewhere after the check. The open file
+    // must be exactly where it was put, and that resolved path is what gets launched.
+    const auto resolved = finalPath(handle);
+    const auto expected = QDir::toNativeSeparators(
+        QDir(QDir::fromNativeSeparators(base)).filePath(folder + QLatin1Char('/') + manifest.installer));
+    if (resolved.compare(expected, Qt::CaseInsensitive) != 0) {
+        CloseHandle(handle);
+        error = text("The download folder was redirected, so the installer was not used.");
+        return nullptr;
+    }
+    std::unique_ptr<StagedInstaller> staged(new StagedInstaller(resolved, manifest, handle));
     // Read back through the guard: whatever happened between writing and opening is caught here.
     if (!staged->matches()) {
-        staged.reset();
-        discard();
         error = text("The downloaded installer does not match the signed release.");
+        return nullptr;
     }
     return staged;
 }

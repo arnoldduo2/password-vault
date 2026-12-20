@@ -23,6 +23,12 @@ public:
                                                    const Update::Manifest& manifest,
                                                    const QString& baseDirectory,
                                                    QString& error);
+    // Opens an installer already at baseDirectory/folder. It is refused unless it really is there (no junction or
+    // link on the way) and matches the manifest; the resolved path is the one that is launched.
+    static std::unique_ptr<StagedInstaller> adopt(const QString& baseDirectory,
+                                                  const QString& folder,
+                                                  const Update::Manifest& manifest,
+                                                  QString& error);
     // Removes installers left by earlier updates. A file still in use stays.
     static void removeStale(const QString& baseDirectory);
 

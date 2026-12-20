@@ -17,6 +17,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QProcess>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
@@ -416,6 +417,11 @@ private slots:
         const auto& key = releaseKey().key;
         QVERIFY(key.encryptedPem.contains("ENCRYPTED PRIVATE KEY"));
         QCOMPARE(key.publicKey.size(), PublicKeyBytes);
+        // Encrypted with AES-256-GCM under a scrypt key (the two object identifiers in the PKCS #8 header).
+        const auto der = QByteArray::fromBase64(QByteArray(key.encryptedPem).replace("-----BEGIN ENCRYPTED PRIVATE KEY-----", "")
+                                                    .replace("-----END ENCRYPTED PRIVATE KEY-----", ""));
+        QVERIFY(der.contains(QByteArray::fromHex("2b06010401da47040b")));
+        QVERIFY(der.contains(QByteArray::fromHex("60864801650304012e")));
         QVERIFY(!signWithKey(key.encryptedPem, "wrong passphrase!", "data", error));
         QVERIFY(!signWithKey("not a key", Passphrase, "data", error));
         const auto signature = signWithKey(key.encryptedPem, Passphrase, "data", error);
@@ -451,6 +457,47 @@ private slots:
         staged.reset();
         StagedInstaller::removeStale(directory.path());
         QVERIFY(!QFile::exists(path));
+    }
+
+    // A folder swapped for a junction could be pointed at another file after the check.
+    void stagedInstallerRefusesAJunction()
+    {
+        QTemporaryDir directory;
+        const QByteArray bytes("installer bytes");
+        const auto manifest = manifestFor(QStringLiteral("1.2.0"), bytes);
+        const QDir root(directory.path());
+        QVERIFY(root.mkpath(QStringLiteral("base/plain")));
+        QVERIFY(root.mkpath(QStringLiteral("elsewhere")));
+        for (const auto* folder : {"base/plain/", "elsewhere/"}) {
+            QFile file(root.filePath(QString::fromLatin1(folder) + manifest.installer));
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            file.write(bytes);
+        }
+        const auto junction = [&root](const QString& link, const QString& target) {
+            return QProcess::execute(QStringLiteral("cmd"),
+                                     {QStringLiteral("/c"),
+                                      QStringLiteral("mklink"),
+                                      QStringLiteral("/J"),
+                                      QDir::toNativeSeparators(root.filePath(link)),
+                                      QDir::toNativeSeparators(root.filePath(target))});
+        };
+        QCOMPARE(junction(QStringLiteral("base/swapped"), QStringLiteral("elsewhere")), 0);
+        const auto base = root.filePath(QStringLiteral("base"));
+        QString error;
+        QVERIFY2(StagedInstaller::adopt(base, QStringLiteral("plain"), manifest, error), qPrintable(error));
+        QVERIFY(!StagedInstaller::adopt(base, QStringLiteral("swapped"), manifest, error));
+        QVERIFY(!error.isEmpty());
+
+        // A base that is itself a junction works, and the path to launch no longer goes through it.
+        QCOMPARE(junction(QStringLiteral("linkedBase"), QStringLiteral("base")), 0);
+        const auto staged =
+            StagedInstaller::adopt(root.filePath(QStringLiteral("linkedBase")), QStringLiteral("plain"), manifest, error);
+        QVERIFY2(staged, qPrintable(error));
+        QVERIFY(!staged->path().contains(QStringLiteral("linkedBase")));
+        QVERIFY(staged->path().endsWith(QStringLiteral("base/plain/") + manifest.installer, Qt::CaseInsensitive));
+        // Remove the junctions themselves so the temporary directory never follows them.
+        QVERIFY(QDir().rmdir(root.filePath(QStringLiteral("base/swapped"))));
+        QVERIFY(QDir().rmdir(root.filePath(QStringLiteral("linkedBase"))));
     }
 
     // The loader must be able to run the file while the guard handle is open.
