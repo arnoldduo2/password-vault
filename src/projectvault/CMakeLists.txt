@@ -32,6 +32,7 @@ add_library(vaultwerk_ui STATIC
     SignInPolicy.cpp
     Toast.cpp
     UpdateCore.cpp
+    UpdateDialog.cpp
     UpdateFetcher.cpp
     UpdateInstaller.cpp
     UpdateService.cpp

@@ -22,6 +22,8 @@
 #include "SettingsPage.h"
 #include "Sidebar.h"
 #include "Toast.h"
+#include "UpdateDialog.h"
+#include "UpdateService.h"
 #include "VaultFonts.h"
 #include "VaultIcons.h"
 #include "gui/osutils/ScreenLockListener.h"
@@ -364,6 +366,7 @@ ProjectVaultWidget::ProjectVaultWidget(const QString& catalogPath, const QString
                                  ? uiSettings.value(QStringLiteral("darkMode")).toBool()
                                  : systemDark;
     applyTheme(initialDark, false);
+    setUpdateService(std::make_unique<UpdateService>(defaultUpdateOptions(QCoreApplication::applicationVersion())));
     m_password->setFocus();
     qApp->installEventFilter(this);
     if (QApplication::platformName() == QStringLiteral("windows")) {
@@ -392,6 +395,87 @@ ProjectVaultWidget::ProjectVaultWidget(const QString& catalogPath, const QString
         }
         m_list->focusSearch();
     });
+}
+
+ProjectVaultWidget::~ProjectVaultWidget() = default;
+
+void ProjectVaultWidget::setUpdateService(std::unique_ptr<UpdateService> updates)
+{
+    m_updates = std::move(updates);
+    connect(m_updates.get(), &UpdateService::stateChanged, this, &ProjectVaultWidget::refreshUpdates);
+    connect(m_updates.get(), &UpdateService::checkFinished, this, [this] {
+        if (const auto& release = m_updates->available()) {
+            m_toast->showMessage(tr("Vaultwerk %1 is available.").arg(release->manifest.version));
+        }
+    });
+    refreshUpdates();
+}
+
+void ProjectVaultWidget::startUpdates()
+{
+    m_updates->start();
+}
+
+std::unique_ptr<StagedInstaller> ProjectVaultWidget::takePendingInstaller()
+{
+    return std::move(m_pendingInstaller);
+}
+
+void ProjectVaultWidget::refreshUpdates()
+{
+    const auto& release = m_updates->available();
+    const auto current = m_updates->currentVersion();
+    QString status;
+    if (!m_updates->enabled()) {
+        status = tr("Updates are off: this build has no release key. New versions are on "
+                    "github.com/arnoldduo2/password-vault/releases.");
+    } else if (m_updates->busy()) {
+        status = tr("Working...");
+    } else if (!m_updates->lastError().isEmpty()) {
+        status = m_updates->lastError();
+    } else if (release) {
+        status = tr("Vaultwerk %1 is available. You have %2.").arg(release->manifest.version, current);
+    } else if (m_updates->upToDate()) {
+        status = tr("You have the latest version (%1).").arg(current);
+    } else {
+        status = tr("You have version %1.").arg(current);
+    }
+    const bool available = m_updates->enabled() && release.has_value();
+    m_settingsPage->setUpdates(
+        m_updates->enabled(), m_updates->busy(), m_updates->automaticChecks(), available, status);
+    m_unlockUpdate->setVisible(available);
+    if (available) {
+        m_unlockUpdate->setText(tr("Update to %1").arg(release->manifest.version));
+    }
+}
+
+void ProjectVaultWidget::showUpdate()
+{
+    if (!m_updates->available()) {
+        return;
+    }
+    auto* dialog = new UpdateDialog(*m_updates, this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    connect(dialog, &UpdateDialog::readyToInstall, this, &ProjectVaultWidget::installUpdate);
+    prepareDialog(*dialog, 520, 640);
+    dialog->open();
+}
+
+void ProjectVaultWidget::installUpdate()
+{
+    // A backup that is being written or uploaded finishes first.
+    if (m_runningBackup) {
+        QTimer::singleShot(500, this, &ProjectVaultWidget::installUpdate);
+        return;
+    }
+    if (auto installer = m_updates->takeInstaller()) {
+        m_pendingInstaller = std::move(installer);
+    }
+    if (!m_pendingInstaller) {
+        return;
+    }
+    lock();
+    close();
 }
 
 void ProjectVaultWidget::applyTheme(bool dark, bool persist)
@@ -599,6 +683,12 @@ QWidget* ProjectVaultWidget::createUnlockPage()
     auto* help = new QLabel(tr("Stored only on this PC"));
     help->setObjectName(QStringLiteral("unlockHelp"));
     topRow->addWidget(help);
+    // Here too, so that an update can be installed even when the vault cannot be opened.
+    m_unlockUpdate = new QPushButton();
+    m_unlockUpdate->setObjectName(QStringLiteral("unlockUpdate"));
+    m_unlockUpdate->hide();
+    connect(m_unlockUpdate, &QPushButton::clicked, this, &ProjectVaultWidget::showUpdate);
+    topRow->addWidget(m_unlockUpdate);
     m_unlockThemeToggle = new QPushButton(tr("Dark mode"));
     m_unlockThemeToggle->setObjectName(QStringLiteral("themeToggle"));
     m_unlockThemeToggle->setAccessibleName(tr("Toggle light or dark theme"));
@@ -2044,6 +2134,13 @@ QWidget* ProjectVaultWidget::createWorkspace()
     connect(m_settingsPage, &SettingsPage::themeToggleRequested, this, &ProjectVaultWidget::toggleTheme);
     connect(m_settingsPage, &SettingsPage::importRequested, this, &ProjectVaultWidget::importPasswords);
     connect(m_settingsPage, &SettingsPage::helloToggleRequested, this, &ProjectVaultWidget::toggleHello);
+    connect(m_settingsPage, &SettingsPage::updateCheckRequested, this, [this] {
+        m_updates->checkNow();
+    });
+    connect(m_settingsPage, &SettingsPage::automaticUpdatesToggled, this, [this](bool on) {
+        m_updates->setAutomaticChecks(on);
+    });
+    connect(m_settingsPage, &SettingsPage::updateViewRequested, this, &ProjectVaultWidget::showUpdate);
 
     connect(m_sidebar, &Sidebar::selected, this, [this](const NavSelection& selection) { navigate(selection); });
     connect(m_overviewPage, &OverviewPage::navigate, this, [this](const NavSelection& selection) { navigate(selection); });
@@ -3410,7 +3507,8 @@ void ProjectVaultWidget::lock()
     m_pages->setCurrentIndex(0);
     maskSecret();
     for (auto* dialog : findChildren<QDialog*>()) {
-        if (dialog->isVisible()) {
+        // The update dialog shows no vault data, and a download should survive the idle lock.
+        if (dialog->isVisible() && dialog->objectName() != QStringLiteral("updateDialog")) {
             dialog->reject();
         }
     }

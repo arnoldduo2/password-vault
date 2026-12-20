@@ -15,6 +15,8 @@
 #include "projectvault/PayloadStore.h"
 #include "projectvault/ProjectVaultWidget.h"
 #include "projectvault/RecordDialog.h"
+#include "projectvault/UpdateService.h"
+#include "projectvault/UpdateSigning.h"
 #include "projectvault/VaultFonts.h"
 #include "core/Totp.h"
 #include "crypto/Crypto.h"
@@ -50,6 +52,7 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QTemporaryDir>
+#include <QThread>
 #include <QTimer>
 
 #include <QSet>
@@ -66,6 +69,10 @@ namespace ProjectVault
 class ProjectVaultWidgetTestAccess
 {
 public:
+    static void setUpdates(ProjectVaultWidget& widget, std::unique_ptr<UpdateService> updates)
+    {
+        widget.setUpdateService(std::move(updates));
+    }
     // Every test that reaches a Windows Hello action uses a fake; the widget then never talks to Windows.
     static FakeHello* useFakeHello(ProjectVaultWidget& widget)
     {
@@ -3016,6 +3023,90 @@ void saveScreenshots()
     }
 }
 
+// A found update is offered on the unlock page; installing it downloads, verifies, locks and closes.
+void testUpdateInstall()
+{
+    namespace Update = ProjectVault::Update;
+    const QByteArray passphrase("test-only passphrase");
+    QString error;
+    const auto key = Update::generateSigningKey(passphrase, error);
+    if (!key) {
+        qFatal("No test key: %s", qPrintable(error));
+    }
+    const QByteArray installer("not a real installer");
+    const auto version = QStringLiteral("1.2.0");
+    const auto manifest = Update::buildManifest({version,
+                                                 Update::installerName(version),
+                                                 installer.size(),
+                                                 QCryptographicHash::hash(installer, QCryptographicHash::Sha256),
+                                                 QStringLiteral("<b>notes stay plain</b>")});
+    const auto signature = Update::signWithKey(key->encryptedPem, passphrase, manifest, error);
+    if (!signature) {
+        qFatal("Could not sign: %s", qPrintable(error));
+    }
+
+    QTemporaryDir directory;
+    ProjectVault::UpdateService::Options options;
+    options.publicKey = key->publicKey;
+    options.currentVersion = QStringLiteral("1.1.0");
+    options.settingsFile = directory.filePath(QStringLiteral("updates.ini"));
+    options.downloadDirectory = directory.filePath(QStringLiteral("downloads"));
+    options.fetch = [=, signatureBytes = signature->signature](std::shared_ptr<const std::atomic_bool>) {
+        return Update::Fetch([=](const QUrl& url, qint64) {
+            Update::Response response;
+            response.status = 200;
+            if (url.host() == QStringLiteral("api.github.com")) {
+                response.body = R"([{"tag_name":"vaultwerk-v1.2.0"}])";
+            } else if (url.path().endsWith(Update::ManifestName)) {
+                response.body = manifest;
+            } else if (url.path().endsWith(Update::SignatureName)) {
+                response.body = signatureBytes;
+            } else {
+                response.body = installer;
+            }
+            return response;
+        });
+    };
+
+    ProjectVault::ProjectVaultWidget window(directory.filePath(QStringLiteral("catalog.kdbx")));
+    ProjectVault::ProjectVaultWidgetTestAccess::setUpdates(window,
+                                                           std::make_unique<ProjectVault::UpdateService>(options));
+    window.show();
+    auto* offer = window.findChild<QPushButton*>(QStringLiteral("unlockUpdate"));
+    if (!offer || offer->isVisible()) {
+        qFatal("An update was offered before any check");
+    }
+    window.startUpdates();
+    const auto waitFor = [](const std::function<bool()>& done, const char* what) {
+        for (int i = 0; i < 500 && !done(); ++i) {
+            QCoreApplication::processEvents();
+            QThread::msleep(10);
+        }
+        if (!done()) {
+            qFatal("Timed out waiting for %s", what);
+        }
+    };
+    waitFor([&] { return offer->isVisible(); }, "the update offer");
+    offer->click();
+    auto* dialog = window.findChild<QDialog*>(QStringLiteral("updateDialog"));
+    if (!dialog || !dialog->isVisible()) {
+        qFatal("The offer did not open the update dialog");
+    }
+    if (dialog->findChild<QPlainTextEdit*>(QStringLiteral("updateNotes"))->toPlainText()
+        != QStringLiteral("<b>notes stay plain</b>")) {
+        qFatal("Release notes were not shown as plain text");
+    }
+    if (window.takePendingInstaller()) {
+        qFatal("Something was downloaded without a click");
+    }
+    button(*dialog, QStringLiteral("Download and install"))->click();
+    waitFor([&] { return !window.isVisible(); }, "the application to close");
+    const auto staged = window.takePendingInstaller();
+    if (!staged || !QFileInfo::exists(staged->path())) {
+        qFatal("No verified installer was left for main() to start");
+    }
+}
+
 int main(int argc, char** argv)
 {
     QApplication application(argc, argv);
@@ -3023,6 +3114,7 @@ int main(int argc, char** argv)
         qFatal("Cryptography initialization failed");
     }
     testBundledFonts();
+    testUpdateInstall();
     testUnlockPage();
     testEmptyStateGeometry();
     testLinkedRecoveryCodes();

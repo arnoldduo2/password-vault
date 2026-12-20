@@ -245,7 +245,7 @@ target_include_directories(testprojectvaultaccess PRIVATE ../src/projectvault)
 
 if(WIN32)
     add_unit_test(NAME testprojectvaultcatalogui
-            SOURCES projectvault/TestCatalogWindow.cpp
+            SOURCES projectvault/TestCatalogWindow.cpp ../src/projectvault/UpdateSigning.cpp
             LIBS vaultwerk_ui)
     set_property(TEST testprojectvaultcatalogui APPEND PROPERTY ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     add_unit_test(NAME testprojectvaultclipboard

@@ -87,6 +87,24 @@ SettingsPage::SettingsPage(QWidget* parent)
     m_theme = addButton(appearance, tr("Switch to dark mode"));
     connect(m_theme, &QPushButton::clicked, this, &SettingsPage::themeToggleRequested);
 
+    auto* updates = addSection(tr("Updates"),
+                               tr("Checking asks GitHub which version is newest. Nothing is downloaded or installed "
+                                  "until you choose it, and only updates signed by Vaultwerk are accepted."));
+    m_updateStatus = plainLabel({}, QStringLiteral("muted"));
+    m_updateStatus->setObjectName(QStringLiteral("updateStatusLabel"));
+    updates->addWidget(m_updateStatus);
+    m_updateAutomatic = new QCheckBox(tr("Check automatically at start, at most once a day"));
+    m_updateAutomatic->setObjectName(QStringLiteral("updatesAutomatic"));
+    updates->addWidget(m_updateAutomatic);
+    connect(m_updateAutomatic, &QCheckBox::clicked, this, &SettingsPage::automaticUpdatesToggled);
+    m_updateCheck = addButton(updates, tr("Check for updates"));
+    m_updateCheck->setObjectName(QStringLiteral("updatesCheck"));
+    connect(m_updateCheck, &QPushButton::clicked, this, &SettingsPage::updateCheckRequested);
+    m_updateView = addButton(updates, tr("View update"));
+    m_updateView->setObjectName(QStringLiteral("updatesView"));
+    m_updateView->hide();
+    connect(m_updateView, &QPushButton::clicked, this, &SettingsPage::updateViewRequested);
+
     setVaultOpen(false);
 }
 
@@ -217,6 +235,15 @@ void SettingsPage::setHello(bool vaultOpen, bool enabled, const QString& unavail
                                                        "or the recovery key.")
                            : unavailable.isEmpty() ? tr("Off.")
                                                    : unavailable);
+}
+
+void SettingsPage::setUpdates(bool enabled, bool busy, bool automatic, bool available, const QString& status)
+{
+    m_updateStatus->setText(status);
+    m_updateAutomatic->setChecked(enabled && automatic);
+    m_updateAutomatic->setEnabled(enabled);
+    m_updateCheck->setEnabled(enabled && !busy);
+    m_updateView->setVisible(available);
 }
 
 void SettingsPage::setDarkMode(bool dark)

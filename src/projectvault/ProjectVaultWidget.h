@@ -43,6 +43,8 @@ class InspectorPane;
 class ItemListPane;
 class OverviewPage;
 class SettingsPage;
+class StagedInstaller;
+class UpdateService;
 class Toast;
 class Sidebar;
 
@@ -52,12 +54,24 @@ class ProjectVaultWidget final : public QMainWindow
 {
 public:
     explicit ProjectVaultWidget(const QString& catalogPath, const QString& storageRoot = {});
+    ~ProjectVaultWidget() override;
+
+    // Called once by main(), never by the constructor: it may ask GitHub for the newest version.
+    void startUpdates();
+    // A downloaded, verified installer the user asked for. main() starts it after the window is gone.
+    std::unique_ptr<StagedInstaller> takePendingInstaller();
 
 private:
     friend class ProjectVaultWidgetTestAccess; // tests replace m_publishOverride; production never sets it
     void closeEvent(QCloseEvent* event) override;
     void changeEvent(QEvent* event) override;
     bool eventFilter(QObject* object, QEvent* event) override;
+
+    void setUpdateService(std::unique_ptr<UpdateService> updates);
+    void refreshUpdates();
+    void showUpdate();
+    // Locks the vault and closes the application so that the setup can replace it.
+    void installUpdate();
 
     QVector<CatalogRecord> sampleRecords() const;
     QWidget* createUnlockPage();
@@ -223,6 +237,9 @@ private:
     bool m_createCatalog = false;
     bool m_runningBackup = false;
     bool m_darkMode = false;
+    std::unique_ptr<UpdateService> m_updates;
+    std::unique_ptr<StagedInstaller> m_pendingInstaller;
+    QPushButton* m_unlockUpdate = nullptr;
     QStackedWidget* m_pages = nullptr;
     QStackedWidget* m_views = nullptr;
     QWidget* m_unlockCard = nullptr;

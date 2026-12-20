@@ -4,6 +4,7 @@
 
 #include "ProjectVaultWidget.h"
 #include "BackupService.h"
+#include "UpdateInstaller.h"
 #include "VaultFonts.h"
 #include "core/Bootstrap.h"
 #include "crypto/Crypto.h"
@@ -17,6 +18,8 @@
 #include <QLockFile>
 #include <QStandardPaths>
 
+#include <memory>
+
 int main(int argc, char* argv[])
 {
     // Harden the process before any window or plugin exists: restrict the process DACL so other
@@ -29,7 +32,7 @@ int main(int argc, char* argv[])
     Bootstrap::setupSearchPaths();
     QApplication app(argc, argv);
     QApplication::setApplicationName(QStringLiteral("Vaultwerk"));
-    QApplication::setApplicationVersion(QStringLiteral("1.0.0"));
+    QApplication::setApplicationVersion(QStringLiteral(VAULTWERK_VERSION));
     QApplication::setStyle(QStringLiteral("Fusion"));
     // Bundled fonts register before any stylesheet applies; without them the UI stays on Segoe UI.
     const bool hasGeist = ProjectVault::loadBundledFonts().contains(QStringLiteral("Geist"));
@@ -65,7 +68,20 @@ int main(int argc, char* argv[])
     if (catalogPath.isEmpty()) {
         QMessageBox::warning(nullptr, QObject::tr("Vaultwerk"), error);
     }
-    ProjectVault::ProjectVaultWidget window(catalogPath, directory);
-    window.show();
-    return app.exec();
+    std::unique_ptr<ProjectVault::StagedInstaller> installer;
+    int result = 0;
+    {
+        ProjectVault::ProjectVaultWidget window(catalogPath, directory);
+        window.show();
+        window.startUpdates();
+        result = app.exec();
+        installer = window.takePendingInstaller();
+    }
+    // The vault is closed and its lock released before the setup touches the program files.
+    instance.unlock();
+    if (installer && !installer->launch(error)) {
+        QMessageBox::warning(nullptr, QObject::tr("Vaultwerk"), error);
+        return 1;
+    }
+    return result;
 }
