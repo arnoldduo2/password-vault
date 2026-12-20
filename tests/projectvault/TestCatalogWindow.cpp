@@ -1320,6 +1320,54 @@ void testRecordDialog()
         if (ProjectVault::readImportFile(large.fileName(), false, false).kind != Kind::Refused) {
             qFatal("A file over 16 MiB was not refused");
         }
+        // Characters the editor would change or lose keep the file byte-exact.
+        for (const auto* bytes : {"\xEF\xBB\xBF{}", "a\xC2\xA0""b", "a\xE2\x80\xA8""b", "a\xE2\x80\xA9""b"}) {
+            if (ProjectVault::readImportFile(write(QStringLiteral("exact.txt"), bytes), false, false).kind != Kind::File) {
+                qFatal("A file the editor would change was imported as text");
+            }
+        }
+    }
+
+    // Editing keeps a developer secret's username and link; only a type change drops them.
+    {
+        const auto edit = [&projects, &apps](const ProjectVault::CatalogRecord& existing, const QString& newType) {
+            QTimer::singleShot(0, [&newType] {
+                auto* dialog = recordDialog();
+                if (!newType.isEmpty()) {
+                    field<QComboBox>(dialog, "recordType")->setCurrentText(newType);
+                }
+                saveDialog(dialog);
+            });
+            const auto draft = ProjectVault::editRecord(nullptr, &existing, NavSelection{}, projects, apps);
+            if (!draft) {
+                qFatal("The edit was not saved");
+            }
+            return draft->record;
+        };
+        ProjectVault::CatalogRecord secret;
+        secret.id = QUuid::createUuid();
+        secret.name = QStringLiteral("Synthetic service key");
+        secret.type = QStringLiteral("API key");
+        secret.username = QStringLiteral("service@example.test");
+        secret.linkedId = QUuid::createUuid();
+        secret.projects = projects;
+        auto saved = edit(secret, {});
+        if (saved.username != secret.username || saved.linkedId != secret.linkedId) {
+            qFatal("Editing a developer secret cleared its username or link");
+        }
+        saved = edit(secret, QStringLiteral("OAuth token"));
+        if (saved.username != secret.username || !saved.linkedId.isNull()) {
+            qFatal("A type change kept the link or cleared the username");
+        }
+        secret.type = QStringLiteral("Recovery codes");
+        saved = edit(secret, {});
+        if (saved.username != secret.username || saved.linkedId != secret.linkedId) {
+            qFatal("Editing recovery codes cleared their username or link");
+        }
+        saved = edit(secret, QStringLiteral("API key"));
+        if (!saved.username.isEmpty() || !saved.linkedId.isNull()) {
+            qFatal("Former recovery codes kept their username or link");
+        }
     }
 
     // Tier: Standard by default; a new production SSH key, encryption key or recovery codes item starts as
@@ -2394,19 +2442,31 @@ void testImport()
     if (QFile::exists(source)) {
         qFatal("The exported file was not deleted after confirmation");
     }
-    // The same file again holds only a duplicate, so there is nothing to import.
-    {
+    // The same content again: nothing is imported, and a file with skipped entries is not offered for deletion.
+    const auto writeSource = [&source](const QByteArray& rows) {
         QFile file(source);
-        if (!file.open(QIODevice::WriteOnly)
-            || file.write("name,url,username,password\nShop,https://shop.example.test/,ada@example.test,x\n") < 0) {
+        if (!file.open(QIODevice::WriteOnly) || file.write("name,url,username,password\n" + rows) < 0) {
             qFatal("Could not write the import fixture");
         }
-    }
+    };
+    writeSource("Shop,https://shop.example.test/,ada@example.test,made-up-value\n");
     button(window, QStringLiteral("Settings"))->click();
     QApplication::processEvents();
-    run(password, QStringLiteral("Logins: 0."));
-    if (Access::records(window).size() != 1) {
-        qFatal("A duplicate was imported");
+    run(password, QStringLiteral("Logins: 1."));
+    if (Access::records(window).size() != 1 || !QFile::exists(source)) {
+        qFatal("A duplicate was imported, or its file was deleted");
+    }
+    // Another password for the same login is not a duplicate. The empty row was dropped, so the file stays.
+    writeSource("Shop,https://shop.example.test/,ada@example.test,a-newer-value\nEmpty row,,,\n");
+    button(window, QStringLiteral("Settings"))->click();
+    QApplication::processEvents();
+    run(password, QStringLiteral("Logins: 1."));
+    if (Access::records(window).size() != 2
+        || Access::sharedValue(window, Access::records(window).last(), password) != QStringLiteral("a-newer-value")) {
+        qFatal("A changed password was skipped as a duplicate");
+    }
+    if (!QFile::exists(source)) {
+        qFatal("A file with dropped rows was deleted");
     }
 }
 

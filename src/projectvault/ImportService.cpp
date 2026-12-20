@@ -7,9 +7,12 @@
 #include "keys/CompositeKey.h"
 
 #include <QCoreApplication>
+#include <QCryptographicHash>
+#include <QHash>
 #include <QScopeGuard>
 #include <QUrl>
 
+#include <algorithm>
 #include <utility>
 
 namespace ProjectVault
@@ -28,40 +31,178 @@ QString message(const char* text)
     return QCoreApplication::translate("Import", text);
 }
 
-QString duplicateKey(bool note, const QString& name, const QString& url, const QString& username)
+// The site a login belongs to; empty when it has no web address.
+QString siteOf(const QString& url)
 {
-    if (note) {
-        return QStringLiteral("note\n") + name.left(MaxName).toCaseFolded();
-    }
     auto site = QUrl(url).host().toCaseFolded();
     if (site.startsWith(QStringLiteral("www."))) {
         site.remove(0, 4);
     }
-    if (site.isEmpty()) {
-        site = name.left(MaxName).toCaseFolded();
+    return site;
+}
+
+// Nothing is cut silently: what the record cannot hold goes to the notes...
+QString fullNotes(const ImportItem& item)
+{
+    auto notes = item.notes;
+    if (item.username.size() > MaxUsername) {
+        notes.prepend(message("Full username: %1").arg(item.username) + QLatin1Char('\n'));
     }
-    return QStringLiteral("login\n") + site + QLatin1Char('\n') + username.left(MaxUsername).toCaseFolded();
+    if (item.name.size() > MaxName) {
+        notes.prepend(message("Full name: %1").arg(item.name) + QLatin1Char('\n'));
+    }
+    return notes;
+}
+
+// ...and notes too long for the record go to a secure note of their own.
+QString notesTitle(const ImportItem& item)
+{
+    return message("%1 notes").arg(item.name.left(MaxName - 6));
+}
+
+QString recordNotes(const ImportItem& item)
+{
+    const auto notes = fullNotes(item);
+    return notes.size() > MaxNotes ? message("The full notes are in the secure note \"%1\".").arg(notesTitle(item))
+                                   : notes;
+}
+
+QString hiddenTitle(const ImportItem& item)
+{
+    return message("%1 hidden fields").arg(item.name.left(MaxName - 14));
+}
+
+bool samePlace(const ImportItem& item, const CatalogRecord& record)
+{
+    if (item.secureNote) {
+        return record.type == SecureNote && !record.isAccount && record.name == item.name.left(MaxName);
+    }
+    const auto site = siteOf(item.url);
+    return record.isAccount && siteOf(record.consoleUrl) == site
+           && record.username.toCaseFolded() == item.username.left(MaxUsername).toCaseFolded()
+           && (!site.isEmpty() || record.name == item.name.left(MaxName));
+}
+
+// A digest, so that no further copies of the secrets are held.
+QByteArray contentKey(const ImportItem& item)
+{
+    const auto site = item.secureNote ? QString() : siteOf(item.url);
+    const QString parts[] = {item.secureNote ? QStringLiteral("note") : QStringLiteral("login"),
+                             site,
+                             item.username.toCaseFolded(),
+                             // The name only ever keeps entries apart.
+                             site.isEmpty() ? item.name : QString(),
+                             item.password,
+                             item.totp,
+                             item.secret,
+                             item.notes};
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    for (const auto& part : parts) {
+        auto bytes = part.toUtf8();
+        hash.addData(QByteArray::number(bytes.size()) + ':');
+        hash.addData(bytes);
+        bytes.fill(0);
+    }
+    return hash.result();
 }
 } // namespace
 
-QSet<int> importDuplicates(const QVector<ImportItem>& items, const QVector<CatalogRecord>& records)
+QSet<int> importDuplicates(const QVector<ImportItem>& items)
 {
-    QSet<QString> seen;
-    for (const auto& record : records) {
-        if (record.isAccount) {
-            seen.insert(duplicateKey(false, record.name, record.consoleUrl, record.username));
-        } else if (record.type == SecureNote) {
-            seen.insert(duplicateKey(true, record.name, {}, {}));
-        }
-    }
+    QSet<QByteArray> seen;
     QSet<int> duplicates;
     for (int i = 0; i < items.size(); ++i) {
-        const auto& item = items.at(i);
-        const auto key = duplicateKey(item.secureNote, item.name, item.url, item.username);
+        const auto key = contentKey(items.at(i));
         if (seen.contains(key)) {
             duplicates.insert(i);
         } else {
             seen.insert(key);
+        }
+    }
+    return duplicates;
+}
+
+QSet<int> importPossibleDuplicates(const QVector<ImportItem>& items, const QVector<CatalogRecord>& records)
+{
+    QSet<int> duplicates;
+    for (int i = 0; i < items.size(); ++i) {
+        const auto& item = items.at(i);
+        if (std::any_of(records.cbegin(), records.cend(),
+                        [&item](const CatalogRecord& record) { return samePlace(item, record); })) {
+            duplicates.insert(i);
+        }
+    }
+    return duplicates;
+}
+
+std::optional<QSet<int>> importSavedDuplicates(const CatalogStore& store,
+                                               const QDir& payloadDirectory,
+                                               const QSharedPointer<const CompositeKey>& key,
+                                               const QVector<ImportItem>& items)
+{
+    if (!key || !store.usesKey(*key)) {
+        return std::nullopt;
+    }
+    // Copies: reading the shared vault runs a nested event loop, in which the app can lock and clear the store.
+    const auto records = store.records();
+    const auto vault = store.sharedVault();
+    QHash<QUuid, QString> values;
+    const auto wipeValues = qScopeGuard([&values] {
+        for (auto& value : values) {
+            value.fill(QChar());
+        }
+    });
+    if (!vault.generation.isNull()) {
+        auto read = readSharedPasswords(payloadDirectory, vault, key);
+        if (!read) {
+            return std::nullopt;
+        }
+        values = std::move(*read);
+    }
+    // Only a value that can be read here counts: anything else is imported rather than assumed to be the same.
+    const auto holds = [&values](const CatalogRecord& record, const QString& value) {
+        if (!record.hasPayload) {
+            return value.isEmpty();
+        }
+        const auto found = values.constFind(payloadForRecord(record).entryId);
+        return record.payloadShared && found != values.constEnd() && *found == value;
+    };
+    const auto saved = [&records, &holds](const auto& matches, const QString& value) {
+        return std::any_of(records.cbegin(), records.cend(), [&](const CatalogRecord& record) {
+            return matches(record) && holds(record, value);
+        });
+    };
+    const auto savedNote = [&saved](const QString& name, const QString& text) {
+        return saved([&name](const CatalogRecord& record) {
+            return record.type == SecureNote && !record.isAccount && record.name == name.left(MaxName);
+        }, text);
+    };
+
+    QSet<int> duplicates;
+    for (int i = 0; i < items.size(); ++i) {
+        const auto& item = items.at(i);
+        if (item.secureNote) {
+            if (savedNote(item.name, item.secret)) {
+                duplicates.insert(i);
+            }
+            continue;
+        }
+        const auto notes = recordNotes(item);
+        const auto full = fullNotes(item);
+        if ((full.size() > MaxNotes && !savedNote(notesTitle(item), full))
+            || (!item.secret.isEmpty() && !savedNote(hiddenTitle(item), item.secret))) {
+            continue;
+        }
+        for (const auto& login : records) {
+            if (!samePlace(item, login) || login.notes != notes || !holds(login, item.password)) {
+                continue;
+            }
+            if (item.totp.isEmpty() || saved([&login](const CatalogRecord& record) {
+                    return record.linkedId == login.id && record.type == QStringLiteral("OTP seed");
+                }, item.totp)) {
+                duplicates.insert(i);
+                break;
+            }
         }
     }
     return duplicates;
@@ -131,20 +272,11 @@ bool commitImport(CatalogStore& store,
         login.isAccount = true;
         login.consoleUrl = item.url;
         login.username = item.username.left(MaxUsername);
-        auto notes = item.notes;
-        // Nothing is cut silently: what the record cannot hold goes to the notes, or to a secure note.
-        if (item.username.size() > MaxUsername) {
-            notes.prepend(message("Full username: %1").arg(item.username) + QLatin1Char('\n'));
-        }
-        if (item.name.size() > MaxName) {
-            notes.prepend(message("Full name: %1").arg(item.name) + QLatin1Char('\n'));
-        }
+        const auto notes = fullNotes(item);
         if (notes.size() > MaxNotes) {
-            const auto title = message("%1 notes").arg(item.name.left(MaxName - 6));
-            addNote(title, notes);
-            notes = message("The full notes are in the secure note \"%1\".").arg(title);
+            addNote(notesTitle(item), notes);
         }
-        login.notes = notes;
+        login.notes = recordNotes(item);
         const auto accountId = add(login, item.password);
         if (!item.totp.isEmpty()) {
             CatalogRecord seed;
@@ -155,7 +287,7 @@ bool commitImport(CatalogStore& store,
             add(seed, item.totp);
         }
         if (!item.secret.isEmpty()) {
-            addNote(message("%1 hidden fields").arg(item.name.left(MaxName - 14)), item.secret);
+            addNote(hiddenTitle(item), item.secret);
         }
     }
     if (records.isEmpty()) {

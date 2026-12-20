@@ -25,8 +25,13 @@ public:
     ~ImportDialog() override;
 
     void loadFile(const QString& path);
-    // The items to save (duplicates left out unless asked for). The caller wipes them.
+    // The items to save (repeats within the file left out unless asked for). The caller wipes them.
     QVector<ImportItem> takeItems();
+    bool includeDuplicates() const;
+    // What takeItems left out as repeats, and what the file held that cannot be imported.
+    int repeated() const;
+    int unsupported() const;
+    int dropped() const;
     const QString& sourcePath() const;
     // SHA-256 of the bytes that were read, so only that very file is ever offered for deletion.
     const QByteArray& sourceDigest() const;
@@ -43,6 +48,7 @@ private:
     QByteArray m_digest;
     QString m_path;
     ImportResult m_result;
+    int m_repeated = 0;
     QComboBox* m_source = nullptr;
     QLabel* m_file = nullptr;
     QWidget* m_mapping = nullptr;

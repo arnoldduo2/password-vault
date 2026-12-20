@@ -55,6 +55,7 @@ void testBrowserCsv()
         "#hash,example.test/path,#dana,#pw,\r\n"
         "Empty row,,,,\r\n");
     require(result.error.isEmpty() && result.items.size() == 4, "browser rows");
+    require(result.dropped == 1, "a row with nothing to save is counted");
     const auto& first = result.items[0];
     require(first.name == s("Example") && first.url == s("https://example.test/login"), "query and fragment dropped");
     require(first.username == s("ada@example.test") && first.password == s("pa,ss \"one\""), "quoted values");
@@ -199,16 +200,46 @@ ImportItem login(const char* name, const char* url, const char* username, const 
 
 void testDuplicates()
 {
+    // Within one file only an exact repeat is left out: any difference in content is another entry.
+    auto base = login("Forge", "https://forge.example.test", "bob", "2");
+    auto otherSeed = base;
+    otherSeed.totp = s("JBSWY3DPEHPK3PXP");
+    auto otherSecret = base;
+    otherSecret.secret = s("pin: 1");
+    auto otherNotes = base;
+    otherNotes.notes = s("spare");
+    const QVector<ImportItem> items{base,
+                                    login("Forge", "https://www.forge.example.test/x", "Bob", "2"),
+                                    login("Forge", "https://forge.example.test", "bob", "3"),
+                                    otherSeed,
+                                    otherSecret,
+                                    otherNotes,
+                                    login("Forge", "https://else.example.test", "bob", "2")};
+    require(importDuplicates(items) == QSet<int>({1}), "only identical entries repeat");
+
+    // Without a site the name keeps entries apart, and a shared fallback name never joins different ones.
+    ImportItem note;
+    note.name = s("Imported item");
+    note.secureNote = true;
+    note.secret = s("first");
+    auto otherNote = note;
+    otherNote.secret = s("second");
+    require(importDuplicates({note,
+                              otherNote,
+                              note,
+                              login("Imported item", "", "", "a"),
+                              login("Imported item", "", "", "b"),
+                              login("Home", "", "u", "p"),
+                              login("Office", "", "u", "p")})
+                == QSet<int>({2}),
+            "no dedupe by name alone");
+
     CatalogRecord saved;
     saved.name = s("Forge");
     saved.isAccount = true;
     saved.consoleUrl = s("https://forge.example.test/in");
-    saved.username = s("Ada");
-    const QVector<ImportItem> items{login("Other", "https://www.forge.example.test/x", "ada", "1"),
-                                    login("Forge", "https://forge.example.test", "bob", "2"),
-                                    login("Forge", "https://forge.example.test", "bob", "3"),
-                                    login("Forge", "https://else.example.test", "ada", "4")};
-    require(importDuplicates(items, {saved}) == QSet<int>({0, 2}), "duplicates by site and username");
+    saved.username = s("Bob");
+    require(importPossibleDuplicates(items, {saved}) == QSet<int>({0, 1, 2, 3, 4, 5}), "same site and username");
 }
 
 QSharedPointer<CompositeKey> keyFor(const QString& password)
@@ -221,6 +252,51 @@ QSharedPointer<CompositeKey> keyFor(const QString& password)
 QStringList payloadFiles(const CatalogStore& store)
 {
     return store.payloadDirectory().entryList(QDir::Files, QDir::Name);
+}
+
+// Against the vault, an item is a duplicate only when everything it carries is already stored.
+void testSavedDuplicates()
+{
+    QTemporaryDir directory;
+    require(directory.isValid(), "temporary directory");
+    const auto password = s("made-up master password");
+    const auto key = keyFor(password);
+    CatalogStore store(directory.filePath(s("catalog.kdbx")));
+    QString error;
+    require(store.open(password, true, error), "create");
+
+    auto forge = login("Forge", "https://forge.example.test", "ada", "pw-forge");
+    forge.totp = s("JBSWY3DPEHPK3PXP");
+    forge.secret = s("pin: 0042");
+    forge.notes = QString(5000, QLatin1Char('n'));
+    ImportItem note;
+    note.name = s("Door");
+    note.secureNote = true;
+    note.secret = s("the code is 1234");
+    const auto empty = login("Empty password", "", "bob", "");
+    const QVector<ImportItem> saved{forge, note, empty};
+    require(importSavedDuplicates(store, store.payloadDirectory(), key, saved) == QSet<int>(), "empty vault");
+    require(commitImport(store, store.payloadDirectory(), key, saved, error), "import");
+    require(importSavedDuplicates(store, store.payloadDirectory(), key, saved) == QSet<int>({0, 1, 2}),
+            "the same file again");
+
+    auto changedPassword = forge;
+    changedPassword.password = s("pw-new");
+    auto changedSeed = forge;
+    changedSeed.totp = s("GEZDGNBVGY3TQOJQ");
+    auto changedSecret = forge;
+    changedSecret.secret = s("pin: 9999");
+    auto changedNotes = forge;
+    changedNotes.notes[4999] = QLatin1Char('m');
+    auto changedNote = note;
+    changedNote.secret = s("the code is 9999");
+    require(importSavedDuplicates(store,
+                                  store.payloadDirectory(),
+                                  key,
+                                  {changedPassword, changedSeed, changedSecret, changedNotes, changedNote})
+                == QSet<int>(),
+            "different content is not a duplicate");
+    require(!importSavedDuplicates(store, store.payloadDirectory(), keyFor(s("other")), saved), "wrong key");
 }
 
 void testBatchSave()
@@ -331,6 +407,7 @@ int main(int argc, char** argv)
     testBitwardenJson();
     testOtherCsv();
     testDuplicates();
+    testSavedDuplicates();
     testBatchSave();
     return 0;
 }

@@ -57,6 +57,8 @@ struct ImportResult
     QVector<ImportItem> items;
     // Entries of a kind Vaultwerk cannot hold yet (cards, identities).
     int unsupported = 0;
+    // Entries with nothing to save.
+    int dropped = 0;
     QString error;
 };
 

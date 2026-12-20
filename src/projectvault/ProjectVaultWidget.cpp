@@ -2556,25 +2556,66 @@ void ProjectVaultWidget::importPasswords()
                              [this, &title](const QString& text) { QMessageBox::warning(this, title, text); })) {
         return;
     }
-    QString error;
-    if (!commitImport(*m_store, m_payloadDirectory, key, items, error)) {
-        QMessageBox::warning(this, title, tr("%1 Nothing was imported.").arg(error));
-        return;
+    int skipped = dialog.repeated();
+    if (!dialog.includeDuplicates()) {
+        const auto saved = importSavedDuplicates(*m_store, m_payloadDirectory, key, items);
+        if (!m_store->isOpen()) {
+            return;
+        }
+        if (!saved) {
+            QMessageBox::warning(this, title, tr("Could not read the shared vault. Nothing was imported."));
+            return;
+        }
+        for (int i = items.size() - 1; i >= 0; --i) {
+            if (saved->contains(i)) {
+                QVector<ImportItem> known{items.takeAt(i)};
+                wipeImport(known);
+            }
+        }
+        skipped += saved->size();
     }
-    const auto summary = summarizeImport(items);
-    m_records = m_store->records();
-    clearReuse();
-    refreshSidebar();
-    navigate(m_selection);
-    m_toast->showMessage(tr("Imported. Logins: %1. Secure notes: %2. 2FA seeds: %3.")
-                             .arg(summary.logins)
-                             .arg(summary.notes)
-                             .arg(summary.seeds));
-    offerToDeleteImportFile(dialog.sourcePath(), dialog.sourceDigest());
+    if (items.isEmpty()) {
+        m_toast->showMessage(tr("Nothing new to import."));
+    } else {
+        QString error;
+        if (!commitImport(*m_store, m_payloadDirectory, key, items, error)) {
+            QMessageBox::warning(this, title, tr("%1 Nothing was imported.").arg(error));
+            return;
+        }
+        const auto summary = summarizeImport(items);
+        m_records = m_store->records();
+        clearReuse();
+        refreshSidebar();
+        navigate(m_selection);
+        m_toast->showMessage(tr("Imported. Logins: %1. Secure notes: %2. 2FA seeds: %3.")
+                                 .arg(summary.logins)
+                                 .arg(summary.notes)
+                                 .arg(summary.seeds));
+    }
+    offerToDeleteImportFile(dialog.sourcePath(), dialog.sourceDigest(), skipped, dialog.unsupported(),
+                            dialog.dropped());
 }
 
-void ProjectVaultWidget::offerToDeleteImportFile(const QString& path, const QByteArray& digest)
+void ProjectVaultWidget::offerToDeleteImportFile(const QString& path,
+                                                 const QByteArray& digest,
+                                                 int skipped,
+                                                 int unsupported,
+                                                 int dropped)
 {
+    if (skipped > 0 || unsupported > 0 || dropped > 0) {
+        QMessageBox box(QMessageBox::Information, tr("Exported file kept"),
+                        tr("%1 was not offered for deletion, because not everything in it was imported.\n"
+                           "Already saved or repeated: %2. Not supported: %3. Empty rows: %4.\n"
+                           "It still holds your passwords in plain text: delete it yourself once you no longer need it.")
+                            .arg(QFileInfo(path).fileName())
+                            .arg(skipped)
+                            .arg(unsupported)
+                            .arg(dropped),
+                        QMessageBox::Ok, this);
+        box.setTextFormat(Qt::PlainText);
+        box.exec();
+        return;
+    }
     const auto title = tr("Delete the exported file?");
     QMessageBox box(QMessageBox::Warning, title,
                     tr("%1 still holds your passwords in plain text. Deleting it here is permanent. Other copies, "

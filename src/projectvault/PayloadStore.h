@@ -9,6 +9,7 @@
 
 #include <QSharedPointer>
 #include <QByteArray>
+#include <QHash>
 #include <QString>
 #include <QUuid>
 #include <QVector>
@@ -69,6 +70,11 @@ bool verifySharedEntry(const QDir& directory,
                        const SharedVaultReference& vault,
                        const QUuid& entryId,
                        const QSharedPointer<const CompositeKey>& key);
+// The text of every text entry, with one read of the shared vault; nullopt when it cannot be read. The caller wipes
+// the values.
+[[nodiscard]] std::optional<QHash<QUuid, QString>> readSharedPasswords(const QDir& directory,
+                                                                       const SharedVaultReference& vault,
+                                                                       const QSharedPointer<const CompositeKey>& key);
 [[nodiscard]] std::optional<QString> readSharedPassword(const QDir& directory,
                                                         const SharedVaultReference& vault,
                                                         const QUuid& entryId,

@@ -198,14 +198,15 @@ void ImportDialog::parse()
 
 void ImportDialog::preview()
 {
-    const auto duplicates = importDuplicates(m_result.items, m_records);
+    const auto repeats = importDuplicates(m_result.items);
     const bool all = m_duplicates->isChecked();
     QVector<ImportItem> chosen;
     for (int i = 0; i < m_result.items.size(); ++i) {
-        if (all || !duplicates.contains(i)) {
+        if (all || !repeats.contains(i)) {
             chosen.append(m_result.items.at(i));
         }
     }
+    const auto saved = importPossibleDuplicates(chosen, m_records).size();
     QString text = m_result.error;
     if (text.isEmpty() && !m_path.isEmpty()) {
         const auto summary = summarizeImport(chosen);
@@ -213,34 +214,66 @@ void ImportDialog::preview()
                    .arg(summary.logins)
                    .arg(summary.notes)
                    .arg(summary.seeds);
-        if (!duplicates.isEmpty()) {
+        if (!repeats.isEmpty()) {
             text += QLatin1Char('\n')
-                    + (all ? tr("Duplicates included: %1.") : tr("Duplicates skipped: %1.")).arg(duplicates.size());
+                    + (all ? tr("Repeated in the file, included: %1.") : tr("Repeated in the file, skipped: %1."))
+                          .arg(repeats.size());
+        }
+        if (saved > 0) {
+            text += QLatin1Char('\n')
+                    + (all ? tr("May already be saved, imported again: %1.")
+                           : tr("May already be saved: %1. Identical ones are skipped once you enter the catalog "
+                                "password; changed ones are imported."))
+                          .arg(saved);
         }
         if (m_result.unsupported > 0) {
             text += QLatin1Char('\n')
                     + tr("Not supported yet (cards, identities), left out: %1.").arg(m_result.unsupported);
         }
+        if (m_result.dropped > 0) {
+            text += QLatin1Char('\n') + tr("Rows with nothing to save, left out: %1.").arg(m_result.dropped);
+        }
     }
     m_preview->setText(text);
-    m_duplicates->setVisible(!duplicates.isEmpty());
+    m_duplicates->setVisible(!repeats.isEmpty() || saved > 0);
     m_import->setEnabled(m_result.error.isEmpty() && !chosen.isEmpty());
 }
 
 QVector<ImportItem> ImportDialog::takeItems()
 {
-    const auto duplicates = m_duplicates->isChecked() ? QSet<int>() : importDuplicates(m_result.items, m_records);
+    const auto repeats = includeDuplicates() ? QSet<int>() : importDuplicates(m_result.items);
     QVector<ImportItem> items;
     for (int i = 0; i < m_result.items.size(); ++i) {
-        if (!duplicates.contains(i)) {
+        if (!repeats.contains(i)) {
             items.append(m_result.items.at(i));
         }
     }
+    m_repeated = repeats.size();
     // The returned items share the text, so only this list and the file bytes are released here.
     m_result.items.clear();
     m_data.fill('\0');
     m_data.clear();
     return items;
+}
+
+bool ImportDialog::includeDuplicates() const
+{
+    return m_duplicates->isChecked();
+}
+
+int ImportDialog::repeated() const
+{
+    return m_repeated;
+}
+
+int ImportDialog::unsupported() const
+{
+    return m_result.unsupported;
+}
+
+int ImportDialog::dropped() const
+{
+    return m_result.dropped;
 }
 
 const QString& ImportDialog::sourcePath() const

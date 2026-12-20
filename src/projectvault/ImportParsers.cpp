@@ -165,6 +165,7 @@ void addItem(ImportResult& result, ImportItem item, const QStringList& links, bo
         item.secret = body;
         item.notes.clear();
     } else if (!signIn && !linked && !text) {
+        ++result.dropped;
         return;
     }
     if (item.name.isEmpty()) {

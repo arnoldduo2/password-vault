@@ -858,10 +858,16 @@ RecordDraft RecordDialog::takeDraft()
         record.projects = m_projects;
         record.apps = m_apps;
         record.rotationDays = m_rotation->value();
-        record.username = record.type == RecoveryCodes ? m_username->text().trimmed() : QString();
-        if (!m_codesFor.isNull()) {
+        // Only recovery codes show the username; other secrets keep whatever they already had.
+        if (record.type == RecoveryCodes) {
+            record.username = m_username->text().trimmed();
+        } else if (m_existing && m_existing->type == RecoveryCodes) {
+            record.username.clear();
+        }
+        // A link belongs to the type it was made with.
+        if (!m_codesFor.isNull() && record.type == RecoveryCodes) {
             record.linkedId = m_codesFor;
-        } else if (record.type != RecoveryCodes && record.type != QStringLiteral("OTP seed")) {
+        } else if (!m_existing || record.type != m_existing->type) {
             record.linkedId = {};
         }
         if (!record.hasPayload) {
@@ -912,8 +918,11 @@ ImportedFile readImportFile(const QString& path, bool recordHoldsFile, bool reco
     }
     if (textFile(info) && !recordHoldsFile) {
         auto bytes = input.read(MaxValueBytes + 1);
-        // CR or NUL would not survive the text editor (CRLF becomes LF): keep such files byte-exact as files.
-        const bool exactBytes = bytes.contains('\r') || bytes.contains('\0');
+        // The text editor changes CR, NUL, no-break spaces and Unicode line or paragraph separators, and the decoder
+        // drops a byte order mark: keep such files byte-exact as files.
+        const bool exactBytes = bytes.contains('\r') || bytes.contains('\0') || bytes.contains("\xEF\xBB\xBF")
+                                || bytes.contains("\xC2\xA0") || bytes.contains("\xE2\x80\xA8")
+                                || bytes.contains("\xE2\x80\xA9");
         QStringDecoder decoder(QStringDecoder::Utf8);
         QString text = exactBytes ? QString() : QString(decoder.decode(bytes));
         const bool readable = !exactBytes && !decoder.hasError() && bytes.size() <= MaxValueBytes && input.atEnd();

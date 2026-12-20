@@ -388,6 +388,23 @@ bool verifySharedEntry(const QDir& directory,
     return sharedEntry(db, directory, vault, entryId, key) != nullptr;
 }
 
+std::optional<QHash<QUuid, QString>> readSharedPasswords(const QDir& directory,
+                                                         const SharedVaultReference& vault,
+                                                         const QSharedPointer<const CompositeKey>& key)
+{
+    Database db;
+    if (!loadShared(db, directory, vault, key)) {
+        return std::nullopt;
+    }
+    QHash<QUuid, QString> values;
+    for (const auto* entry : db.rootGroup()->entries()) {
+        if (!entry->attachments()->hasKey(AttachmentName)) {
+            values.insert(entry->uuid(), entry->password());
+        }
+    }
+    return values;
+}
+
 std::optional<QString> readSharedPassword(const QDir& directory,
                                           const SharedVaultReference& vault,
                                           const QUuid& entryId,
