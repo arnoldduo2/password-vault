@@ -135,7 +135,7 @@ private:
     void configureAuthenticator();
     bool approveAuthenticator(const CatalogRecord& record, SecretAction action);
     // The Authenticator step for any one-shot request: stillCurrent() must hold after the prompt; report() shows errors.
-    // `acceptRecovery` lets a recovery code or the recovery key stand in for the six-digit code.
+    // `acceptRecovery` lets the Authenticator recovery code stand in for the six-digit code.
     bool approveSecondFactor(const std::string& requestId,
                              SecretAction action,
                              const std::function<bool()>& stillCurrent,
@@ -150,6 +150,10 @@ private:
     // What the grid asks for on this row in the unlocked vault.
     QSet<Factor> factorsFor(GatedAction action) const;
     bool authenticatorEnrolled() const;
+    // What changing the protection itself asks for: every ticked factor, and Windows Hello while it is on.
+    QSet<Factor> changeFactors() const;
+    // Publishes to the protected clipboard with the usual expiry.
+    bool copyProtected(const QString& value);
     bool verifyHello(const std::function<bool()>& stillCurrent, const std::function<void(const QString&)>& report);
     // The authenticator step of unlocking; `problem` says why it failed.
     bool verifyUnlockCode(QString& problem);

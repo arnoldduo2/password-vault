@@ -1157,13 +1157,15 @@ void ProjectVaultWidget::configureAuthenticator()
     }
     auto* seedLabel = label(seed, QStringLiteral("mono"));
     seedLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    // Not selectable: a selection would reach the ordinary clipboard. The button below copies it protected.
     auto* recoveryLabel = label(recoveryCode, QStringLiteral("mono"));
-    recoveryLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
     form->addRow(tr("Setup key"), seedLabel);
     form->addRow(tr("Recovery code"), recoveryLabel);
+    auto* copyCodeBtn = new QPushButton(tr("Copy recovery code"));
+    form->addRow(QString(), copyCodeBtn);
 
-    // The recovery code stays on this device: write it down from the dialog or save it to a file
-    // you keep offline. It is never handed to another application (such as an email client).
+    // The recovery code stays on this device: write it down from the dialog, copy it through the protected
+    // clipboard or save it to a file you keep offline. It is never sent to another application by us.
     auto* saveLocalBtn = new QPushButton(tr("Save recovery code to file..."));
     form->addRow(QString(), saveLocalBtn);
 
@@ -1172,6 +1174,10 @@ void ProjectVaultWidget::configureAuthenticator()
                                QStringLiteral("muted"));
     form->addRow(deliveryHint);
 
+    connect(copyCodeBtn, &QPushButton::clicked, &dialog, [this, &recoveryCode, deliveryHint] {
+        deliveryHint->setText(copyProtected(recoveryCode) ? tr("Copied - clears in 20 s.")
+                                                          : tr("Could not copy the recovery code."));
+    });
     connect(saveLocalBtn, &QPushButton::clicked, &dialog, [&dialog, &recoveryCode, deliveryHint] {
         const auto dest = QFileDialog::getSaveFileName(&dialog,
                                                        tr("Save Authenticator recovery code"),
@@ -1285,7 +1291,7 @@ bool ProjectVaultWidget::approveSecondFactor(const std::string& requestId,
     bool accepted = false;
     auto code = promptText(this,
                            tr("Authenticator approval"),
-                           acceptRecovery ? tr("Current six-digit code, or a recovery code")
+                           acceptRecovery ? tr("Current six-digit code, or the Authenticator recovery code")
                                           : tr("Current six-digit code"),
                            QLineEdit::Password,
                            {},
@@ -1300,8 +1306,8 @@ bool ProjectVaultWidget::approveSecondFactor(const std::string& requestId,
     QString error;
     bool approved = false;
     if (acceptRecovery && code.size() != 6) {
-        approved = Authenticator::matchesRecoveryCode(*m_store, code) || m_store->matchesSecret(parseRecoveryKey(code));
-        error = tr("That recovery code does not match.");
+        approved = Authenticator::matchesRecoveryCode(*m_store, code);
+        error = tr("That Authenticator recovery code does not match.");
     } else {
         approved = Authenticator::approve(*m_store, code, QDateTime::currentSecsSinceEpoch(), error);
     }
@@ -1441,10 +1447,16 @@ void ProjectVaultWidget::restoreBackup()
 
 void ProjectVaultWidget::restoreBackupFrom(const QString& source)
 {
-    // Replacing an unlocked vault needs its catalog password. With no catalog open (fresh install
-    // or locked vault) restore stays available, guarded by the backup's own passwords.
-    if (m_store->isOpen() && !confirmCatalogPassword(this, tr("Restore from file"))) {
-        return;
+    // Replacing an unlocked vault needs its catalog password and the same factors as changing its protection.
+    // With no catalog open (fresh install or locked vault) restore stays available, guarded by the backup's own
+    // passwords.
+    if (m_store->isOpen()) {
+        const auto title = tr("Restore from file");
+        if (!confirmCatalogPassword(this, title)
+            || !requireFactors(changeFactors(), SecretAction::Edit, "restore", [this] { return m_store->isOpen(); },
+                               [this, &title](const QString& text) { QMessageBox::warning(this, title, text); })) {
+            return;
+        }
     }
     bool accepted = false;
     auto recovery = promptText(this, tr("Unlock backup"), tr("Backup recovery password"),
@@ -1685,6 +1697,16 @@ bool ProjectVaultWidget::requireFactors(const QSet<Factor>& factors,
     return m_store->isOpen() && stillCurrent();
 }
 
+QSet<Factor> ProjectVaultWidget::changeFactors() const
+{
+    auto factors = strictestFactors(m_store->signInPolicy(), authenticatorEnrolled());
+    // Hello on Unlock is not stored in the policy: it is part of the key.
+    if (m_store->isProtected()) {
+        factors.insert(Factor::Hello);
+    }
+    return factors;
+}
+
 bool ProjectVaultWidget::verifyHello(const std::function<bool()>& stillCurrent,
                                      const std::function<void(const QString&)>& report)
 {
@@ -1714,7 +1736,7 @@ bool ProjectVaultWidget::verifyUnlockCode(QString& problem)
     bool accepted = false;
     auto code = promptText(this,
                            tr("Authenticator approval"),
-                           tr("Current six-digit code, or a recovery code"),
+                           tr("Current six-digit code, or the Authenticator recovery code"),
                            QLineEdit::Password,
                            {},
                            &accepted,
@@ -1727,7 +1749,7 @@ bool ProjectVaultWidget::verifyUnlockCode(QString& problem)
     if (code.size() == 6 && !m_store->authenticator().value(QStringLiteral("recoveryRequired")).toBool()) {
         return Authenticator::approve(*m_store, code, QDateTime::currentSecsSinceEpoch(), problem);
     }
-    if (Authenticator::matchesRecoveryCode(*m_store, code) || m_store->matchesSecret(parseRecoveryKey(code))) {
+    if (Authenticator::matchesRecoveryCode(*m_store, code)) {
         return true;
     }
     problem = tr("That code does not match.");
@@ -1754,7 +1776,7 @@ void ProjectVaultWidget::saveRequirements(const QJsonObject& policy)
         const auto report = [this, &title](const QString& text) { QMessageBox::warning(this, title, text); };
         // Changing the rules takes the strictest set that is ticked now.
         if (!password.isEmpty()
-            && requireFactors(strictestFactors(m_store->signInPolicy(), authenticatorEnrolled()), SecretAction::Edit,
+            && requireFactors(changeFactors(), SecretAction::Edit,
                               "requirements", [this] { return m_store->isOpen(); }, report)) {
             QString error;
             if (m_store->saveSignInPolicy(policy, error)) {
@@ -1796,7 +1818,7 @@ void ProjectVaultWidget::enableHello()
     auto password = askCatalogPassword(this, title);
     const ScopedWipe wipePassword(password);
     if (password.isEmpty()
-        || !requireFactors(strictestFactors(m_store->signInPolicy(), authenticatorEnrolled()), SecretAction::Edit,
+        || !requireFactors(changeFactors(), SecretAction::Edit,
                            "hello", [this] { return m_store->isOpen(); },
                            [this, &title](const QString& text) { QMessageBox::warning(this, title, text); })) {
         return;
@@ -1838,7 +1860,7 @@ void ProjectVaultWidget::disableHello()
     auto password = askCatalogPassword(this, title);
     const ScopedWipe wipePassword(password);
     if (password.isEmpty()
-        || !requireFactors(strictestFactors(m_store->signInPolicy(), authenticatorEnrolled()), SecretAction::Edit,
+        || !requireFactors(changeFactors(), SecretAction::Edit,
                            "hello", [this] { return m_store->isOpen(); },
                            [this, &title](const QString& text) { QMessageBox::warning(this, title, text); })) {
         return;
@@ -1846,11 +1868,7 @@ void ProjectVaultWidget::disableHello()
     QString error;
     // Its ticks go first, so turning it on again starts from a clean grid.
     const auto policy = withoutFactor(m_store->signInPolicy(), Factor::Hello);
-    if (policy != m_store->signInPolicy() && !m_store->saveSignInPolicy(policy, error)) {
-        QMessageBox::warning(this, title, error);
-        return;
-    }
-    if (!m_store->setProtection(password, {}, {}, error)) {
+    if (!m_store->setProtection(password, {}, {}, error, &policy)) {
         QMessageBox::warning(this, title, error);
         return;
     }
@@ -1869,8 +1887,16 @@ bool ProjectVaultWidget::confirmRecoveryKey(const QByteArray& secret)
     auto* shown = label(formatRecoveryKey(secret), QStringLiteral("mono"));
     shown->setObjectName(QStringLiteral("recoveryKey"));
     shown->setProperty("mono", true);
-    shown->setTextInteractionFlags(Qt::TextSelectableByMouse);
     layout->addWidget(shown);
+    auto* copy = new QPushButton(tr("Copy recovery key"));
+    layout->addWidget(copy, 0, Qt::AlignLeft);
+    auto* copied = label({}, QStringLiteral("muted"));
+    layout->addWidget(copied);
+    connect(copy, &QPushButton::clicked, &dialog, [this, &secret, copied] {
+        auto text = formatRecoveryKey(secret);
+        copied->setText(copyProtected(text) ? tr("Copied - clears in 20 s.") : tr("Could not copy the recovery key."));
+        text.fill(QChar());
+    });
     layout->addWidget(label(tr("Backups and older copies made before now still open with the master key alone. "
                                "Vaultwerk 1.0.0 cannot open the vault after this. Items with their own password "
                                "keep it."),
@@ -2581,6 +2607,20 @@ bool ProjectVaultWidget::publishSecret(const QString& text)
     return m_publishOverride ? m_publishOverride(text) : m_clipboard.publish(winId(), text);
 }
 
+bool ProjectVaultWidget::copyProtected(const QString& value)
+{
+#ifdef VAULTWERK_ENABLE_PROTECTED_CLIPBOARD
+    if ((!m_publishOverride && QApplication::platformName() != QStringLiteral("windows")) || !publishSecret(value)) {
+        return false;
+    }
+    m_clipExpiry->start(20000);
+    return true;
+#else
+    Q_UNUSED(value)
+    return false;
+#endif
+}
+
 // A freshly generated throwaway value, not a stored secret: no approval, same protected clipboard and 20 s expiry.
 void ProjectVaultWidget::copyGenerated(const QString& value)
 {
@@ -2588,10 +2628,7 @@ void ProjectVaultWidget::copyGenerated(const QString& value)
     if (!m_publishOverride && QApplication::platformName() != QStringLiteral("windows")) {
         return;
     }
-    const auto copied = publishSecret(value);
-    if (copied) {
-        m_clipExpiry->start(20000);
-    }
+    const auto copied = copyProtected(value);
     m_generatorPage->setStatus(copied ? tr("Copied - clears in 20 s or when you leave this page") : tr("Could not copy the generated value."));
 #else
     Q_UNUSED(value)

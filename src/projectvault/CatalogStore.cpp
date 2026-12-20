@@ -633,7 +633,8 @@ bool CatalogStore::changePassword(const QString& password, QString& error)
 bool CatalogStore::setProtection(const QString& password,
                                  const QByteArray& secret,
                                  const QByteArray& blob,
-                                 QString& error)
+                                 QString& error,
+                                 const QJsonObject* policy)
 {
     if (!isOpen() || !usesKey(*keyFor(password))) {
         error = message("Enter the current catalog password.");
@@ -643,7 +644,17 @@ bool CatalogStore::setProtection(const QString& password,
         error = message("The second factor could not be set up.");
         return false;
     }
-    return rekey(password, secret, blob, error);
+    const auto previous = m_signInPolicy;
+    if (policy) {
+        m_signInPolicy = *policy;
+    }
+    if (rekey(password, secret, blob, error)) {
+        return true;
+    }
+    if (isOpen()) {
+        m_signInPolicy = previous;
+    }
+    return false;
 }
 
 bool CatalogStore::rekey(const QString& password, const QByteArray& secret, const QByteArray& blob, QString& error)
@@ -655,19 +666,31 @@ bool CatalogStore::rekey(const QString& password, const QByteArray& secret, cons
     if (!m_shared.generation.isNull()) {
         // Shared vault first, as a new generation; the old generation stays until the catalog commits. That
         // commit is one atomic file replacement, so an interrupted re-key leaves the old key on both.
-        rekeyed = rekeySharedVault(payloadDirectory(), m_shared, oldKey, newKey);
+        // A copy: reading the vault runs a nested event loop, in which the app can lock and clear the store.
+        const auto shared = m_shared;
+        rekeyed = rekeySharedVault(payloadDirectory(), shared, oldKey, newKey);
         if (!rekeyed) {
             error = message("Could not re-key the shared credential vault. Nothing changed.");
             return false;
         }
+    }
+    if (m_key != oldKey) {
+        if (rekeyed) {
+            discardSharedVault(payloadDirectory(), rekeyed->generation);
+        }
+        error = message("The vault was locked during the change. Nothing changed.");
+        return false;
     }
     m_key = newKey;
     m_protectionBlob = blob;
     if (commit(m_records, rekeyed ? &*rekeyed : nullptr, error)) {
         return true;
     }
-    m_key = oldKey;
-    m_protectionBlob = oldBlob;
+    // A store closed while committing keeps no key.
+    if (m_key == newKey) {
+        m_key = oldKey;
+        m_protectionBlob = oldBlob;
+    }
     return false;
 }
 

@@ -89,8 +89,13 @@ public:
     // The key `password` stands for in this unlocked catalog: with the second factor when it is protected.
     QSharedPointer<CompositeKey> keyFor(const QString& password) const;
     // Turns the second factor on (secret and its blob) or off (both empty) and re-keys the shared vault and the
-    // catalog: all or nothing. `password` must be the current one.
-    bool setProtection(const QString& password, const QByteArray& secret, const QByteArray& blob, QString& error);
+    // catalog: all or nothing. `password` must be the current one. A non-null `policy` replaces the sign-in policy
+    // in that same catalog write.
+    bool setProtection(const QString& password,
+                       const QByteArray& secret,
+                       const QByteArray& blob,
+                       QString& error,
+                       const QJsonObject* policy = nullptr);
     void close();
     // A non-null shared reference publishes a staged shared-vault generation together with the
     // catalog change. The previous generation is removed only after the catalog commit; on failure

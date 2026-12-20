@@ -14,6 +14,7 @@
 
 #include <QCoreApplication>
 #include <QFile>
+#include <QTimer>
 #include <QTemporaryDir>
 
 #include <cstdlib>
@@ -151,10 +152,21 @@ void testEnableUnlockDisable()
     require(sharedValue(store, record, store.keyFor(next)) == Value, "value after change");
     require(store.changePassword(Password, error), "change back");
 
-    require(store.setProtection(Password, {}, {}, error), "disable");
-    require(!store.isProtected() && store.protectionBlob().isEmpty(), "disabled");
+    // Turning it off and dropping its ticks is one catalog write: a failed one keeps both.
+    const auto ticked = withFactor({}, GatedAction::Reveal, Factor::Hello, true);
+    require(store.saveSignInPolicy(ticked, error), "tick");
+    const auto unticked = withoutFactor(ticked, Factor::Hello);
+    const auto bytes = readAll(path);
+    writeAll(path, QByteArrayLiteral("changed elsewhere"));
+    require(!store.setProtection(Password, {}, {}, error, &unticked), "failed disable");
+    require(store.isProtected() && store.signInPolicy() == ticked, "failed disable keeps factor and ticks");
+    writeAll(path, bytes);
+
+    require(store.setProtection(Password, {}, {}, error, &unticked), "disable");
+    require(!store.isProtected() && store.protectionBlob().isEmpty() && store.signInPolicy() == unticked, "disabled");
     store.close();
-    require(store.open(Password, false, error) && sharedValue(store, record, passwordOnly(Password)) == Value,
+    require(store.open(Password, false, error) && store.signInPolicy() == unticked, "ticks saved with the re-key");
+    require(sharedValue(store, record, passwordOnly(Password)) == Value,
             "password alone opens again");
 }
 
@@ -201,6 +213,41 @@ void testInterruptedRekey()
     store.close();
     require(store.open(Password, false, error, secret) && sharedValue(store, record, store.keyFor(Password)) == Value,
             "still protected and readable");
+}
+
+// Reading the shared vault runs a nested event loop, so the app can lock in the middle of a re-key.
+void testLockDuringRekey()
+{
+    QTemporaryDir directory;
+    require(directory.isValid(), "directory");
+    const auto path = directory.filePath(QStringLiteral("catalog.kdbx"));
+    QString error;
+    CatalogStore store(path);
+    require(store.open(Password, true, error), "create");
+    const auto record = sharedRecord(store);
+    const auto bytes = readAll(path);
+    const auto payloads = store.payloadDirectory();
+    const auto generations = [&payloads] { return payloads.entryList({QStringLiteral("standard-*.kdbx")}).size(); };
+
+    bool locked = false;
+    QTimer lockNow;
+    lockNow.setInterval(0);
+    QObject::connect(&lockNow, &QTimer::timeout, [&] {
+        // The new generation is on disk and being verified.
+        if (generations() == 2) {
+            locked = true;
+            lockNow.stop();
+            store.close();
+        }
+    });
+    lockNow.start();
+    require(!store.changePassword(QStringLiteral("dummy-locked-password"), error) && !error.isEmpty(),
+            "re-key refused after a lock");
+    require(locked, "locked during the re-key");
+    require(!store.isOpen(), "a locked store stays locked and holds no key");
+    require(generations() == 1 && readAll(path) == bytes, "nothing changed on disk");
+    require(store.open(Password, false, error) && sharedValue(store, record, passwordOnly(Password)) == Value,
+            "reopens with the old password");
 }
 
 void testBackupRestoreAndImport()
@@ -310,6 +357,7 @@ int main(int argc, char** argv)
     testWrapAndRecoveryKey();
     testEnableUnlockDisable();
     testInterruptedRekey();
+    testLockDuringRekey();
     testBackupRestoreAndImport();
     testSignInPolicy();
     return 0;

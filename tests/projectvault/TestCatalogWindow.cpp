@@ -83,6 +83,10 @@ public:
             qFatal("Test enrollment failed: %s", qPrintable(error));
         }
     }
+    static void restoreFrom(ProjectVaultWidget& widget, const QString& source)
+    {
+        widget.restoreBackupFrom(source);
+    }
     static bool isProtected(const ProjectVaultWidget& widget)
     {
         return widget.m_store->isProtected();
@@ -2437,18 +2441,32 @@ void lockVault(QWidget& window)
 }
 
 // Turns Windows Hello on from Settings and returns the recovery key the dialog showed.
-QString turnOnHello(QWidget& window, const QString& password)
+QString turnOnHello(ProjectVault::ProjectVaultWidget& window, const QString& password)
 {
+    using Access = ProjectVault::ProjectVaultWidgetTestAccess;
     QString recovery;
     button(window, QStringLiteral("Settings"))->click();
-    answerPrompt(password, [&recovery] {
-        whenShown(modal(QStringLiteral("Turn on Windows Hello")), [&recovery](QWidget* dialog) {
+    answerPrompt(password, [&recovery, &window] {
+        whenShown(modal(QStringLiteral("Turn on Windows Hello")), [&recovery, &window](QWidget* dialog) {
             auto* shown = dialog->findChild<QLabel*>(QStringLiteral("recoveryKey"));
             auto* check = dialog->findChild<QLineEdit*>(QStringLiteral("recoveryCheck"));
             if (!shown || !check) {
                 qFatal("The recovery key dialog is incomplete");
             }
             recovery = shown->text();
+            if (shown->textInteractionFlags() & (Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard)) {
+                qFatal("The recovery key can be selected, which copies it to the unprotected clipboard");
+            }
+            QString copied;
+            Access::setPublisher(window, [&copied](const QString& text) {
+                copied = text;
+                return true;
+            });
+            button(*dialog, QStringLiteral("Copy recovery key"))->click();
+            Access::setPublisher(window, {});
+            if (copied != recovery) {
+                qFatal("The recovery key was not copied through the protected clipboard");
+            }
             const auto group = check->property("group").toInt();
             auto* accept = button(*dialog, QStringLiteral("Turn on"));
             check->setText(QStringLiteral("00000000"));
@@ -2560,6 +2578,37 @@ void testWindowsHello()
     if (!findButton(window, QStringLiteral("Lock vault"))) {
         qFatal("The recovery key did not unlock the vault");
     }
+
+    // The master key alone neither turns Hello off nor replaces the vault from a backup.
+    button(window, QStringLiteral("Settings"))->click();
+    // Cancels the recovery key prompt and closes the refusal that follows.
+    const auto refuseRecovery = [] {
+        whenShown(inputPrompt(), [](QWidget* shown) {
+            whenShown(modal(QStringLiteral("Turn off Windows Hello")),
+                      [](QWidget* warning) { static_cast<QDialog*>(warning)->accept(); });
+            static_cast<QDialog*>(shown)->reject();
+        });
+    };
+    answerPrompt(password, refuseRecovery);
+    button(window, QStringLiteral("Turn off Windows Hello"))->click();
+    if (!Access::isProtected(window)) {
+        qFatal("Windows Hello was turned off with the master key alone");
+    }
+    QString asked;
+    answerPrompt(password, [&asked] {
+        whenShown(inputPrompt(), [&asked](QWidget* shown) {
+            asked = shown->windowTitle();
+            if (asked == QStringLiteral("Recovery key")) {
+                whenShown(modal(QStringLiteral("Restore from file")),
+                          [](QWidget* warning) { static_cast<QDialog*>(warning)->accept(); });
+            }
+            static_cast<QDialog*>(shown)->reject();
+        });
+    });
+    Access::restoreFrom(window, directory.filePath(QStringLiteral("other.vwbak")));
+    if (asked != QStringLiteral("Recovery key")) {
+        qFatal("Restoring over an open vault did not ask for Windows Hello, but for: %s", qPrintable(asked));
+    }
     hello->cancel = false;
 
     // Turning it off goes back to the master key alone.
@@ -2656,13 +2705,29 @@ void testSignInRequirements()
         qFatal("Ticking Windows Hello on Unlock did not turn it on");
     }
 
+    // Hello is on, so changing the requirements asks for it even before any app check is ticked.
+    hello->cancel = true;
+    factorBox(window, "reveal", "hello")->setChecked(true);
+    answerPrompt(password, [] {
+        whenShown(inputPrompt(), [](QWidget* shown) {
+            whenShown(modal(QStringLiteral("Sign-in requirements")),
+                      [](QWidget* warning) { static_cast<QDialog*>(warning)->accept(); });
+            static_cast<QDialog*>(shown)->reject();
+        });
+    });
+    button(window, QStringLiteral("Save requirements"))->click();
+    if (factorBox(window, "reveal", "hello")->isChecked()) {
+        qFatal("The requirements changed without Windows Hello or the recovery key");
+    }
+    hello->cancel = false;
+
     factorBox(window, "reveal", "hello")->setChecked(true);
     factorBox(window, "export", "hello")->setChecked(true);
     auto prompts = hello->prompts;
     answerPrompt(password);
     button(window, QStringLiteral("Save requirements"))->click();
-    if (!factorBox(window, "reveal", "hello")->isChecked() || hello->prompts != prompts) {
-        qFatal("Saving the first app check asked for more than was ticked before");
+    if (!factorBox(window, "reveal", "hello")->isChecked() || hello->prompts != prompts + 1) {
+        qFatal("Saving the requirements did not ask for Windows Hello");
     }
 
     const auto showRecordValue = [&window, &password] {
@@ -2740,6 +2805,30 @@ void testSignInRequirements()
     // An enrolled authenticator guards reveal and export by default, and can be asked at unlock too.
     const auto seed = ProjectVault::Authenticator::newSeed();
     const auto code = ProjectVault::Authenticator::newRecoveryCode();
+    bool inspected = false;
+    button(window, QStringLiteral("Settings"))->click();
+    whenShown(modal(QStringLiteral("Set up Authenticator")), [&window, &inspected](QWidget* dialog) {
+        QString copied;
+        Access::setPublisher(window, [&copied](const QString& text) {
+            copied = text;
+            return true;
+        });
+        auto* copy = findButton(*dialog, QStringLiteral("Copy recovery code"));
+        if (copy) {
+            copy->click();
+        }
+        Access::setPublisher(window, {});
+        for (auto* shown : dialog->findChildren<QLabel*>()) {
+            if (!copied.isEmpty() && shown->text() == copied) {
+                inspected = !(shown->textInteractionFlags() & (Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard));
+            }
+        }
+        static_cast<QDialog*>(dialog)->reject();
+    });
+    button(window, QStringLiteral("Authenticator (QR && recovery)"))->click();
+    if (!inspected) {
+        qFatal("The Authenticator recovery code is selectable or has no protected copy");
+    }
     const auto then = QDateTime::currentSecsSinceEpoch() - 60;
     Access::enrollAuthenticator(window, seed, code, currentCode(seed, then), then);
     navEntry(window, QStringLiteral("All items"))->click();
@@ -2770,12 +2859,32 @@ void testSignInRequirements()
     if (!codeAsked || findButton(window, QStringLiteral("Lock vault"))) {
         qFatal("The vault opened without its unlock code");
     }
+    // The Windows Hello recovery key stands in for Hello only, never for the Authenticator.
+    answerPrompt(recovery);
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    button(window, QStringLiteral("Unlock vault"))->click();
+    QApplication::processEvents();
+    if (findButton(window, QStringLiteral("Lock vault"))) {
+        qFatal("The Windows Hello recovery key passed the unlock code");
+    }
     answerPrompt(currentCode(seed, QDateTime::currentSecsSinceEpoch()));
     passwordField(window, QStringLiteral("Master key"))->setText(password);
     button(window, QStringLiteral("Unlock vault"))->click();
     QApplication::processEvents();
     if (!findButton(window, QStringLiteral("Lock vault"))) {
         qFatal("The current code did not open the vault");
+    }
+
+    navEntry(window, QStringLiteral("All items"))->click();
+    credentials(window)->setCurrentRow(0);
+    bool triedRecovery = false;
+    answerPrompt(password, [&recovery, &triedRecovery] {
+        answerPrompt(recovery, [&triedRecovery] { triedRecovery = true; });
+    });
+    button(window, QStringLiteral("Reveal"))->click();
+    QApplication::processEvents();
+    if (!triedRecovery || revealed()) {
+        qFatal("The Windows Hello recovery key passed the Authenticator");
     }
 
     // Turning Hello off asks for the strictest set and drops its ticks.

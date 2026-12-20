@@ -95,8 +95,9 @@ void SettingsPage::addRequirementsSection()
     auto* section = addSection(
         tr("Sign-in requirements"),
         tr("Every ticked factor is required. Windows Hello on Unlock is part of the encryption; everything else is "
-           "checked by the app, so someone with your master key and a modified program could skip it. A recovery key "
-           "or recovery code stands in for a lost factor."));
+           "checked by the app, so someone with your master key and a modified program could skip it. The recovery "
+           "key stands in for Windows Hello, and the Authenticator recovery code for the Authenticator; neither "
+           "stands in for the other."));
     auto* grid = new QGridLayout();
     grid->setHorizontalSpacing(24);
     grid->setVerticalSpacing(8);
