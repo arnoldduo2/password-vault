@@ -122,3 +122,8 @@ Give Vaultwerk a **Settings → Backup & Restore** screen. Back up the complete 
 ## First build session
 
 Execute Task 1 only. The first deliverable is a local Windows build from a pinned upstream release plus a demonstration with a dummy Claude key, ElevenLabs key, VPS sudo password, and SSH key. Prove the specific access boundary before committing to the custom screens.
+
+## Future notes (after 1.1)
+
+- **Spoken secret phrase:** left out of 1.1. Offline Windows (SAPI) dictation did not recognise the owner's test phrase in any attempt. Try an offline Whisper engine in a spike on the owner's voice before building it.
+- **Speaker recognition** (checking the phrase is the owner's voice): wanted later. It needs a speaker model and does not stop recordings or AI voices on its own.
