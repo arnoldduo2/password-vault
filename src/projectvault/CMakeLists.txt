@@ -28,6 +28,10 @@ add_library(vaultwerk_ui STATIC
     SettingsPage.cpp
     SignInPolicy.cpp
     Toast.cpp
+    UpdateCore.cpp
+    UpdateFetcher.cpp
+    UpdateInstaller.cpp
+    UpdateService.cpp
     Sidebar.cpp
     VaultFonts.cpp
     VaultIcons.cpp

@@ -252,6 +252,9 @@ if(WIN32)
             SOURCES projectvault/TestProtectedClipboard.cpp ../src/projectvault/ProtectedClipboard.cpp
             LIBS Qt6::Core User32)
     set_tests_properties(testprojectvaultclipboard PROPERTIES SKIP_RETURN_CODE 77)
+    add_unit_test(NAME testprojectvaultupdate
+            SOURCES projectvault/TestUpdate.cpp ../src/projectvault/UpdateSigning.cpp
+            LIBS vaultwerk_ui Qt6::Test)
     add_executable(testprojectvaultcloud projectvault/TestCloudBackup.cpp)
     target_link_libraries(testprojectvaultcloud PRIVATE vaultwerk_ui Qt6::Network)
     add_unit_test(NAME testprojectvaultcloudtransfer
