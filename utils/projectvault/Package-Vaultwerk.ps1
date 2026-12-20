@@ -8,7 +8,12 @@ param(
     # Folder with the MSVC runtime DLLs (VC\Redist\MSVC\<version>\x64\Microsoft.VC*.CRT), shipped app-local.
     [string]$CrtDirectory,
     # Inno Setup compiler; when given, a setup executable is built next to the ZIP.
-    [string]$InnoCompiler
+    [string]$InnoCompiler,
+    # Release notes (plain text). When given, the setup is signed for the updater: you type the passphrase.
+    [string]$NotesFile,
+    [string]$SigningKey = (Join-Path $env:USERPROFILE 'Vaultwerk-keys\vaultwerk-update.vwkey'),
+    # A setup whose updater is switched off (no public key compiled in) is otherwise refused.
+    [switch]$AllowNoUpdater
 )
 
 $ErrorActionPreference = 'Stop'
@@ -18,6 +23,15 @@ $qt = (Resolve-Path -LiteralPath $QtRoot).Path
 if (!$Version) {
     if ($InnoCompiler) { throw 'A setup executable needs -Version.' }
     $Version = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss') + '-' + (Get-Random -Minimum 1000 -Maximum 9999)
+}
+if ($NotesFile -and !$InnoCompiler) { throw 'Signing needs -InnoCompiler.' }
+if ($InnoCompiler) {
+    # The version and public key the build carries, so that a release can never disagree with its manifest.
+    $info = & (Join-Path $PSScriptRoot 'Invoke-ReleaseTool.ps1') -BuildDirectory $source -QtRoot $qt -ToolArguments 'info'
+    if ("version $Version" -notin $info) { throw "The build is not version $Version. Set VAULTWERK_VERSION and rebuild." }
+    if (!($info -match '^publickey [0-9a-f]{64}$') -and !$AllowNoUpdater) {
+        throw 'No update key is compiled in. Run New-VaultwerkUpdateKey.ps1 and rebuild, or pass -AllowNoUpdater.'
+    }
 }
 $root = New-Item -ItemType Directory -Path $OutputDirectory -Force
 $release = New-Item -ItemType Directory -Path (Join-Path $root.FullName "Vaultwerk-$version")
@@ -96,5 +110,10 @@ if ($InnoCompiler) {
     if ($LASTEXITCODE -ne 0) {
         throw 'The setup compiler failed.'
     }
-    Write-Output (Join-Path $root.FullName "Vaultwerk-$Version-setup.exe")
+    $setup = Join-Path $root.FullName "Vaultwerk-$Version-setup.exe"
+    Write-Output $setup
+    if ($NotesFile) {
+        & (Join-Path $PSScriptRoot 'Sign-VaultwerkRelease.ps1') -BuildDirectory $source -QtRoot $qt `
+            -Installer $setup -NotesFile $NotesFile -OutputDirectory $root.FullName -KeyFile $SigningKey
+    }
 }

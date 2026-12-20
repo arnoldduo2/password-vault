@@ -32,3 +32,6 @@ out/
 # vcpkg
 vcpkg_installed*/
 
+# Vaultwerk update signing keys. They belong outside the repository; this is a second guard.
+*.vwkey
+*vaultwerk-update-key*

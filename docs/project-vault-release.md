@@ -6,6 +6,37 @@ Build the **vaultwerk** target from the repository root with the Windows KeePass
 
 Vaultwerk runs as a standalone Windows executable. KeePassXC and its notices are documented in [the baseline](project-vault-baseline.md).
 
+## Updates and releasing them
+
+Vaultwerk checks the public [GitHub releases](https://github.com/arnoldduo2/password-vault/releases) at start, at most once a day (switch it off under **Settings -> Updates**), or when you press **Check for updates**. Nothing is downloaded or installed without a click. A release is accepted only when its manifest (version, installer name, size, SHA-256, notes) carries an Ed25519 signature from the release key, names a version newer than the running one, and the downloaded installer matches it. Requests are HTTPS to GitHub hosts only, including every redirect. Then the vault locks, the app closes and the setup starts. Vault data is not touched.
+
+The public key is in **src/projectvault/UpdatePublicKey.h** and nowhere else. While it is empty, updates are off and Settings says so. Version 1.0.0 has no updater: its users install 1.1.0 by hand once.
+
+The commands below are run from the repository root in PowerShell, with **$build** the build directory, **$qt** the Qt SDK root and **$iscc** the Inno Setup 6 **ISCC.exe**. If PowerShell refuses to run a script, use **powershell -ExecutionPolicy Bypass -File ...**.
+
+### Once: create the signing key
+
+1. Build the targets **vaultwerk** and **vaultwerk-release**.
+2. Run **.\utils\projectvault\New-VaultwerkUpdateKey.ps1 -BuildDirectory $build -QtRoot $qt** and type a passphrase of at least 12 characters, twice. The encrypted private key is written to **%USERPROFILE%\Vaultwerk-keys\vaultwerk-update.vwkey** (**-KeyFile** changes that; a path inside this repository is refused, and a path inside any other Git repository, such as a home folder kept in Git, gets a warning: add **\*.vwkey** to that repository's ignore list) and the public key into **UpdatePublicKey.h**.
+3. **Back up the key file and the passphrase**, separately, somewhere other than this PC (for example the key file on an encrypted USB drive and the passphrase in your vault and on paper). If either is lost, no installed copy can be updated automatically again: you would have to ship a new key and ask everyone to install it by hand. If the key or passphrase leaks, treat it the same way, and remove the GitHub releases an attacker could have touched.
+4. Commit **UpdatePublicKey.h** and rebuild. Never commit the key file.
+
+### Each release
+
+1. Set **VAULTWERK_VERSION** in **src/projectvault/CMakeLists.txt** (higher than any released one) and build **vaultwerk** and **vaultwerk-release**.
+2. Write the release notes as a plain text file (at most 16 KB).
+3. Package and sign (you are asked for the passphrase):
+
+   **.\utils\projectvault\Package-Vaultwerk.ps1 -BuildDirectory $build -QtRoot $qt -OutputDirectory release-1.1.0 -Version 1.1.0 -CrtDirectory $crt -InnoCompiler $iscc -NotesFile notes.txt**
+
+   This produces the setup, the ZIP, **vaultwerk-update.json** and **vaultwerk-update.json.sig**. To sign an existing setup again, use **Sign-VaultwerkRelease.ps1**.
+4. Publish on **this** repository, never upstream KeePassXC. The tag must be **vaultwerk-v** followed by the same version, and the release must not be a draft or pre-release. Push the commit first, then:
+
+   **gh release create vaultwerk-v1.1.0 --repo arnoldduo2/password-vault --target <commit> --title "Vaultwerk 1.1.0" --notes-file notes.txt release-1.1.0\Vaultwerk-1.1.0-setup.exe release-1.1.0\Vaultwerk-1.1.0-win64.zip release-1.1.0\vaultwerk-update.json release-1.1.0\vaultwerk-update.json.sig**
+5. Check it from an installed older build before telling anyone. The updater is the one part a later release cannot fix if it is broken.
+
+**Pulling a bad release:** installed copies never downgrade, so publish a fixed release with a higher version. Deleting the bad release stops copies that have not updated yet from being offered it.
+
 ## What's new in this release
 
 - **Catalog schema 2.** This build reads schema 1 and schema 2 catalogs and always writes schema 2. The first save upgrades an existing catalog; every record stays listed. Older Vaultwerk builds refuse a schema 2 catalog rather than silently dropping its new fields, so do not open an upgraded vault with an older build. Old backups still restore.

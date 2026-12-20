@@ -42,6 +42,10 @@ Source: "{#ReleaseDir}\third-party\*"; DestDir: "{app}\licenses\third-party"; Fl
 Source: "{#ReleaseDir}\fonts\*"; DestDir: "{app}\licenses\fonts"; Flags: ignoreversion
 Source: "{#ReleaseDir}\docs\*"; DestDir: "{app}\docs"; Flags: ignoreversion
 
+[Run]
+; Offered on the last page, so an update can reopen the app.
+Filename: "{app}\vaultwerk.exe"; Description: "{cm:LaunchProgram,Vaultwerk}"; Flags: nowait postinstall skipifsilent
+
 [Icons]
 Name: "{autoprograms}\Vaultwerk"; Filename: "{app}\vaultwerk.exe"
 Name: "{autodesktop}\Vaultwerk"; Filename: "{app}\vaultwerk.exe"; Tasks: desktopicon
