@@ -10,7 +10,7 @@
 // installed copy: they only accept updates signed by the key they were built with.
 namespace ProjectVault
 {
-inline constexpr char UpdatePublicKeyHex[] = "";
+inline constexpr char UpdatePublicKeyHex[] = "123e7d790a6bfb575197b68c24a0ba7d7581481734902ffc27e953fbd8e151e2";
 } // namespace ProjectVault
 
 #endif
