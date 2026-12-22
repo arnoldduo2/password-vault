@@ -49,11 +49,12 @@ namespace
 constexpr qint64 MaxValueBytes = 16 * 1024 * 1024;
 constexpr int MaxHistory = 20;
 const auto IndependentVault = QStringLiteral("Independent vault");
-QStringList secretTypes()
+
+QStringList typeNames(bool payment)
 {
     QStringList names;
     for (const auto& type : itemTypes()) {
-        if (!type.payment) {
+        if (type.payment == payment) {
             names.append(type.name);
         }
     }
@@ -199,8 +200,22 @@ private:
     void addTag(bool project, const QString& tag);
     void removeTag(bool project, const QString& tag);
     void fillChips(bool project);
+    // One encrypted field of one payment type. A stored field is never read here: blank keeps it, `clear` removes it.
+    struct PaymentRow
+    {
+        QString type;
+        PaymentField field;
+        QWidget* box = nullptr;
+        QLineEdit* input = nullptr;
+        QPushButton* clear = nullptr;
+    };
+    void addPaymentRows();
+    void applyPayment();
+    bool checkPayment();
+    PaymentChange takePayment() const;
     void applyKind();
     bool account() const;
+    bool payment() const;
     void importFile();
     void clearFile();
     void validateLater();
@@ -234,6 +249,14 @@ private:
     QFormLayout* m_form = nullptr;
     QPushButton* m_accountKind = nullptr;
     QPushButton* m_secretKind = nullptr;
+    QPushButton* m_paymentKind = nullptr;
+    QComboBox* m_paymentType = nullptr;
+    QLineEdit* m_expires = nullptr;
+    QLineEdit* m_network = nullptr;
+    QVector<PaymentRow> m_paymentRows;
+    QLabel* m_walletNote = nullptr;
+    // The warnings the user has seen; a second Save with the same ones goes ahead.
+    QStringList m_seenWarnings;
     QLineEdit* m_name = nullptr;
     QLineEdit* m_username = nullptr;
     QLabel* m_urlLabel = nullptr;
@@ -293,7 +316,7 @@ RecordDialog::RecordDialog(QWidget* parent,
     outer->setSpacing(14);
     outer->addWidget(label(windowTitle(), QStringLiteral("dialogTitle")));
 
-    // Account or developer secret: a two-segment control.
+    // Account, developer secret or payment: a three-segment control.
     auto* kinds = new QWidget();
     kinds->setObjectName(QStringLiteral("segmentedControl"));
     auto* kindLayout = new QHBoxLayout(kinds);
@@ -301,8 +324,9 @@ RecordDialog::RecordDialog(QWidget* parent,
     kindLayout->setSpacing(2);
     m_accountKind = new QPushButton(tr("Account"));
     m_secretKind = new QPushButton(tr("Developer secret"));
+    m_paymentKind = new QPushButton(tr("Payment"));
     auto* kindGroup = new QButtonGroup(this);
-    for (auto* segment : {m_accountKind, m_secretKind}) {
+    for (auto* segment : {m_accountKind, m_secretKind, m_paymentKind}) {
         segment->setObjectName(QStringLiteral("segment"));
         segment->setCheckable(true);
         segment->setAccessibleName(segment->text());
@@ -343,12 +367,24 @@ RecordDialog::RecordDialog(QWidget* parent,
     m_type = new QComboBox();
     m_type->setObjectName(QStringLiteral("recordType"));
     m_type->setAccessibleName(tr("Type"));
-    m_type->addItems(secretTypes());
-    if (existing && !existing->isAccount && m_type->findText(existing->type) < 0) {
+    m_type->addItems(typeNames(false));
+    const bool secret = existing && !existing->isAccount && !isPayment(*existing);
+    if (secret && m_type->findText(existing->type) < 0) {
         m_type->addItem(existing->type);
     }
-    m_type->setCurrentText(existing && !existing->isAccount ? existing->type : typeForCategory(context.category));
+    m_type->setCurrentText(secret ? existing->type : typeForCategory(context.category));
     m_form->addRow(tr("&Type"), m_type);
+
+    m_paymentType = new QComboBox();
+    m_paymentType->setObjectName(QStringLiteral("recordPaymentType"));
+    m_paymentType->setAccessibleName(tr("Type"));
+    m_paymentType->addItems(typeNames(true));
+    if (existing && isPayment(*existing)) {
+        m_paymentType->setCurrentText(itemType(existing->type).name);
+        // The stored fields belong to this type.
+        m_paymentType->setEnabled(false);
+    }
+    m_form->addRow(tr("&Type"), m_paymentType);
 
     m_loginBox = new QWidget();
     m_loginBox->setObjectName(QStringLiteral("chipHost"));
@@ -373,8 +409,19 @@ RecordDialog::RecordDialog(QWidget* parent,
     m_service = new QLineEdit(existing ? existing->service : QString());
     m_service->setObjectName(QStringLiteral("recordService"));
     m_service->setMaxLength(100);
-    m_service->setPlaceholderText(tr("Optional, such as Stripe or GitHub"));
     m_form->addRow(tr("&Service"), m_service);
+
+    m_expires = new QLineEdit(existing ? displayExpiry(existing->expires) : QString());
+    m_expires->setObjectName(QStringLiteral("recordExpires"));
+    m_expires->setMaxLength(9);
+    m_expires->setPlaceholderText(tr("Optional: MM/YY"));
+    m_form->addRow(tr("E&xpires"), m_expires);
+    m_network = new QLineEdit(existing ? existing->network : QString());
+    m_network->setObjectName(QStringLiteral("recordNetwork"));
+    m_network->setMaxLength(100);
+    m_network->setPlaceholderText(tr("Optional, such as Bitcoin or Ethereum"));
+    m_form->addRow(tr("Net&work"), m_network);
+    addPaymentRows();
 
     m_environment = new QComboBox();
     m_environment->setObjectName(QStringLiteral("recordEnvironment"));
@@ -439,6 +486,11 @@ RecordDialog::RecordDialog(QWidget* parent,
                           "password, asked for when you save."),
                        QStringLiteral("muted"));
     m_form->addRow(QString(), m_tierNote);
+    m_walletNote = label(tr("Anyone who opens the vault can reach this wallet's recovery phrase and private key, and take "
+                            "the funds for good. An own password for this item, or Windows Hello under Settings, adds "
+                            "protection."),
+                         QStringLiteral("muted"));
+    m_form->addRow(QString(), m_walletNote);
 
     // Value: typed, pasted or imported. One value per record.
     m_valueBox = new QWidget();
@@ -546,7 +598,11 @@ RecordDialog::RecordDialog(QWidget* parent,
         applyKind();
         validateLater();
     });
-    connect(kindGroup, &QButtonGroup::buttonClicked, this, [this] { applyKind(); });
+    connect(kindGroup, &QButtonGroup::buttonClicked, this, [this] {
+        followDefaultTier();
+        applyKind();
+    });
+    connect(m_paymentType, &QComboBox::currentTextChanged, this, [this] { applyKind(); });
     connect(m_tier, &QComboBox::activated, this, [this] { m_tierChosen = true; });
     connect(m_environment, &QComboBox::currentTextChanged, this, [this] { followDefaultTier(); });
     connect(m_type, &QComboBox::currentTextChanged, this, [this] {
@@ -575,16 +631,14 @@ RecordDialog::RecordDialog(QWidget* parent,
     connect(buttons, &QDialogButtonBox::accepted, this, [this] { save(); });
 
     const bool startAsAccount = existing ? existing->isAccount : context.category == Category::Logins;
-    (startAsAccount ? m_accountKind : m_secretKind)->setChecked(true);
+    const bool startAsPayment = existing && isPayment(*existing);
+    (startAsAccount ? m_accountKind : startAsPayment ? m_paymentKind : m_secretKind)->setChecked(true);
     // The kind of an existing record is fixed; only a new item chooses it.
     m_accountKind->setEnabled(!existing);
     m_secretKind->setEnabled(!existing);
+    m_paymentKind->setEnabled(!existing);
     applyKind();
     followDefaultTier();
-
-    // Value rows are absent in sample mode; the "mark rotated" choice only applies to a stored value.
-    m_form->setRowVisible(m_valueBox, !sample);
-    m_form->setRowVisible(m_markRotated, !sample && stored);
 
     const auto* screen = parent ? parent->screen() : QGuiApplication::primaryScreen();
     const auto available = screen ? screen->availableGeometry().size() : QSize(1280, 800);
@@ -827,6 +881,9 @@ void RecordDialog::fillChips(bool project)
 // Standard otherwise.
 int RecordDialog::defaultTier() const
 {
+    if (payment()) {
+        return 0;
+    }
     return isProductionEnvironment(m_environment->currentText()) && itemType(m_type->currentText()).highImpact ? 1 : 0;
 }
 
@@ -842,32 +899,190 @@ bool RecordDialog::account() const
     return m_accountKind->isChecked();
 }
 
+bool RecordDialog::payment() const
+{
+    return m_paymentKind->isChecked();
+}
+
+void RecordDialog::addPaymentRows()
+{
+    // A new item can become any of the types; a stored one has its own.
+    if (m_sample || (m_existing && !isPayment(*m_existing))) {
+        return;
+    }
+    const bool stored = m_existing && m_existing->hasPayload;
+    for (const auto& type : itemTypes()) {
+        if (!type.payment || (m_existing && itemType(m_existing->type).name != type.name)) {
+            continue;
+        }
+        for (const auto& field : paymentFields(type.name)) {
+            const auto name = QObject::tr(field.label);
+            PaymentRow row{type.name, field};
+            row.input = new QLineEdit();
+            row.input->setObjectName(QStringLiteral("paymentInput"));
+            row.input->setProperty("field", field.id);
+            row.input->setAccessibleName(name);
+            connect(row.input, &QLineEdit::textEdited, this, [this] { m_seenWarnings.clear(); });
+            if (field.maskTyping) {
+                row.input->setEchoMode(QLineEdit::Password);
+            }
+            if (field.format == PaymentFormat::Words) {
+                row.input->setPlaceholderText(tr("The words in order, with spaces between them"));
+            }
+            row.box = row.input;
+            if (stored) {
+                row.input->setPlaceholderText(tr("Leave blank to keep"));
+                row.clear = new QPushButton(tr("Clear"));
+                row.clear->setObjectName(QStringLiteral("paymentClear"));
+                row.clear->setProperty("field", field.id);
+                row.clear->setCheckable(true);
+                row.clear->setAccessibleName(tr("Clear %1").arg(name));
+                row.clear->setToolTip(tr("Remove the stored value when you save."));
+                row.box = new QWidget();
+                row.box->setObjectName(QStringLiteral("chipHost"));
+                auto* layout = new QHBoxLayout(row.box);
+                layout->setContentsMargins(0, 0, 0, 0);
+                layout->setSpacing(8);
+                layout->addWidget(row.input, 1);
+                layout->addWidget(row.clear);
+                connect(row.clear, &QPushButton::toggled, this, [this, input = row.input, clear = row.clear](bool on) {
+                    wipeLine(input);
+                    input->setEnabled(!on);
+                    input->setPlaceholderText(on ? tr("Removed when you save") : tr("Leave blank to keep"));
+                    clear->setText(on ? tr("Keep") : tr("Clear"));
+                });
+            }
+            auto* caption = new QLabel(name);
+            caption->setBuddy(row.input);
+            m_form->addRow(caption, row.box);
+            m_paymentRows.append(row);
+        }
+    }
+}
+
+// Shows the rows of the chosen payment type, or none.
+void RecordDialog::applyPayment()
+{
+    const bool shown = payment();
+    const auto type = m_paymentType->currentText();
+    const bool wallet = type == TypeName::OnlineWallet;
+    const bool crypto = type == TypeName::CryptoWallet;
+    m_form->setRowVisible(m_paymentType, shown);
+    m_form->setRowVisible(m_expires, shown && type == TypeName::PaymentCard);
+    m_form->setRowVisible(m_network, shown && crypto);
+    m_form->setRowVisible(m_walletNote, shown && crypto && !m_sample);
+    for (const auto& row : std::as_const(m_paymentRows)) {
+        m_form->setRowVisible(row.box, shown && row.type == type);
+    }
+    if (auto* caption = qobject_cast<QLabel*>(m_form->labelForField(m_service))) {
+        caption->setText(!shown   ? tr("&Service")
+                         : crypto ? tr("Wallet app")
+                         : wallet ? tr("Provider")
+                                  : tr("Bank"));
+    }
+    m_service->setPlaceholderText(!shown   ? tr("Optional, such as Stripe or GitHub")
+                                  : crypto ? tr("Optional, such as Electrum or MetaMask")
+                                  : wallet ? tr("Optional, such as PayPal or M-Pesa")
+                                           : tr("Optional: the bank's name"));
+    m_name->setPlaceholderText(!shown   ? tr("Stripe live key, GitHub login...")
+                               : crypto ? tr("Savings wallet...")
+                               : wallet ? tr("My PayPal...")
+                                        : tr("Everyday card, joint account..."));
+}
+
+PaymentChange RecordDialog::takePayment() const
+{
+    PaymentChange change;
+    for (const auto& row : m_paymentRows) {
+        if (row.type != m_paymentType->currentText()) {
+            continue;
+        }
+        if (row.clear && row.clear->isChecked()) {
+            change.cleared.append(row.field.id);
+        } else if (auto text = row.input->text(); !blank(text)) {
+            change.values.insert(row.field.id, std::move(text));
+        }
+    }
+    return change;
+}
+
+bool RecordDialog::checkPayment()
+{
+    const auto type = m_paymentType->currentText();
+    if (type == TypeName::PaymentCard && !m_expires->text().trimmed().isEmpty() && parseExpiry(m_expires->text()).isEmpty()) {
+        fail(tr("Enter the expiry as month and year, such as 09/27."));
+        m_expires->setFocus();
+        return false;
+    }
+    if (m_sample) {
+        return true;
+    }
+    auto change = takePayment();
+    const auto warnings = paymentWarnings(type, change.values);
+    // A stored field that is not cleared counts as filled in: the form does not know which ones are.
+    auto filled = change.values;
+    if (m_existing && m_existing->hasPayload) {
+        for (const auto& field : paymentFields(type)) {
+            if (!filled.contains(field.id) && !change.cleared.contains(field.id)) {
+                filled.insert(field.id, QStringLiteral("stored"));
+            }
+        }
+    }
+    const auto problem = paymentProblem(type, filled);
+    filled.clear();
+    if (!problem.isEmpty()) {
+        fail(problem);
+        const auto main = std::find_if(m_paymentRows.cbegin(), m_paymentRows.cend(), [&type](const PaymentRow& row) {
+            return row.type == type && row.field.main;
+        });
+        if (main != m_paymentRows.cend()) {
+            (main->input->isEnabled() ? static_cast<QWidget*>(main->input) : main->clear)->setFocus();
+        }
+        return false;
+    }
+    if (!warnings.isEmpty() && warnings != m_seenWarnings) {
+        m_seenWarnings = warnings;
+        fail(tr("%1 Press Save again to keep it as it is.").arg(warnings.join(QLatin1Char(' '))));
+        return false;
+    }
+    return true;
+}
+
 void RecordDialog::applyKind()
 {
     const bool isAccount = account();
-    if (isAccount && !m_filePath.isEmpty()) {
-        // Accounts hold a typed password, never a file.
+    const bool isPaymentItem = payment();
+    if ((isAccount || isPaymentItem) && !m_filePath.isEmpty()) {
+        // Accounts and payment items hold typed text, never a file.
         clearFile();
         return;
     }
+    const bool secret = !isAccount && !isPaymentItem;
+    applyPayment();
     // Recovery codes keep the username of the login they belong to.
-    m_form->setRowVisible(m_username, isAccount || m_type->currentText() == TypeName::RecoveryCodes);
+    m_form->setRowVisible(m_username, isAccount || (secret && m_type->currentText() == TypeName::RecoveryCodes));
     // Sample mode stores no values, so there is nothing to create here.
     m_form->setRowVisible(m_seedBox, isAccount && !m_sample);
     m_form->setRowVisible(m_codesBox, isAccount && !m_sample);
-    m_form->setRowVisible(m_loginBox, !isAccount && linkKind(m_type->currentText()).has_value());
+    m_form->setRowVisible(m_loginBox, secret && linkKind(m_type->currentText()).has_value());
     updateLoginHint();
     for (QWidget* field : {static_cast<QWidget*>(m_type),
                            static_cast<QWidget*>(m_variable),
-                           static_cast<QWidget*>(m_service),
                            static_cast<QWidget*>(m_environment),
                            m_projectPicker,
                            m_appPicker,
-                           static_cast<QWidget*>(m_rotation),
+                           static_cast<QWidget*>(m_rotation)}) {
+        m_form->setRowVisible(field, secret);
+    }
+    for (QWidget* field : {static_cast<QWidget*>(m_service),
                            static_cast<QWidget*>(m_tier),
                            static_cast<QWidget*>(m_tierNote)}) {
         m_form->setRowVisible(field, !isAccount);
     }
+    m_form->setRowVisible(m_url, !isPaymentItem);
+    // Value rows are absent in sample mode; the "mark rotated" choice only applies to a stored value.
+    m_form->setRowVisible(m_valueBox, !isPaymentItem && !m_sample);
+    m_form->setRowVisible(m_markRotated, !isPaymentItem && !m_sample && m_existing && m_existing->hasPayload);
     m_urlLabel->setText(isAccount ? tr("&Website") : tr("&Console URL"));
     m_valueLabel->setText(isAccount ? tr("Pass&word") : tr("&Value"));
     m_generate->setVisible(m_value->isEnabled() && (isAccount || m_type->currentText() == TypeName::Password));
@@ -1007,6 +1222,12 @@ void RecordDialog::save()
         fail(tr("Keep notes under 4000 characters."));
         return;
     }
+    if (payment()) {
+        if (checkPayment()) {
+            accept();
+        }
+        return;
+    }
     if (!fits(m_value)) {
         fail(tr("Keep the value under 16 MiB."));
         return;
@@ -1088,8 +1309,20 @@ RecordDraft RecordDialog::takeDraft()
     const bool isAccount = account();
     record.name = m_name->text().trimmed();
     record.isAccount = isAccount;
-    record.consoleUrl = m_url->text().trimmed();
     record.notes = m_notes->toPlainText().trimmed();
+    if (payment()) {
+        record.type = m_paymentType->currentText();
+        record.service = m_service->text().trimmed();
+        record.expires = record.type == TypeName::PaymentCard ? parseExpiry(m_expires->text()) : QString();
+        record.network = record.type == TypeName::CryptoWallet ? m_network->text().trimmed() : QString();
+        if (!record.hasPayload) {
+            record.protection = m_tier->currentIndex() == 1 ? IndependentVault : QStringLiteral("Standard");
+        }
+        draft.payment = takePayment();
+        clearSecrets();
+        return draft;
+    }
+    record.consoleUrl = m_url->text().trimmed();
     if (isAccount) {
         record.username = m_username->text().trimmed();
         if (!m_existing || !m_existing->isAccount) {
@@ -1163,6 +1396,9 @@ void RecordDialog::clearSecrets()
     m_value->clear();
     m_codes->clear();
     wipeLine(m_otpSeed);
+    for (const auto& row : std::as_const(m_paymentRows)) {
+        wipeLine(row.input);
+    }
 }
 } // namespace
 
@@ -1251,6 +1487,7 @@ void wipeDraft(RecordDraft& draft)
     draft.otpSeed.clear();
     draft.codes.fill(QChar());
     draft.codes.clear();
+    draft.payment.wipe();
     draft.filePath.clear();
 }
 

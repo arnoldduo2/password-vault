@@ -7,6 +7,7 @@
 
 #include "CatalogStore.h"
 #include "Navigation.h"
+#include "PaymentData.h"
 
 #include <QDate>
 #include <QString>
@@ -33,6 +34,8 @@ struct RecordDraft
     QUuid codesToLink;
     // The imported file's name, when the value or file came from "Import file". Stored with the value.
     QString originalName;
+    // What was typed or cleared in a payment item's fields. The controller merges it with the stored value.
+    PaymentChange payment;
 };
 
 // How an imported file is kept: Text (one value for the editor, in `text`; the caller wipes it), File (stored

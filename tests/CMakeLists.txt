@@ -259,6 +259,10 @@ if(WIN32)
             SOURCES projectvault/TestCatalogWindow.cpp ../src/projectvault/UpdateSigning.cpp
             LIBS vaultwerk_ui)
     set_property(TEST testprojectvaultcatalogui APPEND PROPERTY ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    add_unit_test(NAME testprojectvaultpaymentui
+            SOURCES projectvault/TestPaymentWindow.cpp
+            LIBS vaultwerk_ui)
+    set_property(TEST testprojectvaultpaymentui APPEND PROPERTY ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     add_unit_test(NAME testprojectvaultclipboard
             SOURCES projectvault/TestProtectedClipboard.cpp ../src/projectvault/ProtectedClipboard.cpp
             LIBS Qt6::Core User32)

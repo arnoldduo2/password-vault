@@ -47,6 +47,7 @@ class StagedInstaller;
 class UpdateService;
 class Toast;
 class Sidebar;
+struct PaymentChange;
 struct RecordDraft;
 
 // Controller: owns the catalog, every secret action (reveal, copy, store, approve, mask) and the pages.
@@ -126,7 +127,14 @@ private:
     // and returns what to tell the user, including anything that was not saved.
     QString storeValues(RecordDraft& draft);
     // Independent vault: the record's own KDBX file and password. Returns true when the value was saved.
-    bool storeIndependentValue(QString& value, const QString& filePath, const QString& originalName);
+    // For a payment item, `payment` replaces `value`: see storePayment.
+    struct PaymentWrite;
+    bool storeIndependentValue(QString& value, const QString& filePath, const QString& originalName,
+                               PaymentWrite* payment = nullptr);
+    // Merges what the form changed into the stored fields of `record` (the selected record with its new metadata)
+    // and saves both in one catalog commit, under the same approval as any other value. If the stored value can't
+    // be read, nothing is changed. Returns what to tell the user.
+    QString storePayment(const CatalogRecord& record, const PaymentChange& change);
     // Standard tier: asks for the catalog password (and the Authenticator code) before a shared-vault write.
     QSharedPointer<CompositeKey> approveSharedWrite(const CatalogRecord& record, bool replacing);
     bool writeSharedValue(CatalogRecord& record, QString& value, const QString& filePath, const QSharedPointer<CompositeKey>& key);
@@ -220,7 +228,9 @@ private:
     const QStringList m_projects{QStringLiteral("Website"), QStringLiteral("Mobile app"), QStringLiteral("Internal tools")};
     const QStringList m_services{QStringLiteral("Anthropic"), QStringLiteral("ElevenLabs"), QStringLiteral("Hostinger")};
     const QStringList m_environments{
-        QStringLiteral("Production"), QStringLiteral("Development"), QStringLiteral("Staging")};    std::unique_ptr<CatalogStore> m_store;
+        QStringLiteral("Production"), QStringLiteral("Development"), QStringLiteral("Staging")};
+
+    std::unique_ptr<CatalogStore> m_store;
     // Made on first use; tests put a fake here so Windows is never asked.
     std::unique_ptr<HelloProvider> m_hello;
     QDir m_storageRoot;

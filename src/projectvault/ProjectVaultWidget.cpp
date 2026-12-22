@@ -18,6 +18,7 @@
 #include "ItemTypes.h"
 #include "Navigation.h"
 #include "OverviewPage.h"
+#include "PaymentData.h"
 #include "PayloadStore.h"
 #include "RecordDialog.h"
 #include "SettingsPage.h"
@@ -3189,14 +3190,63 @@ bool ProjectVaultWidget::storeLinkedSecret(const CatalogRecord& account, LinkKin
     return false;
 }
 
-bool ProjectVaultWidget::storeIndependentValue(QString& value, const QString& filePath, const QString& originalName)
+// What a payment item is about to become: its new metadata, and the changes to merge into its stored fields.
+struct ProjectVaultWidget::PaymentWrite
+{
+    const CatalogRecord& record;
+    const PaymentChange& change;
+    // Why the stored fields could not be changed.
+    QString problem;
+};
+
+QString ProjectVaultWidget::storePayment(const CatalogRecord& record, const PaymentChange& change)
+{
+    maskSecret();
+    clearReuse();
+    const bool shared = record.hasPayload ? record.payloadShared : record.protection != tr("Independent vault");
+    PaymentWrite payment{record, change, {}};
+    bool saved = false;
+    if (!shared) {
+        QString none;
+        saved = storeIndependentValue(none, {}, {}, &payment);
+    } else if (const auto key = approveSharedWrite(record, record.hasPayload)) {
+        auto next = record;
+        std::optional<QString> stored = QString();
+        if (record.hasPayload) {
+            stored = readTextValue(record, key);
+        }
+        // Reading the vault runs a nested event loop, in which the app can lock.
+        const auto current = selectedRecord();
+        if (!stored || current < 0 || m_records[current].id != record.id || !m_store->isOpen()) {
+            payment.problem = tr("Could not read the stored payment details.");
+        } else {
+            const ScopedWipe wipeStored(*stored);
+            QString value;
+            const ScopedWipe wipeValue(value);
+            saved = mergePayment(next, *stored, change, value, payment.problem) && writeSharedValue(next, value, {}, key);
+        }
+    }
+    refreshSidebar();
+    refreshList();
+    m_list->selectRecord(record.id);
+    showSelected();
+    if (saved) {
+        return tr("Payment details saved.");
+    }
+    const auto kept = record.hasPayload ? tr("Nothing was changed; the previous details are kept.")
+                                        : tr("Saved without its payment details. Edit the item to add them.");
+    return payment.problem.isEmpty() ? kept : payment.problem + QLatin1Char(' ') + kept;
+}
+
+bool ProjectVaultWidget::storeIndependentValue(QString& value, const QString& filePath, const QString& originalName,
+                                               PaymentWrite* payment)
 {
     const ScopedWipe wipeValue(value);
     const auto index = selectedRecord();
     if (index < 0 || !m_store->isOpen()) {
         return false;
     }
-    auto record = m_records[index];
+    auto record = payment ? payment->record : m_records[index];
     const bool importFile = !filePath.isEmpty();
     const auto previousReference = payloadForRecord(record);
     const auto reference = record.hasPayload
@@ -3304,6 +3354,27 @@ bool ProjectVaultWidget::storeIndependentValue(QString& value, const QString& fi
         if (!verifyPayload(m_payloadDirectory, previousReference, key, &checksum)
             || (!record.payloadDigest.isEmpty() && record.payloadDigest != checksum)) {
             m_inspector->setStatus(tr("Could not unlock or verify the current credential file."));
+            if (payment) {
+                payment->problem = tr("Could not unlock or verify the current credential file.");
+            }
+            return false;
+        }
+    }
+    if (payment) {
+        // A recovered value is the one an earlier save left behind: take its last four, and change nothing in it.
+        std::optional<QString> stored = QString();
+        if (recover) {
+            stored = readPayloadPassword(m_payloadDirectory, reference, key);
+        } else if (record.hasPayload) {
+            stored = readTextValue(record, key);
+        }
+        if (!stored) {
+            payment->problem = tr("Could not read the stored payment details. Check the item's own password.");
+            return false;
+        }
+        const ScopedWipe wipeStored(*stored);
+        const PaymentChange none;
+        if (!mergePayment(record, *stored, recover ? none : payment->change, value, payment->problem)) {
             return false;
         }
     }
@@ -3411,6 +3482,14 @@ void ProjectVaultWidget::editMetadata(bool add, const QString& focusField, const
         return;
     }
     const auto wipeSecrets = qScopeGuard([&draft] { wipeDraft(*draft); });
+    if (!m_sample && existing && existing->hasPayload && !draft->payment.isEmpty()) {
+        // The new metadata (such as the expiry of a renewed card) waits for the fields it describes.
+        if (const auto current = selectedRecord();
+            m_store->isOpen() && current >= 0 && m_records[current].id == draft->record.id) {
+            m_inspector->setStatus(storePayment(draft->record, draft->payment));
+        }
+        return;
+    }
     QVector<CatalogRecord> saved{draft->record};
     if (!existing || existing->linkedId != draft->record.linkedId || existing->type != draft->record.type) {
         saved += displacedSeeds(draft->record);
@@ -3467,6 +3546,8 @@ void ProjectVaultWidget::editMetadata(bool add, const QString& focusField, const
                            || !draft->codes.isEmpty();
     if (const auto current = selectedRecord(); hasValues && current >= 0 && m_records[current].id == record.id) {
         status = storeValues(*draft);
+    } else if (!draft->payment.isEmpty() && current >= 0 && m_records[current].id == record.id) {
+        status = storePayment(m_records[current], draft->payment);
     }
     if (!linkProblem.isEmpty()) {
         status = status.isEmpty() ? linkProblem : linkProblem + QLatin1Char(' ') + status;
