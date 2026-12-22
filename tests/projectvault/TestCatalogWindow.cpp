@@ -1177,6 +1177,7 @@ void testRecordDialog()
             field<QLineEdit>(dialog, "recordName")->setText(QStringLiteral("Synthetic account"));
             field<QLineEdit>(dialog, "recordUsername")->setText(QStringLiteral("someone@example.test"));
             value->setPlainText(QStringLiteral("dummy account password"));
+            field<QComboBox>(dialog, "recordSeedChoice")->setCurrentIndex(1);
             field<QLineEdit>(dialog, "recordOtpSeed")->setText(seed);
             saveDialog(dialog);
         });
@@ -2283,11 +2284,12 @@ void testEmptyStateGeometry()
     }
 }
 
-// Recovery codes added from a login arrive linked and pre-filled, can be unlinked and linked again, need no
-// tag, and survive the deletion of the login.
-void testLinkedRecoveryCodes()
+// 2FA seeds and recovery codes: created or chosen in the login form in one save, linked from either side, swapped
+// and unlinked without losing anything, and never left behind half-saved.
+void testLinkedItems()
 {
     using Access = ProjectVault::ProjectVaultWidgetTestAccess;
+    using ProjectVault::CatalogRecord;
     QTemporaryDir directory;
     if (!directory.isValid()) {
         qFatal("Test directory creation failed");
@@ -2302,74 +2304,394 @@ void testLinkedRecoveryCodes()
     button(window, QStringLiteral("Create encrypted vault"))->click();
     QApplication::processEvents();
 
-    QTimer::singleShot(0, [] {
+    const auto byName = [&window](const QString& name) {
+        for (const auto& record : Access::records(window)) {
+            if (record.name == name) {
+                return record;
+            }
+        }
+        qFatal("Record missing: %s", qPrintable(name));
+        return CatalogRecord{};
+    };
+    const auto show = [&window](const QString& name) {
+        navEntry(window, QStringLiteral("All items"))->click();
+        auto* list = credentials(window);
+        for (int row = 0; row < list->count(); ++row) {
+            if (rowName(list, row) == name) {
+                list->setCurrentRow(row);
+                QApplication::processEvents();
+                return;
+            }
+        }
+        qFatal("List row missing: %s", qPrintable(name));
+    };
+    const auto choose = [](QWidget* dialog, const char* name, const QString& text) {
+        auto* box = field<QComboBox>(dialog, name);
+        const auto index = box->findText(text);
+        if (index < 0) {
+            QStringList items;
+            for (int i = 0; i < box->count(); ++i) {
+                items.append(box->itemText(i));
+            }
+            qFatal("%s does not offer %s: %s", name, qPrintable(text), qPrintable(items.join(QLatin1Char('|'))));
+        }
+        box->setCurrentIndex(index);
+    };
+    // Runs an action that must not ask for any password.
+    const auto withoutPrompt = [](const std::function<void()>& action) {
+        bool prompted = false;
+        QTimer guard;
+        guard.setInterval(5);
+        QObject::connect(&guard, &QTimer::timeout, [&prompted] {
+            if (auto* widget = QApplication::activeModalWidget(); isStorePrompt(widget)) {
+                prompted = true;
+                qobject_cast<QDialog*>(widget)->reject();
+            }
+        });
+        guard.start();
+        action();
+        if (prompted) {
+            qFatal("Linking asked for a password");
+        }
+    };
+    const auto pick = [](const QString& title, const QString& item) {
+        whenShown(modal(title), [item](QWidget* shown) {
+            auto* dialog = qobject_cast<QInputDialog*>(shown);
+            if (!dialog || !dialog->comboBoxItems().contains(item)) {
+                qFatal("The picker does not offer %s", qPrintable(item));
+            }
+            dialog->setTextValue(item);
+            dialog->accept();
+        });
+    };
+    const auto addItem = [&](const QString& name, const QString& type, const QString& value) {
+        answerStore({password});
+        QTimer::singleShot(0, [&] { fillMetadata(name, type, {}, 0, {}, {}, value); });
+        button(window, QStringLiteral("New secret"))->click();
+        if (!byName(name).hasPayload || !byName(name).projects.isEmpty()) {
+            qFatal("%s was not saved with its value and without a tag", qPrintable(name));
+        }
+    };
+
+    // One save creates the login, its 2FA seed and its codes, with one password prompt (answerStore answers one).
+    answerStore({password});
+    QTimer::singleShot(0, [&choose] {
         auto* dialog = recordDialog();
         button(*dialog, QStringLiteral("Account"))->click();
-        field<QLineEdit>(dialog, "recordName")->setText(QStringLiteral("Synthetic mail"));
-        field<QLineEdit>(dialog, "recordUsername")->setText(QStringLiteral("someone@example.test"));
+        auto* codes = field<QPlainTextEdit>(dialog, "recordCodes");
+        if (codes->isVisible() || field<QLineEdit>(dialog, "recordOtpSeed")->isVisible()
+            || !field<QComboBox>(dialog, "recordSeedChoice")->isVisible()
+            || field<QComboBox>(dialog, "recordCodesChoice")->currentText() != QStringLiteral("None")
+            || field<QComboBox>(dialog, "recordLogin")->isVisible()) {
+            qFatal("The login form does not start with 2FA and recovery codes set to None");
+        }
+        // Nothing to choose from yet: the form says so.
+        if (!anyLabelContains(*dialog, QStringLiteral("No saved recovery codes"))) {
+            qFatal("The login form does not explain the empty choice");
+        }
+        field<QLineEdit>(dialog, "recordName")->setText(QStringLiteral("Mail"));
+        field<QLineEdit>(dialog, "recordUsername")->setText(QStringLiteral("one@example.test"));
+        field<QPlainTextEdit>(dialog, "recordValue")->setPlainText(QStringLiteral("dummy mail password"));
+        choose(dialog, "recordSeedChoice", QStringLiteral("Enter a new setup key"));
+        choose(dialog, "recordCodesChoice", QStringLiteral("Create new"));
+        // The form scrolls to the box once it has laid it out.
+        for (int i = 0; i < 100 && codes->visibleRegion().boundingRect().height() < codes->height(); ++i) {
+            QThread::msleep(5);
+            QApplication::processEvents();
+        }
+        if (codes->visibleRegion().boundingRect().height() < codes->height()) {
+            qFatal("The box for new recovery codes is out of view: %d of %d px shown",
+                   codes->visibleRegion().boundingRect().height(), codes->height());
+        }
+        saveDialog(dialog);
+        if (!formError(dialog).contains(QStringLiteral("setup key"))) {
+            qFatal("An empty setup key was accepted");
+        }
+        field<QLineEdit>(dialog, "recordOtpSeed")->setText(QStringLiteral("JBSWY3DPEHPK3PXP"));
+        saveDialog(dialog);
+        if (!codes->isVisible() || !formError(dialog).contains(QStringLiteral("recovery codes"))) {
+            qFatal("Empty recovery codes were accepted");
+        }
+        codes->setPlainText(QStringLiteral("dummy-1111\ndummy-2222"));
         saveDialog(dialog);
     });
     button(window, QStringLiteral("New secret"))->click();
-    if (Access::records(window).size() != 1 || !Access::records(window)[0].isAccount) {
-        qFatal("Could not create the login fixture");
+    const auto mail = byName(QStringLiteral("Mail"));
+    const auto mailSeed = byName(QStringLiteral("Mail 2FA seed"));
+    const auto mailCodes = byName(QStringLiteral("Mail recovery codes"));
+    if (Access::records(window).size() != 3 || !mail.isAccount || !mail.hasPayload || mailSeed.linkedId != mail.id
+        || mailCodes.linkedId != mail.id || mailCodes.username != mail.username
+        || mailCodes.service != QStringLiteral("Mail") || !mailCodes.payloadShared
+        || Access::sharedValue(window, mailSeed, password) != QStringLiteral("JBSWY3DPEHPK3PXP")
+        || Access::sharedValue(window, mailCodes, password) != QStringLiteral("dummy-1111\ndummy-2222")) {
+        qFatal("One save did not create the login with its seed and codes");
     }
-    const auto account = Access::records(window)[0].id;
+    if (!labelWithText(window, QStringLiteral("Account, 2FA seed and recovery codes saved."))
+        || !labelWithText(window, QStringLiteral("Mail 2FA seed")) || !labelWithText(window, QStringLiteral("Mail recovery codes"))
+        || !findButton(window, QStringLiteral("Unlink Mail 2FA seed"))
+        || findButton(window, QStringLiteral("Create new 2FA seed"))) {
+        qFatal("The login does not list its seed and codes");
+    }
 
+    // Standalone items: their card says they are unlinked, and links from their side without a password.
+    addItem(QStringLiteral("Spare seed"), QStringLiteral("OTP seed"), QStringLiteral("GEZDGNBVGY3TQOJQ"));
+    addItem(QStringLiteral("Loose codes"), QStringLiteral("Recovery codes"), QStringLiteral("dummy-3333"));
+    if (!labelWithText(window, QStringLiteral("Not linked to a login"))) {
+        qFatal("Unlinked recovery codes show no card");
+    }
+    pick(QStringLiteral("Link to login"), QStringLiteral("Mail (one@example.test)"));
+    withoutPrompt([&] { button(window, QStringLiteral("Link to login"))->click(); });
+    if (byName(QStringLiteral("Loose codes")).linkedId != mail.id || mailCodes.linkedId != mail.id
+        || !labelWithText(window, QStringLiteral("Linked to Mail"))) {
+        qFatal("Recovery codes were not linked from their own side");
+    }
+    button(window, QStringLiteral("Unlink"))->click();
+    if (!byName(QStringLiteral("Loose codes")).linkedId.isNull()) {
+        qFatal("Unlink did not remove the link");
+    }
+
+    // A second seed takes the first one's place: unlinked, not deleted, and saved without any tag.
+    show(QStringLiteral("Spare seed"));
+    pick(QStringLiteral("Link to login"), QStringLiteral("Mail (one@example.test)"));
+    withoutPrompt([&] { button(window, QStringLiteral("Link to login"))->click(); });
+    if (byName(QStringLiteral("Spare seed")).linkedId != mail.id || !byName(QStringLiteral("Mail 2FA seed")).linkedId.isNull()
+        || Access::sharedValue(window, mailSeed, password) != QStringLiteral("JBSWY3DPEHPK3PXP")
+        || !anyLabelContains(window, QStringLiteral("unlinked, not deleted"))) {
+        qFatal("Linking another seed did not unlink the previous one");
+    }
+
+    // A new login takes the existing seed and codes in its first save, without a prompt.
+    withoutPrompt([&] {
+        QTimer::singleShot(0, [&choose] {
+            auto* dialog = recordDialog();
+            button(*dialog, QStringLiteral("Account"))->click();
+            field<QLineEdit>(dialog, "recordName")->setText(QStringLiteral("Mail"));
+            field<QLineEdit>(dialog, "recordUsername")->setText(QStringLiteral("two@example.test"));
+            // Linked items are not on offer.
+            if (field<QComboBox>(dialog, "recordSeedChoice")->findText(QStringLiteral("Use existing: Spare seed")) >= 0) {
+                qFatal("A linked seed is offered to another login");
+            }
+            choose(dialog, "recordSeedChoice", QStringLiteral("Use existing: Mail 2FA seed"));
+            choose(dialog, "recordCodesChoice", QStringLiteral("Use existing: Loose codes"));
+            saveDialog(dialog);
+        });
+        button(window, QStringLiteral("New secret"))->click();
+    });
+    const auto second = Access::records(window).last();
+    if (!second.isAccount || second.username != QStringLiteral("two@example.test")
+        || byName(QStringLiteral("Mail 2FA seed")).linkedId != second.id
+        || byName(QStringLiteral("Loose codes")).linkedId != second.id
+        || !labelWithText(window, QStringLiteral("Loose codes"))) {
+        qFatal("A new login did not take the chosen seed and codes");
+    }
+
+    // The seed's own form: the current login is preselected, logins with one name are told apart, and choosing
+    // "No login" saves a seed without any tag.
+    show(QStringLiteral("Mail 2FA seed"));
+    QTimer::singleShot(0, [&choose] {
+        auto* dialog = recordDialog();
+        auto* login = field<QComboBox>(dialog, "recordLogin");
+        if (!login->isVisible() || login->currentText() != QStringLiteral("Mail (two@example.test)")) {
+            qFatal("The seed form does not show its login: %s", qPrintable(login->currentText()));
+        }
+        choose(dialog, "recordLogin", QStringLiteral("Mail (one@example.test)"));
+        if (!anyLabelContains(*dialog, QStringLiteral("\"Spare seed\" will be unlinked"))) {
+            qFatal("The seed form does not warn about the seed it replaces");
+        }
+        choose(dialog, "recordLogin", QStringLiteral("No login"));
+        saveDialog(dialog);
+        if (dialog->isVisible()) {
+            qFatal("An unlinked, untagged seed was refused: %s", qPrintable(formError(dialog)));
+        }
+    });
+    button(window, QStringLiteral("Edit"))->click();
+    if (!byName(QStringLiteral("Mail 2FA seed")).linkedId.isNull()) {
+        qFatal("The seed form did not unlink the seed");
+    }
+
+    // Editing the login: swap the seed; the choice that is not touched stays as it is.
+    show(QStringLiteral("Spare seed"));
+    button(window, QStringLiteral("Open Mail"))->click();
+    QTimer::singleShot(0, [&choose] {
+        auto* dialog = recordDialog();
+        if (field<QComboBox>(dialog, "recordSeedChoice")->currentText() != QStringLiteral("Keep Spare seed")
+            || field<QComboBox>(dialog, "recordCodesChoice")->currentText() != QStringLiteral("Keep Mail recovery codes")) {
+            qFatal("The login form does not name what is linked");
+        }
+        choose(dialog, "recordSeedChoice", QStringLiteral("Use existing: Mail 2FA seed"));
+        saveDialog(dialog);
+    });
+    withoutPrompt([&] { button(window, QStringLiteral("Edit"))->click(); });
+    if (byName(QStringLiteral("Mail 2FA seed")).linkedId != mail.id || !byName(QStringLiteral("Spare seed")).linkedId.isNull()
+        || byName(QStringLiteral("Mail recovery codes")).linkedId != mail.id) {
+        qFatal("The login form did not swap the seed");
+    }
+
+    // A new login with nothing to choose from: the empty choice leads to creating codes. A wrong password leaves
+    // no empty record behind.
     QTimer::singleShot(0, [] {
         auto* dialog = recordDialog();
-        if (field<QLineEdit>(dialog, "recordName")->text() != QStringLiteral("Synthetic mail recovery codes")
-            || field<QLineEdit>(dialog, "recordUsername")->text() != QStringLiteral("someone@example.test")
-            || field<QLineEdit>(dialog, "recordService")->text() != QStringLiteral("Synthetic mail")
-            || field<QComboBox>(dialog, "recordType")->currentText() != QStringLiteral("Recovery codes")) {
-            qFatal("Codes added from a login were not pre-filled");
+        button(*dialog, QStringLiteral("Account"))->click();
+        field<QLineEdit>(dialog, "recordName")->setText(QStringLiteral("Forum"));
+        saveDialog(dialog);
+    });
+    button(window, QStringLiteral("New secret"))->click();
+    const auto createCodes = [&](const QString& typed) {
+        whenShown(modal(QStringLiteral("Choose recovery codes")), [](QWidget* shown) {
+            button(*shown, QStringLiteral("Create new"))->click();
+        });
+        whenShown(modal(QStringLiteral("New recovery codes")), [](QWidget* shown) {
+            auto* edit = shown->findChild<QPlainTextEdit*>();
+            edit->setPlainText(QStringLiteral("dummy-4444"));
+            saveDialog(shown);
+        });
+        answerStore({typed});
+        button(window, QStringLiteral("Choose existing recovery codes"))->click();
+    };
+    const auto before = Access::records(window).size();
+    createCodes(QStringLiteral("not the password"));
+    if (Access::records(window).size() != before
+        || !labelWithText(window, QStringLiteral("Saved without the recovery codes. Edit the account to add them."))) {
+        qFatal("A refused save left recovery codes behind or was not reported");
+    }
+    createCodes(password);
+    if (byName(QStringLiteral("Forum recovery codes")).linkedId != byName(QStringLiteral("Forum")).id
+        || Access::sharedValue(window, byName(QStringLiteral("Forum recovery codes")), password) != QStringLiteral("dummy-4444")) {
+        qFatal("Creating codes from the empty choice failed");
+    }
+    // Choosing the one free seed from the card.
+    pick(QStringLiteral("Choose 2FA seed"), QStringLiteral("Spare seed"));
+    withoutPrompt([&] { button(window, QStringLiteral("Choose existing 2FA seed"))->click(); });
+    if (byName(QStringLiteral("Spare seed")).linkedId != byName(QStringLiteral("Forum")).id) {
+        qFatal("The card did not link the chosen seed");
+    }
+
+    // A seed with its own password links without it, is not overwritten from the login, and outlives the login.
+    {
+        auto own = byName(QStringLiteral("Spare seed"));
+        own.payloadShared = false;
+        own.protection = QStringLiteral("Independent vault");
+        Access::saveRecord(window, own);
+        show(QStringLiteral("Forum"));
+        QTimer::singleShot(0, [&choose] {
+            auto* dialog = recordDialog();
+            choose(dialog, "recordSeedChoice", QStringLiteral("Enter a new setup key"));
+            field<QLineEdit>(dialog, "recordOtpSeed")->setText(QStringLiteral("JBSWY3DPEHPK3PXP"));
+            saveDialog(dialog);
+            if (!dialog->isVisible() || !formError(dialog).contains(QStringLiteral("its own password"))) {
+                qFatal("A new key was accepted for a seed with its own password");
+            }
+            dialog->reject();
+        });
+        button(window, QStringLiteral("Edit"))->click();
+    }
+    const auto remove = [&](const QString& name, const QStringList& expected) {
+        show(name);
+        bool warned = false;
+        whenShown(modal(QStringLiteral("Delete credential")), [&](QWidget* shown) {
+            auto* confirm = qobject_cast<QMessageBox*>(shown);
+            warned = std::all_of(expected.cbegin(), expected.cend(),
+                                 [confirm](const QString& text) { return confirm->text().contains(text); });
+            whenShown([] { return qobject_cast<QInputDialog*>(QApplication::activeModalWidget()); }, [&](QWidget* prompt) {
+                auto* dialog = qobject_cast<QInputDialog*>(prompt);
+                dialog->setTextValue(password);
+                dialog->accept();
+            });
+            confirm->button(QMessageBox::Yes)->click();
+        });
+        button(window, QStringLiteral("Delete credential"))->click();
+        if (!warned) {
+            qFatal("Deleting %s did not say what happens to its linked items", qPrintable(name));
+        }
+    };
+    remove(QStringLiteral("Forum"), {QStringLiteral("\"Spare seed\" has its own password, so it is kept"),
+                                     QStringLiteral("recovery codes are kept")});
+    if (!byName(QStringLiteral("Spare seed")).linkedId.isNull()
+        || !byName(QStringLiteral("Forum recovery codes")).linkedId.isNull()) {
+        qFatal("Deleting the login did not keep and unlink its own-password seed and its codes");
+    }
+
+    // Locking closes the form and clears the codes typed in it.
+    {
+        auto lastText = QStringLiteral("unset");
+        QTimer::singleShot(0, [&] {
+            auto* dialog = recordDialog();
+            button(*dialog, QStringLiteral("Account"))->click();
+            choose(dialog, "recordCodesChoice", QStringLiteral("Create new"));
+            auto* codes = field<QPlainTextEdit>(dialog, "recordCodes");
+            QObject::connect(codes, &QPlainTextEdit::textChanged, [codes, &lastText] { lastText = codes->toPlainText(); });
+            codes->setPlainText(QStringLiteral("dummy-5555"));
+            QMetaObject::invokeMethod(window.findChild<QTimer*>(QStringLiteral("vaultIdleTimer")), "timeout",
+                                      Qt::DirectConnection);
+        });
+        button(window, QStringLiteral("New secret"))->click();
+        if (!lastText.isEmpty() || credentials(window)->isVisible()) {
+            qFatal("Locking left typed recovery codes in the form");
+        }
+    }
+}
+
+// The first login can be made from an unlinked item, which it then takes; the sample vault only shows the links.
+void testLinkWithoutLogins()
+{
+    using Access = ProjectVault::ProjectVaultWidgetTestAccess;
+    QTemporaryDir directory;
+    {
+        ProjectVault::ProjectVaultWidget window(directory.filePath(QStringLiteral("catalog.kdbx")));
+        window.show();
+        QApplication::processEvents();
+        passwordField(window, QStringLiteral("Master key"))->setText(QStringLiteral("dummy-linking-password"));
+        passwordField(window, QStringLiteral("Confirm master key"))->setText(QStringLiteral("dummy-linking-password"));
+        button(window, QStringLiteral("Create encrypted vault"))->click();
+        QTimer::singleShot(0, [] { fillMetadata(QStringLiteral("First codes"), QStringLiteral("Recovery codes"), {}, 0, {}); });
+        button(window, QStringLiteral("New secret"))->click();
+        whenShown(modal(QStringLiteral("Link to login")), [](QWidget* shown) {
+            QTimer::singleShot(0, [] {
+                auto* dialog = recordDialog();
+                if (field<QComboBox>(dialog, "recordCodesChoice")->currentText()
+                    != QStringLiteral("Use existing: First codes")) {
+                    qFatal("The new login does not start with the codes it was made for");
+                }
+                field<QLineEdit>(dialog, "recordName")->setText(QStringLiteral("First login"));
+                saveDialog(dialog);
+            });
+            button(*shown, QStringLiteral("Create login"))->click();
+        });
+        button(window, QStringLiteral("Link to login"))->click();
+        const auto& records = Access::records(window);
+        if (records.size() != 2 || !records[1].isAccount || records[0].linkedId != records[1].id) {
+            qFatal("A login made from unlinked codes did not take them");
+        }
+    }
+    ProjectVault::ProjectVaultWidget sample(directory.filePath(QStringLiteral("unused.kdbx")));
+    sample.show();
+    QApplication::processEvents();
+    button(sample, QStringLiteral("Open sample vault"))->click();
+    navEntry(sample, QStringLiteral("Recovery codes"))->click();
+    credentials(sample)->setCurrentRow(0);
+    QApplication::processEvents();
+    if (!labelWithText(sample, QStringLiteral("Not linked to a login")) || findButton(sample, QStringLiteral("Link to login"))) {
+        qFatal("The sample vault offers to change links or hides the card");
+    }
+    QTimer::singleShot(0, [] {
+        auto* dialog = recordDialog();
+        auto* login = field<QComboBox>(dialog, "recordLogin");
+        login->setCurrentIndex(1);
+        saveDialog(dialog);
+    });
+    button(sample, QStringLiteral("Edit"))->click();
+    if (!labelWithText(sample, QStringLiteral("Linked to Hostinger login"))) {
+        qFatal("The sample form did not link the codes");
+    }
+    button(sample, QStringLiteral("Open Hostinger login"))->click();
+    QTimer::singleShot(0, [] {
+        auto* dialog = recordDialog();
+        if (field<QComboBox>(dialog, "recordSeedChoice")->isVisible() || field<QComboBox>(dialog, "recordCodesChoice")->isVisible()) {
+            qFatal("The sample login form offers to store secrets");
         }
         saveDialog(dialog);
     });
-    button(window, QStringLiteral("Add codes"))->click();
-    const auto codes = [&window] { return Access::records(window).last(); };
-    if (Access::records(window).size() != 2 || codes().linkedId != account || !codes().projects.isEmpty()
-        || !codes().apps.isEmpty() || codes().type != QStringLiteral("Recovery codes")) {
-        qFatal("Add codes did not create linked, untagged recovery codes");
-    }
-    if (!labelWithText(window, QStringLiteral("Linked to Synthetic mail"))) {
-        qFatal("The codes do not show their login");
-    }
-    button(window, QStringLiteral("Unlink"))->click();
-    if (!codes().linkedId.isNull() || labelWithText(window, QStringLiteral("Linked to Synthetic mail"))) {
-        qFatal("Unlink did not remove the link");
-    }
-    navEntry(window, QStringLiteral("Logins"))->click();
-    credentials(window)->setCurrentRow(0);
-    whenShown([] { return qobject_cast<QInputDialog*>(QApplication::activeModalWidget()); }, [](QWidget* shown) {
-        auto* dialog = qobject_cast<QInputDialog*>(shown);
-        dialog->setTextValue(dialog->comboBoxItems().value(0));
-        dialog->accept();
-    });
-    button(window, QStringLiteral("Link existing"))->click();
-    if (codes().linkedId != account || !labelWithText(window, QStringLiteral("Synthetic mail recovery codes"))) {
-        qFatal("Link existing did not link the codes to the login");
-    }
-    button(window, QStringLiteral("Open"))->click();
-    if (!labelWithText(window, QStringLiteral("Linked to Synthetic mail"))) {
-        qFatal("Open did not show the linked codes");
-    }
-    button(window, QStringLiteral("Open"))->click();
-    bool warned = false;
-    whenShown(modal(QStringLiteral("Delete credential")), [&warned](QWidget* shown) {
-        auto* confirm = qobject_cast<QMessageBox*>(shown);
-        warned = confirm->text().contains(QStringLiteral("recovery codes are kept"), Qt::CaseInsensitive);
-        whenShown([] { return qobject_cast<QInputDialog*>(QApplication::activeModalWidget()); }, [](QWidget* prompt) {
-            auto* dialog = qobject_cast<QInputDialog*>(prompt);
-            dialog->setTextValue(QStringLiteral("dummy-linking-password"));
-            dialog->accept();
-        });
-        confirm->button(QMessageBox::Yes)->click();
-    });
-    button(window, QStringLiteral("Delete credential"))->click();
-    if (!warned || Access::records(window).size() != 1 || !codes().linkedId.isNull()
-        || codes().type != QStringLiteral("Recovery codes")) {
-        qFatal("Deleting the login did not keep and unlink its codes");
-    }
+    button(sample, QStringLiteral("Edit"))->click();
 }
 
 // Import from the empty Overview: preview, password, one save, then the offer to delete the plaintext file.
@@ -3117,7 +3439,8 @@ int main(int argc, char** argv)
     testUpdateInstall();
     testUnlockPage();
     testEmptyStateGeometry();
-    testLinkedRecoveryCodes();
+    testLinkedItems();
+    testLinkWithoutLogins();
     testImport();
     testWindowsHello();
     testSignInRequirements();
@@ -3837,6 +4160,7 @@ int main(int argc, char** argv)
             field<QLineEdit>(dialog, "recordName")->setText(QStringLiteral("Synthetic site login"));
             field<QLineEdit>(dialog, "recordUsername")->setText(QStringLiteral("synthetic-login@example.test"));
             field<QPlainTextEdit>(dialog, "recordValue")->setPlainText(QStringLiteral("dummy account password"));
+            field<QComboBox>(dialog, "recordSeedChoice")->setCurrentIndex(1);
             field<QLineEdit>(dialog, "recordOtpSeed")->setText(QStringLiteral("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"));
             saveDialog(dialog);
         });
@@ -3905,6 +4229,7 @@ int main(int argc, char** argv)
         answerStore({password});
         QTimer::singleShot(0, [] {
             auto* dialog = recordDialog();
+            field<QComboBox>(dialog, "recordSeedChoice")->setCurrentIndex(1);
             field<QLineEdit>(dialog, "recordOtpSeed")->setText(QStringLiteral("JBSWY3DPEHPK3PXP"));
             saveDialog(dialog);
         });
@@ -3917,6 +4242,7 @@ int main(int argc, char** argv)
         answerStore({credentialPassword});
         QTimer::singleShot(0, [] {
             auto* dialog = recordDialog();
+            field<QComboBox>(dialog, "recordSeedChoice")->setCurrentIndex(1);
             field<QLineEdit>(dialog, "recordOtpSeed")->setText(QStringLiteral("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"));
             saveDialog(dialog);
         });

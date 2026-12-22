@@ -1256,6 +1256,12 @@ QDialog#recordDialog QPushButton {
     border-radius: 6px;
 }
 
+/* The value and the recovery codes keep a few lines when the form is full. */
+QDialog#recordDialog QPlainTextEdit#recordValue,
+QDialog#recordDialog QPlainTextEdit#recordCodes {
+    min-height: 84px;
+}
+
 QDialog#recordDialog QSpinBox {
     background-color: #1C2020;
     color: #E0E3E1;

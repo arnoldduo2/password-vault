@@ -47,6 +47,7 @@ class StagedInstaller;
 class UpdateService;
 class Toast;
 class Sidebar;
+struct RecordDraft;
 
 // Controller: owns the catalog, every secret action (reveal, copy, store, approve, mask) and the pages.
 // The Sidebar, ItemListPane and InspectorPane views only show metadata and emit requests.
@@ -120,15 +121,18 @@ private:
     void copyPayload(bool asEnv = false);
     void copyGenerated(const QString& value);
     bool publishSecret(const QString& text);
-    // Stores the values from the add/edit dialog for the selected record: its value (text or a file) and, for an
-    // account, a 2FA seed as a linked OTP seed record. Every secret argument is wiped.
-    void storeValues(QString& value, const QString& filePath, QString& otpSeed, const QString& originalName);
+    // Stores the draft's values for the selected record: its value (text or a file) and, for an account, a 2FA seed
+    // and recovery codes as linked records. Asks for the catalog password at most once, wipes the draft's secrets
+    // and returns what to tell the user, including anything that was not saved.
+    QString storeValues(RecordDraft& draft);
     // Independent vault: the record's own KDBX file and password. Returns true when the value was saved.
     bool storeIndependentValue(QString& value, const QString& filePath, const QString& originalName);
     // Standard tier: asks for the catalog password (and the Authenticator code) before a shared-vault write.
-    QSharedPointer<CompositeKey> approveSharedWrite(const CatalogRecord& record);
+    QSharedPointer<CompositeKey> approveSharedWrite(const CatalogRecord& record, bool replacing);
     bool writeSharedValue(CatalogRecord& record, QString& value, const QString& filePath, const QSharedPointer<CompositeKey>& key);
-    bool storeLinkedSeed(const CatalogRecord& account, QString& seed, const QSharedPointer<CompositeKey>& key);
+    // Replaces the account's 2FA seed, or creates a linked Standard record for the seed or recovery codes.
+    bool storeLinkedSecret(const CatalogRecord& account, LinkKind kind, QString& secret,
+                           const QSharedPointer<CompositeKey>& key);
     std::optional<QString> readTextValue(const CatalogRecord& record, const QSharedPointer<CompositeKey>& key) const;
     void refreshOtpCode();
     QStringList environmentChoices() const;
@@ -176,10 +180,21 @@ private:
     // The Export factors before a backup is saved, uploaded or scheduled.
     bool approveBackup(QWidget* parent, const QString& title);
     QSharedPointer<CompositeKey> approvePayload(const CatalogRecord& record, SecretAction action, const QString& title);
-    void editMetadata(bool add, const QString& focusField = {}, const CatalogRecord* codesFor = nullptr);
-    void linkExistingCodes();
-    // Sets or clears (null accountId) the login that recovery codes belong to.
-    void setCodesLink(const QUuid& codesId, const QUuid& accountId);
+    // `linkItem`, an unlinked seed or recovery codes record, opens the form for a new login that takes it.
+    void editMetadata(bool add, const QString& focusField = {}, const QUuid& linkItem = {});
+    // For the selected login: link an existing seed or recovery codes, or create new ones.
+    void chooseLinked(LinkKind kind);
+    void createLinked(LinkKind kind);
+    // For the selected seed or recovery codes: pick the login it belongs to.
+    void linkToLogin();
+    // The other 2FA seeds of the login that seed `record` is linked to, with their link removed.
+    QVector<CatalogRecord> displacedSeeds(const CatalogRecord& record) const;
+    // Links the items to a login (or unlinks them, with a null one) in one catalog commit. Metadata only, so it
+    // asks for no password.
+    bool saveLinks(const QVector<QUuid>& items, const QUuid& login, QString& error);
+    void changeLink(const QUuid& item, const QUuid& login);
+    // Says there is nothing to choose from; true when the user wants to create one instead.
+    bool offerCreate(const QString& title, const QString& text, const QString& action);
     void lock();
     int selectedRecord() const;
     void applyTheme(bool dark, bool persist = true);

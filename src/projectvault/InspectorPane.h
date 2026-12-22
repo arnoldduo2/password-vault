@@ -47,9 +47,12 @@ public:
     {
         QUuid id;
         QString name;
+        // What the record is to the account shown; unused when the record is the login itself.
+        LinkKind kind = LinkKind::Codes;
     };
-    // The "2FA and recovery codes" card, filled after showRecord(): an account lists its codes (with Add and
-    // Link), recovery codes show their account. `editable` is false in sample mode.
+    // The "2FA and recovery codes" card, filled after showRecord(): an account lists its 2FA seed and its codes, or
+    // offers to choose or create them; a seed or recovery codes show their login, or offer to link one.
+    // `editable` is false in sample mode.
     void setLinks(bool account, const QVector<LinkedRecord>& links, bool editable);
     void showEmpty();
     // Shows a revealed value until mask(). The label then holds the only reference to it.
@@ -71,8 +74,11 @@ signals:
     void removeRequested();
     void exportFileRequested();
     void openConsoleRequested();
-    void addCodesRequested();
-    void linkCodesRequested();
+    // For the account shown: link an existing seed or recovery codes, or create new ones.
+    void chooseLinkedRequested(LinkKind kind);
+    void createLinkedRequested(LinkKind kind);
+    // For the unlinked seed or recovery codes shown: pick its login.
+    void linkToLoginRequested();
     void openLinkedRequested(const QUuid& id);
     // `id` is the linked record shown in the row that was clicked.
     void unlinkRequested(const QUuid& id);
@@ -138,7 +144,6 @@ private:
     QFrame* m_linksCard = nullptr;
     QWidget* m_linksHost = nullptr;
     QVBoxLayout* m_linksLayout = nullptr;
-    QWidget* m_linksActions = nullptr;
     // Metadata cards.
     QGridLayout* m_chipGrid = nullptr;
     QWidget* m_chipHost = nullptr;

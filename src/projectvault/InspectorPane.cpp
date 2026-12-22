@@ -357,21 +357,8 @@ InspectorPane::InspectorPane(QWidget* parent)
     m_linksHost->setObjectName(QStringLiteral("chipHost"));
     m_linksLayout = new QVBoxLayout(m_linksHost);
     m_linksLayout->setContentsMargins(0, 0, 0, 0);
-    m_linksLayout->setSpacing(6);
+    m_linksLayout->setSpacing(10);
     linksLayout->addWidget(m_linksHost);
-    m_linksActions = new QWidget();
-    m_linksActions->setObjectName(QStringLiteral("chipHost"));
-    auto* linksActions = new QHBoxLayout(m_linksActions);
-    linksActions->setContentsMargins(0, 0, 0, 0);
-    linksActions->setSpacing(8);
-    auto* addCodes = new QPushButton(tr("Add codes"));
-    auto* linkCodes = new QPushButton(tr("Link existing"));
-    connect(addCodes, &QPushButton::clicked, this, &InspectorPane::addCodesRequested);
-    connect(linkCodes, &QPushButton::clicked, this, &InspectorPane::linkCodesRequested);
-    linksActions->addWidget(addCodes);
-    linksActions->addWidget(linkCodes);
-    linksActions->addStretch(1);
-    linksLayout->addWidget(m_linksActions);
     m_linksCard->hide();
     fields->addWidget(m_linksCard);
 
@@ -717,32 +704,82 @@ void InspectorPane::setLinks(bool account, const QVector<LinkedRecord>& links, b
         }
         delete item;
     }
-    for (const auto& link : links) {
+    // One row: an optional caption over the text, and the buttons on the right.
+    const auto addLink = [this](const QString& caption, const QString& text, const QString& role) {
         auto* row = new QWidget();
         row->setObjectName(QStringLiteral("chipHost"));
         auto* layout = new QHBoxLayout(row);
         layout->setContentsMargins(0, 0, 0, 0);
         layout->setSpacing(8);
-        auto* name = label(account ? link.name : tr("Linked to %1").arg(link.name), QStringLiteral("fieldValue"));
-        name->setWordWrap(true);
-        layout->addWidget(name, 1);
-        auto* open = new QPushButton(tr("Open"));
-        open->setAccessibleName(tr("Open %1").arg(link.name));
-        connect(open, &QPushButton::clicked, this, [this, id = link.id] { emit openLinkedRequested(id); });
-        layout->addWidget(open);
-        if (editable) {
-            auto* unlink = new QPushButton(tr("Unlink"));
-            unlink->setAccessibleName(tr("Unlink %1").arg(link.name));
-            connect(unlink, &QPushButton::clicked, this, [this, id = link.id] { emit unlinkRequested(id); });
-            layout->addWidget(unlink);
+        auto* texts = new QVBoxLayout();
+        texts->setSpacing(2);
+        if (!caption.isEmpty()) {
+            texts->addWidget(label(caption, QStringLiteral("fieldCaption")));
         }
+        texts->addWidget(label(text, role));
+        layout->addLayout(texts, 1);
         m_linksLayout->addWidget(row);
+        return layout;
+    };
+    const auto addButton = [](QHBoxLayout* layout, const QString& text, const QString& accessibleName) {
+        auto* button = new QPushButton(text);
+        button->setAccessibleName(accessibleName);
+        layout->addWidget(button, 0, Qt::AlignVCenter);
+        return button;
+    };
+    const auto addLinked = [&](const LinkedRecord& link, const QString& caption, const QString& text) {
+        auto* layout = addLink(caption, text, QStringLiteral("fieldValue"));
+        auto* open = addButton(layout, tr("Open"), tr("Open %1").arg(link.name));
+        connect(open, &QPushButton::clicked, this, [this, id = link.id] { emit openLinkedRequested(id); });
+        if (editable) {
+            auto* unlink = addButton(layout, tr("Unlink"), tr("Unlink %1").arg(link.name));
+            connect(unlink, &QPushButton::clicked, this, [this, id = link.id] { emit unlinkRequested(id); });
+        }
+    };
+    if (account) {
+        for (const auto kind : {LinkKind::Seed, LinkKind::Codes}) {
+            const bool seed = kind == LinkKind::Seed;
+            const auto caption = seed ? tr("2FA seed") : tr("Recovery codes");
+            bool any = false;
+            for (const auto& link : links) {
+                if (link.kind == kind) {
+                    addLinked(link, caption, link.name);
+                    any = true;
+                }
+            }
+            if (any) {
+                continue;
+            }
+            // Two buttons beside the text would not fit a narrow pane: they go below it.
+            addLink({}, tr("%1: none linked").arg(caption), QStringLiteral("fieldValue"));
+            if (editable) {
+                auto* row = new QWidget();
+                row->setObjectName(QStringLiteral("chipHost"));
+                auto* layout = new QHBoxLayout(row);
+                layout->setContentsMargins(0, 0, 0, 0);
+                layout->setSpacing(8);
+                m_linksLayout->addWidget(row);
+                auto* choose = addButton(layout, tr("Choose existing"),
+                                         seed ? tr("Choose existing 2FA seed") : tr("Choose existing recovery codes"));
+                connect(choose, &QPushButton::clicked, this, [this, kind] { emit chooseLinkedRequested(kind); });
+                auto* create = addButton(layout, tr("Create new"),
+                                         seed ? tr("Create new 2FA seed") : tr("Create new recovery codes"));
+                connect(create, &QPushButton::clicked, this, [this, kind] { emit createLinkedRequested(kind); });
+                layout->addStretch(1);
+            }
+        }
+    } else if (links.isEmpty()) {
+        auto* layout = addLink({}, tr("Not linked to a login"), QStringLiteral("muted"));
+        if (editable) {
+            connect(addButton(layout, tr("Link to login"), tr("Link to login")), &QPushButton::clicked, this,
+                    &InspectorPane::linkToLoginRequested);
+        }
+    } else {
+        for (const auto& link : links) {
+            addLinked(link, {}, tr("Linked to %1").arg(link.name));
+        }
     }
-    if (account && links.isEmpty()) {
-        m_linksLayout->addWidget(label(tr("No recovery codes linked."), QStringLiteral("muted")));
-    }
-    m_linksActions->setVisible(account && editable);
-    m_linksCard->setVisible(account || !links.isEmpty());
+    m_linksCard->show();
 }
 
 void InspectorPane::setRevealed(const QString& value)

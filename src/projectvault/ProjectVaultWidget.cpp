@@ -58,6 +58,7 @@
 #include <QLineEdit>
 #include <QLocale>
 #include <QMessageBox>
+#include <QPlainTextEdit>
 #include <QPropertyAnimation>
 #include <QPushButton>
 #include <QScreen>
@@ -2204,20 +2205,15 @@ QWidget* ProjectVaultWidget::createWorkspace()
     connect(m_inspector, &InspectorPane::exportFileRequested, this, &ProjectVaultWidget::exportPayload);
     connect(m_inspector, &InspectorPane::editRequested, this, [this] { editMetadata(false); });
     connect(m_inspector, &InspectorPane::removeRequested, this, &ProjectVaultWidget::deleteCredential);
-    connect(m_inspector, &InspectorPane::addCodesRequested, this, [this] {
-        const auto index = selectedRecord();
-        if (index >= 0 && m_records[index].isAccount) {
-            const auto account = m_records[index];
-            editMetadata(true, {}, &account);
-        }
-    });
-    connect(m_inspector, &InspectorPane::linkCodesRequested, this, &ProjectVaultWidget::linkExistingCodes);
+    connect(m_inspector, &InspectorPane::chooseLinkedRequested, this, &ProjectVaultWidget::chooseLinked);
+    connect(m_inspector, &InspectorPane::createLinkedRequested, this, &ProjectVaultWidget::createLinked);
+    connect(m_inspector, &InspectorPane::linkToLoginRequested, this, &ProjectVaultWidget::linkToLogin);
     connect(m_inspector, &InspectorPane::openLinkedRequested, this, &ProjectVaultWidget::showRecord);
     connect(m_inspector, &InspectorPane::unlinkRequested, this, [this](const QUuid& id) {
         const auto index = selectedRecord();
         if (index >= 0) {
-            // The row shows the other side of the link: codes under a login, or the login above its codes.
-            setCodesLink(m_records[index].isAccount ? id : m_records[index].id, {});
+            // The row shows the other side of the link: an item under its login, or the login of an item.
+            changeLink(m_records[index].isAccount ? id : m_records[index].id, {});
         }
     });
     connect(m_inspector, &InspectorPane::openConsoleRequested, this, [this] {
@@ -2336,17 +2332,18 @@ void ProjectVaultWidget::showSelected()
     }
     const auto& record = m_records[index];
     m_inspector->showRecord(record, currentFindings());
-    const auto isCodes = [](const CatalogRecord& item) {
-        return !item.isAccount && item.type == QStringLiteral("Recovery codes");
-    };
+    const auto kind = linkKind(record);
     QVector<InspectorPane::LinkedRecord> links;
     for (const auto& other : std::as_const(m_records)) {
-        if (record.isAccount ? isCodes(other) && other.linkedId == record.id
-                             : isCodes(record) && other.isAccount && other.id == record.linkedId) {
+        if (record.isAccount) {
+            if (const auto linked = linkKind(other); linked && other.linkedId == record.id) {
+                links.append({other.id, other.name, *linked});
+            }
+        } else if (kind && other.isAccount && other.id == record.linkedId) {
             links.append({other.id, other.name});
         }
     }
-    if (record.isAccount || isCodes(record)) {
+    if (record.isAccount || kind) {
         m_inspector->setLinks(record.isAccount, links, !m_sample);
     }
     animateReveal(m_inspector, 100);
@@ -2841,24 +2838,34 @@ void ProjectVaultWidget::deleteCredential()
     }
     maskSecret();
     const auto record = m_records[index];
-    // An account's linked 2FA seeds are deleted with it, so no seed is left behind without its account.
+    // An account's linked 2FA seeds are deleted with it, so no seed is left behind without its account. One with its
+    // own password is kept: deleting it takes that password.
     QVector<CatalogRecord> seeds;
     QStringList seedNames;
-    for (const auto& other : m_records) {
-        if (other.linkedId == record.id && other.type == m_types[5]) {
+    QStringList keptSeeds;
+    bool hasCodes = false;
+    for (const auto& other : std::as_const(m_records)) {
+        const auto kind = other.linkedId == record.id ? linkKind(other) : std::nullopt;
+        if (kind == LinkKind::Codes) {
+            hasCodes = true;
+        } else if (kind == LinkKind::Seed && other.hasPayload && !other.payloadShared) {
+            keptSeeds.append(other.name);
+        } else if (kind == LinkKind::Seed) {
             seeds.append(other);
             seedNames.append(other.name);
         }
     }
-    // Its recovery codes are kept: the catalog unlinks them when the account is removed.
-    const bool hasCodes = std::any_of(m_records.cbegin(), m_records.cend(), [&record](const CatalogRecord& other) {
-        return other.linkedId == record.id && other.type == QStringLiteral("Recovery codes");
-    });
-    auto question =
-        seeds.isEmpty() ? tr("Permanently delete the selected credential from this vault? Existing backups are retained.")
-                        : tr("Permanently delete the selected credential and its 2FA seed \"%1\" from this vault? "
-                             "Existing backups are retained.")
-                              .arg(seedNames.join(QStringLiteral(", ")));
+    auto question = tr("Permanently delete the selected credential from this vault? Existing backups are retained.");
+    if (!seeds.isEmpty()) {
+        question += QLatin1Char(' ')
+                    + tr("Its 2FA seed \"%1\" is permanently deleted too. To keep it, cancel and unlink it first.")
+                          .arg(seedNames.join(QStringLiteral(", ")));
+    }
+    if (!keptSeeds.isEmpty()) {
+        question += QLatin1Char(' ') + tr("Its 2FA seed \"%1\" has its own password, so it is kept and unlinked.")
+                                           .arg(keptSeeds.join(QStringLiteral(", ")));
+    }
+    // The catalog unlinks whatever is kept when the account is removed.
     if (hasCodes) {
         question += QLatin1Char(' ') + tr("Its recovery codes are kept and unlinked.");
     }
@@ -2964,68 +2971,72 @@ void ProjectVaultWidget::deleteCredential()
     }
 }
 
-void ProjectVaultWidget::storeValues(QString& value, const QString& filePath, QString& otpSeed,
-                                     const QString& originalName)
+QString ProjectVaultWidget::storeValues(RecordDraft& draft)
 {
-    const ScopedWipe wipeValue(value);
-    const ScopedWipe wipeSeed(otpSeed);
+    const ScopedWipe wipeValue(draft.value);
+    const ScopedWipe wipeSeed(draft.otpSeed);
+    const ScopedWipe wipeCodes(draft.codes);
     const auto index = selectedRecord();
     if (index < 0 || !m_store->isOpen()) {
-        return;
+        return {};
     }
     maskSecret();
     const auto record = m_records[index];
-    const bool hasValue = !value.isEmpty() || !filePath.isEmpty();
+    const bool hasValue = !draft.value.isEmpty() || !draft.filePath.isEmpty();
     // A new value makes the last reuse check stale, whether or not the store below succeeds.
     clearReuse();
-    const bool hasSeed = !otpSeed.isEmpty();
+    const bool hasSeed = !draft.otpSeed.isEmpty();
+    const bool hasCodes = !draft.codes.isEmpty();
     // Standard tier (and existing shared values) go to the shared vault. Independent-vault records and
     // legacy per-file values keep their own KDBX file and password.
     const bool shared = record.hasPayload ? record.payloadShared : record.protection != tr("Independent vault");
     bool valueSaved = !hasValue;
-    QSharedPointer<CompositeKey> key;
-    bool sharedApprovalAsked = false;
     if (hasValue && !shared) {
-        valueSaved = storeIndependentValue(value, filePath, originalName);
-    } else if (hasValue || hasSeed) {
-        sharedApprovalAsked = true;
-        key = approveSharedWrite(record);
-        if (key && hasValue) {
-            auto current = m_records[selectedRecord()];
-            if (!originalName.isEmpty()) {
-                current.originalName = originalName;
-            }
-            valueSaved = writeSharedValue(current, value, filePath, key);
-        }
+        valueSaved = storeIndependentValue(draft.value, draft.filePath, draft.originalName);
     }
-    bool seedSaved = !hasSeed;
-    if (hasSeed && valueSaved) {
-        // The seed is a Standard value: one catalog password prompt covers both when the account is Standard.
-        if (!key && !sharedApprovalAsked && selectedRecord() >= 0) {
-            key = approveSharedWrite(m_records[selectedRecord()]);
-        }
-        seedSaved = key && storeLinkedSeed(record, otpSeed, key);
+    // The seed and the codes are Standard values: one catalog password prompt covers them and a Standard value.
+    QSharedPointer<CompositeKey> key;
+    if (selectedRecord() >= 0 && ((hasValue && shared) || (valueSaved && (hasSeed || hasCodes)))) {
+        key = approveSharedWrite(m_records[selectedRecord()], hasValue && shared && record.hasPayload);
     }
+    if (key && hasValue && shared) {
+        auto current = m_records[selectedRecord()];
+        if (!draft.originalName.isEmpty()) {
+            current.originalName = draft.originalName;
+        }
+        valueSaved = writeSharedValue(current, draft.value, draft.filePath, key);
+    }
+    // One failure does not keep the others from being saved.
+    const bool seedSaved = !hasSeed || (key && storeLinkedSecret(record, LinkKind::Seed, draft.otpSeed, key));
+    const bool codesSaved = !hasCodes || (key && storeLinkedSecret(record, LinkKind::Codes, draft.codes, key));
     refreshSidebar();
     refreshList();
     m_list->selectRecord(record.id);
     showSelected();
+    QStringList problems;
     if (!valueSaved) {
-        m_inspector->setStatus(record.hasPayload ? tr("The value was not replaced; the previous value is kept.")
-                                                 : tr("Saved without a value. Edit the item to store one."));
-    } else if (!seedSaved) {
-        m_inspector->setStatus(tr("Saved without the 2FA seed. Edit the account to add it."));
-    } else {
-        m_inspector->setStatus(hasSeed ? tr("Account and 2FA seed saved.") : tr("Credential value saved."));
+        problems.append(record.hasPayload ? tr("The value was not replaced; the previous value is kept.")
+                                          : tr("Saved without a value. Edit the item to store one."));
     }
+    if (!seedSaved) {
+        problems.append(tr("Saved without the 2FA seed. Edit the account to add it."));
+    }
+    if (!codesSaved) {
+        problems.append(tr("Saved without the recovery codes. Edit the account to add them."));
+    }
+    return !problems.isEmpty()   ? problems.join(QLatin1Char(' '))
+           : hasSeed && hasCodes ? tr("Account, 2FA seed and recovery codes saved.")
+           : hasSeed             ? tr("Account and 2FA seed saved.")
+           : hasCodes            ? tr("Account and recovery codes saved.")
+                                 : tr("Credential value saved.");
 }
 
-QSharedPointer<CompositeKey> ProjectVaultWidget::approveSharedWrite(const CatalogRecord& record)
+QSharedPointer<CompositeKey> ProjectVaultWidget::approveSharedWrite(const CatalogRecord& record, bool replacing)
 {
     const auto id = record.id.toString().toStdString();
     const auto request = m_access.begin(id, SecretAction::Edit);
     QDialog dialog(this);
-    dialog.setWindowTitle(record.hasPayload ? tr("Replace credential value") : tr("Store credential value"));
+    dialog.setWindowTitle(replacing ? tr("Replace credential value") : tr("Store credential value"));
     auto* form = new QFormLayout(&dialog);
     form->addRow(label(record.name));
     auto* password = new QLineEdit();
@@ -3129,27 +3140,32 @@ bool ProjectVaultWidget::writeSharedValue(CatalogRecord& record, QString& value,
     return true;
 }
 
-bool ProjectVaultWidget::storeLinkedSeed(const CatalogRecord& account, QString& seed, const QSharedPointer<CompositeKey>& key)
+bool ProjectVaultWidget::storeLinkedSecret(const CatalogRecord& account, LinkKind kind, QString& secret,
+                                           const QSharedPointer<CompositeKey>& key)
 {
-    const ScopedWipe wipeSeed(seed);
-    // Replace the account's existing seed, or create a linked OTP seed record (Standard tier).
-    const auto linked = std::find_if(m_records.cbegin(), m_records.cend(), [&account, this](const CatalogRecord& record) {
-        return record.linkedId == account.id && record.type == m_types[5];
+    const ScopedWipe wipeSecret(secret);
+    // A login has one 2FA seed, so a new key replaces it; new recovery codes are always a new record.
+    const auto linked = std::find_if(m_records.cbegin(), m_records.cend(), [&](const CatalogRecord& record) {
+        return kind == LinkKind::Seed && linkKind(record) == kind && record.linkedId == account.id;
     });
     CatalogRecord record;
     bool created = false;
     if (linked != m_records.cend()) {
         record = *linked;
-        if (record.hasPayload && !record.payloadShared) {
+        if (seedValueLocked(record)) {
             m_inspector->setStatus(tr("The linked 2FA seed uses its own password. Edit it from its own item."));
             return false;
         }
     } else {
-        record.name = tr("%1 2FA seed").arg(account.name);
-        record.type = m_types[5];
+        record.name = linkedName(kind, account);
+        record.type = kind == LinkKind::Seed ? m_types[5] : m_types[6];
         record.protection = tr("Standard");
         record.linkedId = account.id;
         record.consoleUrl = account.consoleUrl;
+        if (kind == LinkKind::Codes) {
+            record.username = account.username;
+            record.service = account.service.isEmpty() ? account.name : account.service;
+        }
         QString error;
         // Metadata first: the shared entry is keyed by the record's id.
         if (!m_store->saveRecord(record, error)) {
@@ -3159,11 +3175,11 @@ bool ProjectVaultWidget::storeLinkedSeed(const CatalogRecord& account, QString& 
         m_records = m_store->records();
         created = true;
     }
-    if (writeSharedValue(record, seed, {}, key)) {
+    if (writeSharedValue(record, secret, {}, key)) {
         return true;
     }
     if (created) {
-        // Do not leave an empty seed record behind: it would look like 2FA without a value.
+        // Do not leave an empty record behind: it would look like 2FA or codes without a value.
         QString error;
         if (m_store->removeRecord(record.id, error)) {
             m_records = m_store->records();
@@ -3377,7 +3393,7 @@ void ProjectVaultWidget::requestSampleAction(bool reveal)
     }
 }
 
-void ProjectVaultWidget::editMetadata(bool add, const QString& focusField, const CatalogRecord* codesFor)
+void ProjectVaultWidget::editMetadata(bool add, const QString& focusField, const QUuid& linkItem)
 {
     maskSecret();
     const auto index = selectedRecord();
@@ -3386,21 +3402,29 @@ void ProjectVaultWidget::editMetadata(bool add, const QString& focusField, const
     }
     const std::optional<CatalogRecord> existing = add ? std::nullopt : std::optional<CatalogRecord>(m_records[index]);
     const auto counts = countRecords(m_records);
-    // New recovery codes belong to their login, not to whatever list is on screen.
-    auto draft = editRecord(this, existing ? &*existing : nullptr, codesFor ? NavSelection{} : m_selection,
+    const auto context = linkItem.isNull() ? m_selection : NavSelection{Page::List, Category::Logins, {}};
+    auto draft = editRecord(this, existing ? &*existing : nullptr, context,
                             counts.projects.keys(), counts.apps.keys(), environmentChoices(), m_sample, focusField,
-                            codesFor);
+                            m_records, linkItem);
     if (!draft) {
         return;
     }
     const auto wipeSecrets = qScopeGuard([&draft] { wipeDraft(*draft); });
-    auto record = draft->record;
+    QVector<CatalogRecord> saved{draft->record};
+    if (!existing || existing->linkedId != draft->record.linkedId || existing->type != draft->record.type) {
+        saved += displacedSeeds(draft->record);
+    }
+    QString linkProblem;
     if (m_sample) {
-        if (add) {
-            record.id = QUuid::createUuid();
-            m_records.append(record);
-        } else if (const auto current = selectedRecord(); current >= 0 && m_records[current].id == record.id) {
-            m_records[current] = record;
+        for (auto& record : saved) {
+            const auto current = std::find_if(m_records.begin(), m_records.end(),
+                                              [&record](const CatalogRecord& other) { return other.id == record.id; });
+            if (record.id.isNull()) {
+                record.id = QUuid::createUuid();
+                m_records.append(record);
+            } else if (current != m_records.end()) {
+                *current = record;
+            }
         }
     } else {
         // The dialog is modal: only a lock can intervene, and it closes the catalog.
@@ -3408,14 +3432,24 @@ void ProjectVaultWidget::editMetadata(bool add, const QString& focusField, const
             return;
         }
         QString error;
-        if (!m_store->saveRecord(record, error)) {
+        if (!m_store->saveRecords(saved, error)) {
             m_inspector->setStatus(error);
             return;
         }
         m_records = m_store->records();
         // A saved record can change which accounts the last audit compared.
         clearReuse();
+        QVector<QUuid> items;
+        for (const auto& item : {draft->seedToLink, draft->codesToLink}) {
+            if (!item.isNull()) {
+                items.append(item);
+            }
+        }
+        if (!items.isEmpty() && !saveLinks(items, saved.first().id, error)) {
+            linkProblem = tr("The login was saved, but the chosen items were not linked. %1").arg(error);
+        }
     }
+    const auto record = saved.first();
     refreshSidebar();
     navigate(m_selection);
     m_list->selectRecord(record.id);
@@ -3424,50 +3458,194 @@ void ProjectVaultWidget::editMetadata(bool add, const QString& focusField, const
         navigate(NavSelection{});
         m_list->selectRecord(record.id);
     }
-    if (m_sample || (draft->value.isEmpty() && draft->filePath.isEmpty() && draft->otpSeed.isEmpty())) {
+    if (m_sample) {
         return;
     }
-    if (const auto current = selectedRecord(); current >= 0 && m_records[current].id == record.id) {
-        storeValues(draft->value, draft->filePath, draft->otpSeed, draft->originalName);
+    QString status;
+    const bool hasValues = !draft->value.isEmpty() || !draft->filePath.isEmpty() || !draft->otpSeed.isEmpty()
+                           || !draft->codes.isEmpty();
+    if (const auto current = selectedRecord(); hasValues && current >= 0 && m_records[current].id == record.id) {
+        status = storeValues(*draft);
+    }
+    if (!linkProblem.isEmpty()) {
+        status = status.isEmpty() ? linkProblem : linkProblem + QLatin1Char(' ') + status;
+    }
+    if (!status.isEmpty()) {
+        m_inspector->setStatus(status);
     }
 }
 
-void ProjectVaultWidget::linkExistingCodes()
+bool ProjectVaultWidget::offerCreate(const QString& title, const QString& text, const QString& action)
+{
+    QMessageBox box(QMessageBox::Information, title, text, QMessageBox::Cancel, this);
+    box.setTextFormat(Qt::PlainText);
+    auto* create = box.addButton(action, QMessageBox::AcceptRole);
+    box.setDefaultButton(create);
+    box.exec();
+    return box.clickedButton() == create && m_store->isOpen();
+}
+
+void ProjectVaultWidget::chooseLinked(LinkKind kind)
 {
     maskSecret();
     const auto index = selectedRecord();
     if (index < 0 || !m_store->isOpen() || !m_records[index].isAccount) {
         return;
     }
-    const auto accountId = m_records[index].id;
-    QStringList names;
-    QVector<QUuid> ids;
-    for (const auto& record : std::as_const(m_records)) {
-        if (record.type != QStringLiteral("Recovery codes") || record.isAccount || !record.linkedId.isNull()) {
-            continue;
+    const bool seed = kind == LinkKind::Seed;
+    const auto title = seed ? tr("Choose 2FA seed") : tr("Choose recovery codes");
+    const auto login = m_records[index].id;
+    const auto options = unlinkedOptions(m_records, kind);
+    if (options.isEmpty()) {
+        if (offerCreate(title,
+                        seed ? tr("No saved 2FA seed is free to link. Create a new one for this login?")
+                             : tr("No saved recovery codes are free to link. Create new ones for this login?"),
+                        tr("Create new"))) {
+            createLinked(kind);
         }
-        auto name = record.username.isEmpty() ? record.name : tr("%1 (%2)").arg(record.name, record.username);
-        // Two records may share a name; the choice must still point at one of them.
-        for (int copy = 2; names.contains(name); ++copy) {
-            name = tr("%1 #%2").arg(record.name).arg(copy);
-        }
-        names.append(name);
-        ids.append(record.id);
-    }
-    if (names.isEmpty()) {
-        m_inspector->setStatus(tr("No unlinked recovery codes. Use Add codes."));
         return;
     }
+    QStringList labels;
+    for (const auto& option : options) {
+        labels.append(option.label);
+    }
     bool accepted = false;
-    const auto chosen = QInputDialog::getItem(this, tr("Link recovery codes"), tr("Recovery codes"), names, 0, false,
-                                              &accepted);
-    const auto position = names.indexOf(chosen);
+    const auto position = labels.indexOf(
+        promptItem(this, title, seed ? tr("2FA seed to link") : tr("Recovery codes to link"), labels, &accepted));
     if (accepted && position >= 0) {
-        setCodesLink(ids[position], accountId);
+        changeLink(options[position].id, login);
     }
 }
 
-void ProjectVaultWidget::setCodesLink(const QUuid& codesId, const QUuid& accountId)
+void ProjectVaultWidget::createLinked(LinkKind kind)
+{
+    maskSecret();
+    const auto index = selectedRecord();
+    if (index < 0 || !m_store->isOpen() || !m_records[index].isAccount) {
+        return;
+    }
+    const bool seed = kind == LinkKind::Seed;
+    const auto login = m_records[index];
+    QDialog dialog(this);
+    dialog.setWindowTitle(seed ? tr("New 2FA seed") : tr("New recovery codes"));
+    auto* layout = new QVBoxLayout(&dialog);
+    layout->setSpacing(10);
+    layout->addWidget(label(login.username.isEmpty() ? tr("For %1").arg(login.name)
+                                                     : tr("For %1 (%2)").arg(login.name, login.username)));
+    auto* key = new QLineEdit();
+    key->setEchoMode(QLineEdit::Password);
+    key->setMaxLength(512);
+    key->setAccessibleName(tr("2FA seed"));
+    key->setPlaceholderText(tr("The site's authenticator setup key"));
+    auto* codes = new QPlainTextEdit();
+    codes->setAccessibleName(tr("New recovery codes"));
+    codes->setUndoRedoEnabled(false);
+    codes->setTabChangesFocus(true);
+    codes->setMinimumHeight(140);
+    codes->setPlaceholderText(tr("Paste or type the codes, one per line."));
+    layout->addWidget(key);
+    layout->addWidget(codes);
+    key->setVisible(seed);
+    codes->setVisible(!seed);
+    layout->addWidget(label(tr("Stored in the shared encrypted vault and linked to this login."), QStringLiteral("muted")));
+    auto* error = label({}, QStringLiteral("errorText"));
+    error->hide();
+    layout->addWidget(error);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
+    layout->addWidget(buttons);
+    // Runs before the dialog is destroyed, on every return path including cancel and lock.
+    const auto wipeDialog = qScopeGuard([key, codes] {
+        wipeText(key);
+        codes->clear();
+    });
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+        auto text = seed ? key->text() : codes->toPlainText();
+        const bool blank = std::all_of(text.cbegin(), text.cend(), [](QChar c) { return c.isSpace(); });
+        text.fill(QChar());
+        if (blank) {
+            error->setText(seed ? tr("Enter the authenticator setup key.") : tr("Enter the recovery codes."));
+            error->show();
+            return;
+        }
+        dialog.accept();
+    });
+    prepareDialog(dialog, 480, 680);
+    (seed ? static_cast<QWidget*>(key) : codes)->setFocus();
+    const bool accepted = dialog.exec() == QDialog::Accepted;
+    const auto current = selectedRecord();
+    if (!accepted || !m_store->isOpen() || current < 0 || m_records[current].id != login.id) {
+        return;
+    }
+    RecordDraft draft;
+    const auto wipeSecrets = qScopeGuard([&draft] { wipeDraft(draft); });
+    (seed ? draft.otpSeed : draft.codes) = seed ? key->text() : codes->toPlainText();
+    wipeText(key);
+    codes->clear();
+    m_inspector->setStatus(storeValues(draft));
+}
+
+void ProjectVaultWidget::linkToLogin()
+{
+    maskSecret();
+    const auto index = selectedRecord();
+    if (index < 0 || !m_store->isOpen() || !linkKind(m_records[index])) {
+        return;
+    }
+    const auto item = m_records[index].id;
+    const auto options = loginOptions(m_records);
+    if (options.isEmpty()) {
+        if (offerCreate(tr("Link to login"), tr("There are no logins yet. Create one and link this item to it?"),
+                        tr("Create login"))) {
+            editMetadata(true, {}, item);
+        }
+        return;
+    }
+    QStringList labels;
+    for (const auto& option : options) {
+        labels.append(option.label);
+    }
+    bool accepted = false;
+    const auto position =
+        labels.indexOf(promptItem(this, tr("Link to login"), tr("Login this item belongs to"), labels, &accepted));
+    if (accepted && position >= 0) {
+        changeLink(item, options[position].id);
+    }
+}
+
+QVector<CatalogRecord> ProjectVaultWidget::displacedSeeds(const CatalogRecord& record) const
+{
+    QVector<CatalogRecord> displaced;
+    if (linkKind(record) != LinkKind::Seed || record.linkedId.isNull()) {
+        return displaced;
+    }
+    for (auto other : m_records) {
+        if (other.id != record.id && linkKind(other) == LinkKind::Seed && other.linkedId == record.linkedId) {
+            other.linkedId = {};
+            displaced.append(other);
+        }
+    }
+    return displaced;
+}
+
+bool ProjectVaultWidget::saveLinks(const QVector<QUuid>& items, const QUuid& login, QString& error)
+{
+    QVector<CatalogRecord> changed;
+    for (auto record : std::as_const(m_records)) {
+        if (items.contains(record.id) && linkKind(record)) {
+            record.linkedId = login;
+            changed.append(record);
+            changed += displacedSeeds(record);
+        }
+    }
+    if (!m_store->saveRecords(changed, error)) {
+        return false;
+    }
+    m_records = m_store->records();
+    return true;
+}
+
+void ProjectVaultWidget::changeLink(const QUuid& item, const QUuid& login)
 {
     maskSecret();
     const auto selected = selectedRecord();
@@ -3475,24 +3653,30 @@ void ProjectVaultWidget::setCodesLink(const QUuid& codesId, const QUuid& account
         return;
     }
     const auto selectedId = m_records[selected].id;
-    const auto found = std::find_if(m_records.cbegin(), m_records.cend(),
-                                    [&codesId](const CatalogRecord& record) { return record.id == codesId; });
-    if (found == m_records.cend()) {
-        return;
+    // Only a seed that takes another one's place needs a word: that one stays in the vault.
+    QStringList displaced;
+    for (auto record : std::as_const(m_records)) {
+        if (record.id == item) {
+            record.linkedId = login;
+            for (const auto& seed : displacedSeeds(record)) {
+                displaced.append(seed.name);
+            }
+        }
     }
-    auto codes = *found;
-    codes.linkedId = accountId;
     QString error;
-    if (!m_store->saveRecord(codes, error)) {
+    if (!saveLinks({item}, login, error)) {
         m_inspector->setStatus(error);
         return;
     }
-    m_records = m_store->records();
     clearReuse();
     refreshSidebar();
     navigate(m_selection);
     m_list->selectRecord(selectedId);
     showSelected();
+    if (!displaced.isEmpty()) {
+        m_inspector->setStatus(tr("Linked. The previous 2FA seed \"%1\" was unlinked, not deleted.")
+                                   .arg(displaced.join(QStringLiteral(", "))));
+    }
 }
 
 void ProjectVaultWidget::lock()
