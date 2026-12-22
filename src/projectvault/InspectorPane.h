@@ -112,7 +112,7 @@ private:
     void addPaymentRows(QVBoxLayout* card);
     PaymentRow* paymentRow(const QString& field);
     void hidePaymentRow(PaymentRow& row);
-    void showPaymentSummary(const CatalogRecord& record);
+    void showPaymentSummary(const CatalogRecord& record, const QVector<Finding>& findings);
     QFrame* addRow(QVBoxLayout* card, const QString& caption, QLabel** captionOut = nullptr);
     void updateRowDividers();
     void refreshIcons();
@@ -173,6 +173,8 @@ private:
     QLabel* m_lastFour = nullptr;
     QFrame* m_expiresRow = nullptr;
     QLabel* m_expires = nullptr;
+    // "Card expired" or "Card expires soon", under the month.
+    QLabel* m_expiresFinding = nullptr;
     QFrame* m_networkRow = nullptr;
     QLabel* m_network = nullptr;
     QVector<PaymentRow> m_paymentRows;

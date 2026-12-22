@@ -69,7 +69,7 @@ QString breakable(const QString& value)
     for (const auto c : value) {
         if (c.isSpace()) {
             run = 0;
-        } else if (++run > 8) {
+        } else if (!c.isLowSurrogate() && ++run > 8) {
             text.append(QChar(0x200B));
             run = 1;
         }
@@ -483,6 +483,8 @@ void InspectorPane::addPaymentRows(QVBoxLayout* cardLayout)
     m_providerRow = addSummary(tr("Provider"), m_provider, &m_providerCaption);
     m_lastFourRow = addSummary(tr("Number ends in"), m_lastFour);
     m_expiresRow = addSummary(tr("Expires"), m_expires);
+    m_expiresFinding = label({}, QStringLiteral("findingRow"));
+    m_expiresRow->layout()->addWidget(m_expiresFinding);
     m_networkRow = addSummary(tr("Network"), m_network);
     for (const auto& type : itemTypes()) {
         for (const auto& field : paymentFields(type.name)) {
@@ -593,7 +595,7 @@ void InspectorPane::showPaymentField(const QString& field, const QString& value)
 }
 
 // What the catalog knows about a payment item without a password.
-void InspectorPane::showPaymentSummary(const CatalogRecord& record)
+void InspectorPane::showPaymentSummary(const CatalogRecord& record, const QVector<Finding>& findings)
 {
     m_payment = isPayment(record) ? itemType(record.type).name : QString();
     const bool payment = !m_payment.isEmpty();
@@ -608,6 +610,14 @@ void InspectorPane::showPaymentSummary(const CatalogRecord& record)
     show(m_providerRow, m_provider, record.service);
     show(m_lastFourRow, m_lastFour, record.lastFour);
     show(m_expiresRow, m_expires, displayExpiry(record.expires));
+    m_expiresFinding->clear();
+    for (const auto& finding : findings) {
+        if (finding.record == record.id
+            && (finding.kind == FindingKind::CardExpired || finding.kind == FindingKind::CardExpiresSoon)) {
+            m_expiresFinding->setText(findingText(finding));
+        }
+    }
+    m_expiresFinding->setVisible(!m_expiresFinding->text().isEmpty());
     show(m_networkRow, m_network, record.network);
 }
 
@@ -727,7 +737,7 @@ void InspectorPane::showEmpty()
     m_specFile->clear();
     fillChips({});
     fillHistory(CatalogRecord{}, {});
-    showPaymentSummary({});
+    showPaymentSummary({}, {});
     m_notes->clear();
     m_status->clear();
     m_stack->setCurrentWidget(m_empty);
@@ -791,7 +801,7 @@ void InspectorPane::showRecord(const CatalogRecord& record, const QVector<Findin
     m_userCaption->setText(record.username.contains(QLatin1Char('@')) ? tr("Email") : tr("Username"));
     m_userValue->setText(record.username);
     m_secretRow->setVisible(hasValue && !payment);
-    showPaymentSummary(record);
+    showPaymentSummary(record, findings);
     // The countdown belongs to the secret row, or to the whole card of a payment item.
     if (payment) {
         static_cast<QVBoxLayout*>(m_fieldsCard->layout())->insertWidget(0, m_countdownBar);

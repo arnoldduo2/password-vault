@@ -1018,6 +1018,10 @@ bool RecordDialog::checkPayment()
         return true;
     }
     auto change = takePayment();
+    if (m_existing && !m_existing->hasPayload && change.isEmpty()) {
+        // Saved earlier without its details: its name, bank and the like can change without adding them now.
+        return true;
+    }
     const auto warnings = paymentWarnings(type, change.values);
     // A stored field that is not cleared counts as filled in: the form does not know which ones are.
     auto filled = change.values;
@@ -1213,7 +1217,8 @@ void RecordDialog::save()
         return;
     }
     const auto url = m_url->text().trimmed();
-    if (!url.isEmpty() && !validConsoleUrl(url)) {
+    // A payment item has no address: what was typed before the kind changed is hidden and not saved.
+    if (!payment() && !url.isEmpty() && !validConsoleUrl(url)) {
         fail(tr("Enter an HTTPS address without sign-in information, a query, or a fragment."));
         m_url->setFocus();
         return;
