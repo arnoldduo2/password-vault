@@ -270,6 +270,7 @@ QStringList ImportDialog::leftOut() const
     add(tr("Earlier passwords of logins, left out: %1."), m_result.oldPasswords);
     add(tr("Not supported yet (such as identities), left out: %1."), m_result.unsupported);
     add(tr("Entries with nothing to save, left out: %1."), m_result.dropped);
+    add(tr("Values that could not be read, left out: %1."), m_result.unreadable);
     return lines;
 }
 

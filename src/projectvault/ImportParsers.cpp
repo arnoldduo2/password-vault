@@ -17,6 +17,7 @@
 #include <QUrl>
 
 #include <algorithm>
+#include <cmath>
 #include <optional>
 
 namespace ProjectVault
@@ -267,30 +268,69 @@ ImportResult parseCsv(ImportFormat format, const QByteArray& data, const ImportM
     return result;
 }
 
-// Bitwarden writes card details as text; a number is accepted as well.
-QString jsonText(const QJsonValue& value)
+// Bitwarden leaves an empty value out or writes null. Anything else of the wrong kind cannot be taken over, and is
+// counted in `unreadable` so that nobody deletes the file believing it was imported in full.
+bool absent(const QJsonValue& value)
 {
-    return value.isDouble() ? QString::number(value.toInteger()) : value.toString();
+    return value.isNull() || value.isUndefined();
+}
+
+QString jsonText(const QJsonValue& value, int& unreadable)
+{
+    if (!value.isString() && !absent(value)) {
+        ++unreadable;
+    }
+    return value.toString();
+}
+
+QJsonObject jsonObject(const QJsonValue& value, int& unreadable)
+{
+    if (!value.isObject() && !absent(value)) {
+        ++unreadable;
+    }
+    return value.toObject();
+}
+
+QJsonArray jsonArray(const QJsonValue& value, int& unreadable)
+{
+    if (!value.isArray() && !absent(value)) {
+        ++unreadable;
+    }
+    return value.toArray();
+}
+
+// Card details are text; a whole number that JSON holds exactly is accepted as well.
+QString cardText(const QJsonValue& value, int& unreadable)
+{
+    constexpr double MaxExact = 9007199254740991.0;
+    if (const auto number = value.toDouble(-1); value.isDouble() && number >= 0 && number <= MaxExact
+                                                && std::floor(number) == number) {
+        return QString::number(value.toInteger());
+    }
+    return jsonText(value, unreadable);
 }
 
 // Nothing the card holds is lost: a brand has no field of its own and is no bank, so it goes to the notes, and a card
 // without a number, which a payment item needs, becomes a secure note.
-void readCard(ImportItem& item, const QJsonObject& card)
+void readCard(ImportItem& item, const QJsonObject& card, int& unreadable)
 {
-    if (const auto brand = jsonText(card.value(QStringLiteral("brand"))).trimmed(); !brand.isEmpty()) {
+    const auto text = [&card, &unreadable](const char* name) {
+        return cardText(card.value(QLatin1String(name)), unreadable).trimmed();
+    };
+    if (const auto brand = text("brand"); !brand.isEmpty()) {
         appendLine(item.notes, message("Brand: %1").arg(brand));
     }
-    const auto month = jsonText(card.value(QStringLiteral("expMonth"))).trimmed();
-    const auto year = jsonText(card.value(QStringLiteral("expYear"))).trimmed();
+    const auto month = text("expMonth");
+    const auto year = text("expYear");
     const auto expiry = month + QLatin1Char('/') + year;
     item.expires = parseExpiry(expiry);
     if (item.expires.isEmpty() && !(month.isEmpty() && year.isEmpty())) {
         // Longer than a month can be: it may be anything, so it is stored as a value.
         appendLine(expiry.size() > 7 ? item.secret : item.notes, message("Expiry in the export: %1").arg(expiry));
     }
-    item.cardholder = jsonText(card.value(QStringLiteral("cardholderName"))).trimmed();
-    item.cardNumber = cleanPaymentValue(PaymentFormat::CardNumber, jsonText(card.value(QStringLiteral("number"))));
-    item.cardCode = jsonText(card.value(QStringLiteral("code"))).trimmed();
+    item.cardholder = text("cardholderName");
+    item.cardNumber = cleanPaymentValue(PaymentFormat::CardNumber, text("number"));
+    item.cardCode = text("code");
     item.card = !item.cardNumber.isEmpty();
     if (item.card) {
         return;
@@ -346,32 +386,41 @@ ImportResult parseBitwardenJson(const QByteArray& data)
         }
         ImportItem item;
         QStringList links;
-        item.name = object.value(QStringLiteral("name")).toString();
-        item.notes = object.value(QStringLiteral("notes")).toString();
-        for (const auto& fieldValue : object.value(QStringLiteral("fields")).toArray()) {
-            const auto field = fieldValue.toObject();
-            const auto text = field.value(QStringLiteral("value")).toString();
-            if (!text.isEmpty()) {
-                appendLine(field.value(QStringLiteral("type")).toInt() == 1 ? item.secret : item.notes,
-                           QStringLiteral("%1: %2").arg(field.value(QStringLiteral("name")).toString(), text));
+        auto& unreadable = result.unreadable;
+        const auto text = [&unreadable](const QJsonObject& from, const char* name) {
+            return jsonText(from.value(QLatin1String(name)), unreadable);
+        };
+        item.name = text(object, "name");
+        // A payment card shows only its last four, bank and expiry without a prompt, so its notes and every custom
+        // field are stored like a value.
+        const bool card = type == 3;
+        (card ? item.secret : item.notes) = text(object, "notes");
+        for (const auto& fieldValue : jsonArray(object.value(QStringLiteral("fields")), unreadable)) {
+            const auto field = jsonObject(fieldValue, unreadable);
+            const auto name = text(field, "name");
+            if (const auto content = text(field, "value"); !content.isEmpty()) {
+                appendLine(card || field.value(QStringLiteral("type")).toInt() == 1 ? item.secret : item.notes,
+                           QStringLiteral("%1: %2").arg(name, content));
             }
         }
         if (type == 1) {
-            const auto login = object.value(QStringLiteral("login")).toObject();
-            item.username = login.value(QStringLiteral("username")).toString();
-            item.password = login.value(QStringLiteral("password")).toString();
-            item.totp = login.value(QStringLiteral("totp")).toString();
-            for (const auto& uri : login.value(QStringLiteral("uris")).toArray()) {
-                links.append(uri.toObject().value(QStringLiteral("uri")).toString());
+            const auto login = jsonObject(object.value(QStringLiteral("login")), unreadable);
+            item.username = text(login, "username");
+            item.password = text(login, "password");
+            item.totp = text(login, "totp");
+            for (const auto& uri : jsonArray(login.value(QStringLiteral("uris")), unreadable)) {
+                links.append(text(jsonObject(uri, unreadable), "uri"));
             }
-            if (const auto passkeys = login.value(QStringLiteral("fido2Credentials")).toArray().size(); passkeys > 0) {
+            if (const auto passkeys = jsonArray(login.value(QStringLiteral("fido2Credentials")), unreadable).size();
+                passkeys > 0) {
                 result.passkeys += static_cast<int>(passkeys);
                 appendLine(item.notes, message("The passkey of this login was not imported."));
             }
-        } else if (type == 3) {
-            readCard(item, object.value(QStringLiteral("card")).toObject());
+        } else if (card) {
+            readCard(item, jsonObject(object.value(QStringLiteral("card")), unreadable), unreadable);
         }
-        result.oldPasswords += static_cast<int>(object.value(QStringLiteral("passwordHistory")).toArray().size());
+        result.oldPasswords +=
+            static_cast<int>(jsonArray(object.value(QStringLiteral("passwordHistory")), unreadable).size());
         addItem(result, std::move(item), links, type == 2);
     }
     return result;

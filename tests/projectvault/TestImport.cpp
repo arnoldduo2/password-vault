@@ -158,8 +158,9 @@ void testBitwardenCards()
     require(card.card && !card.secureNote && card.cardNumber == s("4111111111111111")
                 && card.cardholder == s("Test Person") && card.cardCode == s("123") && card.expires == s("2027-09"),
             "card fields");
-    require(card.notes == s("for travel\nlimit: low\nBrand: Visa") && card.secret == s("pin: 0042"),
-            "notes, visible and hidden fields as for a login; the brand is not taken for a bank");
+    require(card.notes == s("Brand: Visa") && card.secret == s("for travel\nlimit: low\npin: 0042"),
+            "a card's notes and every custom field are encrypted; the brand is not taken for a bank");
+    require(result.unreadable == 1, "a card that is not an object is counted");
     require(result.items[1].expires == s("2030-12") && result.items[1].cardCode == s("456"), "numbers instead of text");
     require(result.items[2].card && result.items[2].expires.isEmpty()
                 && result.items[2].notes == s("Expiry in the export: 13/2027"),
@@ -170,7 +171,7 @@ void testBitwardenCards()
     const auto& note = result.items[5];
     require(note.secureNote && !note.card && note.notes.isEmpty() && note.cardCode.isEmpty()
                 && note.secret
-                       == s("blue one\nBrand: Visa\nCardholder: Test Person\nSecurity code (CVV): 321\nExpires: 01/2028"),
+                       == s("Brand: Visa\nblue one\nCardholder: Test Person\nSecurity code (CVV): 321\nExpires: 01/2028"),
             "a card without a number becomes a secure note with everything in it");
     require(result.items[6].card && result.items[6].name == s("Imported item"), "a card without a name");
     for (const auto& item : result.items) {
@@ -179,6 +180,35 @@ void testBitwardenCards()
                     "no encrypted field in the catalog text");
         }
     }
+}
+
+// Values of the wrong kind are left out, and each one is counted.
+void testBitwardenUnreadable()
+{
+    const auto count = [](const char* item) {
+        const auto result = parseImport(ImportFormat::BitwardenJson, "{\"items\": [" + QByteArray(item) + "]}");
+        require(result.error.isEmpty() && result.items.size() == 1, "the rest of the entry is imported");
+        return result.unreadable;
+    };
+    require(count(R"({"type": 1, "name": "A", "notes": null, "fields": null, "passwordHistory": null,
+                     "login": {"username": "ada", "password": "pw", "totp": null, "uris": null}})") == 0,
+            "empty values are not left out");
+    require(count(R"({"type": 1, "name": "A", "login": {"username": "ada"},
+                     "fields": [{"name": "a", "value": 42, "type": 0}, {"name": "b", "value": true, "type": 1},
+                                {"name": "c", "value": ["x"], "type": 0}, 7, {"name": "d", "value": null, "type": 3},
+                                {"name": "e", "value": "text", "type": 0}]})") == 4,
+            "custom fields that are not text");
+    require(count(R"({"type": 1, "name": "A", "notes": 5, "fields": {}, "passwordHistory": "x",
+                     "login": {"username": "ada", "password": 12, "uris": [{"uri": 1}, "x"]}})") == 6,
+            "other values of a login");
+    require(count(R"({"type": 1, "name": "A", "notes": "kept", "login": "x"})") == 1, "a login that is not an object");
+    require(count(R"({"type": 3, "name": "A", "card": {"number": "4111111111111111", "code": 12.5, "expMonth": 9,
+                     "expYear": 2030, "brand": true, "cardholderName": -1}})") == 3,
+            "fractional and negative numbers and a truth value in a card");
+    require(count(R"({"type": 3, "name": "A", "card": {"number": 41111111111111111111, "code": "123"}})") == 1,
+            "a number JSON cannot hold exactly");
+    require(count(R"({"type": 3, "name": "A", "card": {"number": 4111111111111111, "code": 123}})") == 0,
+            "whole numbers are read");
 }
 
 void testBitwardenSkipped()
@@ -387,7 +417,7 @@ void testCards()
 
     auto everyday = card("Everyday", "4111111111111111", "2027-09");
     everyday.notes = s("Brand: Visa");
-    everyday.secret = s("pin: 0042");
+    everyday.secret = s("for travel\npin: 0042");
     const auto bare = card("Everyday", "5555555555554444", "");
     auto otherCode = everyday;
     otherCode.cardCode = s("999");
@@ -415,7 +445,9 @@ void testCards()
                                                   {s("cardholder"), s("Test Person")},
                                                   {s("cvv"), s("123")}}),
             "card fields in the encrypted value");
-    require(records[1].name == s("Everyday hidden fields") && value(records[1]) == s("pin: 0042"), "hidden fields");
+    require(records[1].type == TypeName::SecureNote && records[1].name == s("Everyday notes and fields")
+                && records[1].notes.isEmpty() && value(records[1]) == s("for travel\npin: 0042"),
+            "the card's own notes and fields are a secure note");
     require(records[2].lastFour == s("4444") && records[2].expires.isEmpty(), "second card");
 
     // Name, last four and expiry find a card that may be saved; it is skipped only when all it carries is stored.
@@ -429,8 +461,10 @@ void testCards()
     sameTail.cardNumber = s("5105105105101111");
     auto otherNotes = everyday;
     otherNotes.notes = s("Brand: Visa\nnew");
-    const QVector<ImportItem> items{everyday, otherName, otherExpiry, otherNumber, otherCode, sameTail, otherNotes};
-    require(importPossibleDuplicates(items, records) == QSet<int>({0, 4, 5, 6}), "name, last four and expiry");
+    auto otherSecret = everyday;
+    otherSecret.secret = s("for work\npin: 0042");
+    const QVector<ImportItem> items{everyday, otherName, otherExpiry, otherNumber, otherCode, sameTail, otherNotes, otherSecret};
+    require(importPossibleDuplicates(items, records) == QSet<int>({0, 4, 5, 6, 7}), "name, last four and expiry");
     require(importSavedDuplicates(store, store.payloadDirectory(), key, items) == QSet<int>({0}),
             "different content is imported");
     auto less = everyday;
@@ -553,6 +587,7 @@ int main(int argc, char** argv)
     testBrowserCsv();
     testBitwardenJson();
     testBitwardenCards();
+    testBitwardenUnreadable();
     testBitwardenSkipped();
     testOtherCsv();
     testDuplicates();

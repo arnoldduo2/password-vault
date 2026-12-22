@@ -36,7 +36,8 @@ struct ImportItem
     QString password;
     QString totp;
     QString notes;
-    // Stored like a value, never as record notes: a secure note's text, or a login's hidden custom fields.
+    // Stored like a value, never as record notes: a secure note's text, a login's hidden custom fields, or a card's
+    // notes and custom fields.
     QString secret;
     bool secureNote = false;
     // A payment card, always with a number: a card without one becomes a secure note.
@@ -69,6 +70,8 @@ struct ImportResult
     // Left out of logins that are imported themselves: their passkeys and their earlier passwords.
     int passkeys = 0;
     int oldPasswords = 0;
+    // Left out of imported and dropped entries: values that are not of the kind the format has there.
+    int unreadable = 0;
     QString error;
 };
 

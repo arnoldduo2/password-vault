@@ -67,8 +67,12 @@ QString recordNotes(const ImportItem& item)
                                    : notes;
 }
 
+// The secure note that holds an item's `secret`.
 QString hiddenTitle(const ImportItem& item)
 {
+    if (item.card) {
+        return message("%1 notes and fields").arg(item.name.left(MaxName - 17));
+    }
     return message("%1 hidden fields").arg(item.name.left(MaxName - 14));
 }
 
