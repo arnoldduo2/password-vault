@@ -99,7 +99,8 @@ QString cleanPaymentValue(PaymentFormat format, const QString& value);
 // The value as shown: a card number and an IBAN in groups. Copy uses the stored value.
 QString groupPaymentValue(PaymentFormat format, const QString& value);
 // The last four characters of a card's number, or of a bank account's number (or its IBAN). Empty when the
-// number is under eight characters long: four of them would then give away more than half of it.
+// number is under eight characters long: four of them would then give away more than half of it. Empty too when a
+// card's number holds anything but digits.
 QString paymentLastFour(const QString& type, const QMap<QString, QString>& values);
 
 // Why the item can't be saved, or empty.

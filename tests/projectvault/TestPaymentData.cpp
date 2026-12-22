@@ -140,6 +140,9 @@ int main()
             return paymentLastFour(type, {{QLatin1String(id), number}});
         };
         require(lastFour(TypeName::PaymentCard, "number", CardNumber) == QStringLiteral("1111"), "last four of a card");
+        for (const auto& mixed : {"4111 1111 1111 1111 pin 9876", "4111x11111111111", "abandon abandon", "4111/1111/1111/1111"}) {
+            require(lastFour(TypeName::PaymentCard, "number", QLatin1String(mixed)).isEmpty(), "a card number is digits only");
+        }
         require(lastFour(TypeName::BankAccount, "accountNumber", QStringLiteral("1234567")).isEmpty(), "seven digits are too short");
         require(lastFour(TypeName::BankAccount, "accountNumber", QStringLiteral("12 34-567")).isEmpty(),
                 "separators do not count");

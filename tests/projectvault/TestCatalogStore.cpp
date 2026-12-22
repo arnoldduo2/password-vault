@@ -661,6 +661,30 @@ int main(int argc, char** argv)
                         && payments.records().first().originalName == QStringLiteral(".env.local")
                         && payments.records().first().lastFour.isEmpty(),
                     "schema 3 catalog opens, and only payment items have a payment summary");
+            // A backup made by 1.1.0 holds a schema 3 catalog: nothing was saved here yet.
+            const auto oldBackup = schemaRoot.filePath(QStringLiteral("schema3.vwbak"));
+            const auto recovery = QStringLiteral("dummy-schema3-recovery");
+            require(ProjectVault::BackupService::save(oldBackup, recovery, payments, payments.payloadDirectory(), error),
+                    "back up a schema 3 catalog");
+            const QDir oldRoot(schemaRoot.filePath(QStringLiteral("schema3-restore")));
+            auto oldRestore =
+                ProjectVault::BackupService::prepare(oldRoot, oldBackup, recovery, schemaPassword, {}, error);
+            require(oldRestore && oldRestore->activate(oldRoot, error), "restore a schema 3 backup");
+            {
+                ProjectVault::CatalogStore restored(ProjectVault::BackupService::activeCatalog(oldRoot, error));
+                require(restored.open(schemaPassword, false, error) && restored.records().size() == 1
+                            && restored.records().first().originalName == QStringLiteral(".env.local")
+                            && restored.records().first().projects == QStringList{QStringLiteral("Website")},
+                        "the restored schema 3 catalog opens");
+                ProjectVault::CatalogRecord added;
+                added.name = QStringLiteral("Test card");
+                added.type = QStringLiteral("Payment card");
+                added.lastFour = QStringLiteral("1111");
+                require(restored.saveRecord(added, error), "it takes a payment item");
+                restored.close();
+                require(restored.open(schemaPassword, false, error) && restored.records().size() == 2,
+                        "and opens again after the upgrade");
+            }
             ProjectVault::CatalogRecord card;
             card.name = QStringLiteral("Test card");
             card.type = QStringLiteral("Payment card");

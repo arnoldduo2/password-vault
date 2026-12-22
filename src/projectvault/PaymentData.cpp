@@ -336,6 +336,15 @@ QString paymentLastFour(const QString& type, const QMap<QString, QString>& value
                                 : name == TypeName::BankAccount ? QStringList{AccountNumber, IbanId}
                                                                 : QStringList{};
     for (const auto& id : sources) {
+        if (name == TypeName::PaymentCard) {
+            // Anything but digits is no card number: its last characters may be another secret, such as a PIN.
+            auto cleaned = cleanPaymentValue(PaymentFormat::CardNumber, values.value(id));
+            const bool digits = allDigits(cleaned);
+            cleaned.fill(QChar());
+            if (!digits) {
+                continue;
+            }
+        }
         QString plain;
         for (const auto c : values.value(id).toUpper()) {
             if ((c >= QLatin1Char('0') && c <= QLatin1Char('9')) || (c >= QLatin1Char('A') && c <= QLatin1Char('Z'))) {
