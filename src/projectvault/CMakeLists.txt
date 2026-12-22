@@ -22,6 +22,7 @@ add_library(vaultwerk_ui STATIC
     ImportService.cpp
     InspectorPane.cpp
     ItemListPane.cpp
+    ItemTypes.cpp
     OverviewPage.cpp
     Navigation.cpp
     PayloadStore.cpp

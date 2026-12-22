@@ -6,6 +6,7 @@
 
 #include "EnvLine.h"
 #include "ItemListPane.h"
+#include "ItemTypes.h"
 
 #include <QApplication>
 #include <QDate>
@@ -60,38 +61,6 @@ void repolish(QWidget* widget)
 {
     widget->style()->unpolish(widget);
     widget->style()->polish(widget);
-}
-
-bool isType(const CatalogRecord& record, const char* type)
-{
-    return record.type.compare(QLatin1String(type), Qt::CaseInsensitive) == 0;
-}
-
-// Types whose value is a multi-line block (JSON, env file, key or certificate text).
-bool isBlockType(const CatalogRecord& record)
-{
-    return isType(record, "SSH private key") || isType(record, "Certificate") || isType(record, "Config (JSON)")
-           || isType(record, "Env file");
-}
-
-// Types shown with the Algorithm / Protection / File name cards.
-bool isSpecType(const CatalogRecord& record)
-{
-    return isType(record, "SSH private key") || isType(record, "Certificate") || isType(record, "Encryption key");
-}
-
-QString blockCaption(const CatalogRecord& record)
-{
-    if (isType(record, "SSH private key")) {
-        return QObject::tr("Private key (PEM)");
-    }
-    if (isType(record, "Certificate")) {
-        return QObject::tr("Certificate");
-    }
-    if (isType(record, "Config (JSON)")) {
-        return QObject::tr("Configuration");
-    }
-    return QObject::tr("Environment variables");
 }
 
 QString formatDate(const QDate& date)
@@ -627,8 +596,8 @@ void InspectorPane::showRecord(const CatalogRecord& record, const QVector<Findin
     m_copyEnv->setVisible(canCopy && canCopyAsEnv(record.variable, record.type));
 
     // Fields card.
-    const bool block = isBlockType(record);
-    setBlockMode(block, block ? blockCaption(record) : tr("Secret value"));
+    const auto& type = itemType(record.type);
+    setBlockMode(type.blockCaption != nullptr, type.blockCaption ? QObject::tr(type.blockCaption) : tr("Secret value"));
     m_userRow->setVisible(!record.username.isEmpty());
     m_userCaption->setText(record.username.contains(QLatin1Char('@')) ? tr("Email") : tr("Username"));
     m_userValue->setText(record.username);
@@ -650,7 +619,7 @@ void InspectorPane::showRecord(const CatalogRecord& record, const QVector<Findin
     m_linksCard->hide();
 
     // SSH and certificate spec cards.
-    m_specGrid->setVisible(isSpecType(record));
+    m_specGrid->setVisible(type.specCards);
     const auto protection = m_sample                ? record.protection
                             : record.payloadShared ? tr("Standard: shared vault, opens with the catalog password")
                             : record.hasPayload && independentTier

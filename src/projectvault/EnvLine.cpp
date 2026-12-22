@@ -3,6 +3,7 @@
  */
 
 #include "EnvLine.h"
+#include "ItemTypes.h"
 
 namespace ProjectVault
 {
@@ -43,9 +44,7 @@ bool validEnvName(const QString& name)
 
 bool canCopyAsEnv(const QString& variable, const QString& type)
 {
-    return validEnvName(variable) && type.compare(QLatin1String("OTP seed"), Qt::CaseInsensitive) != 0
-           && type.compare(QLatin1String("Env file"), Qt::CaseInsensitive) != 0
-           && type.compare(QLatin1String("Config (JSON)"), Qt::CaseInsensitive) != 0;
+    return validEnvName(variable) && itemType(type).copyAsEnv;
 }
 
 QString envLine(const QString& name, const QString& value)

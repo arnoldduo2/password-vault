@@ -220,16 +220,7 @@ private:
     const QStringList m_projects{QStringLiteral("Website"), QStringLiteral("Mobile app"), QStringLiteral("Internal tools")};
     const QStringList m_services{QStringLiteral("Anthropic"), QStringLiteral("ElevenLabs"), QStringLiteral("Hostinger")};
     const QStringList m_environments{
-        QStringLiteral("Production"), QStringLiteral("Development"), QStringLiteral("Staging")};
-    const QStringList m_types{QStringLiteral("API key"),
-                              QStringLiteral("Password"),
-                              QStringLiteral("OAuth token"),
-                              QStringLiteral("SSH private key"),
-                              QStringLiteral("Encryption key"),
-                              QStringLiteral("OTP seed"),
-                              QStringLiteral("Recovery codes"),
-                              QStringLiteral("Secure note")};
-    std::unique_ptr<CatalogStore> m_store;
+        QStringLiteral("Production"), QStringLiteral("Development"), QStringLiteral("Staging")};    std::unique_ptr<CatalogStore> m_store;
     // Made on first use; tests put a fake here so Windows is never asked.
     std::unique_ptr<HelloProvider> m_hello;
     QDir m_storageRoot;

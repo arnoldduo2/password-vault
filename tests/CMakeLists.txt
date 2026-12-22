@@ -208,33 +208,39 @@ add_unit_test(NAME testprojectvaultpayload
 
 add_unit_test(NAME testprojectvaultcatalog
         SOURCES projectvault/TestCatalogStore.cpp ../src/projectvault/Authenticator.cpp ../src/projectvault/BackupService.cpp
-                ../src/projectvault/CatalogStore.cpp ../src/projectvault/Navigation.cpp ../src/projectvault/PayloadStore.cpp
+                ../src/projectvault/CatalogStore.cpp ../src/projectvault/ItemTypes.cpp ../src/projectvault/Navigation.cpp
+                ../src/projectvault/PayloadStore.cpp
         LIBS keepassxc_core)
 
 add_unit_test(NAME testprojectvaultimport
         SOURCES projectvault/TestImport.cpp ../src/projectvault/CatalogStore.cpp ../src/projectvault/ImportParsers.cpp
-                ../src/projectvault/ImportService.cpp ../src/projectvault/PayloadStore.cpp
+                ../src/projectvault/ImportService.cpp ../src/projectvault/ItemTypes.cpp ../src/projectvault/PayloadStore.cpp
         LIBS keepassxc_core)
 
 add_unit_test(NAME testprojectvaulthello
         SOURCES projectvault/TestHelloProtection.cpp ../src/projectvault/BackupService.cpp
                 ../src/projectvault/CatalogStore.cpp ../src/projectvault/HelloProtection.cpp
                 ../src/projectvault/ImportParsers.cpp ../src/projectvault/ImportService.cpp
-                ../src/projectvault/PayloadStore.cpp ../src/projectvault/SignInPolicy.cpp
+                ../src/projectvault/ItemTypes.cpp ../src/projectvault/PayloadStore.cpp ../src/projectvault/SignInPolicy.cpp
         LIBS keepassxc_core)
 
 add_unit_test(NAME testprojectvaultnavigation
-        SOURCES projectvault/TestNavigation.cpp ../src/projectvault/Navigation.cpp
+        SOURCES projectvault/TestNavigation.cpp ../src/projectvault/ItemTypes.cpp ../src/projectvault/Navigation.cpp
         LIBS Qt6::Core)
 target_include_directories(testprojectvaultnavigation PRIVATE ../src)
 
+add_unit_test(NAME testprojectvaultitemtypes
+        SOURCES projectvault/TestItemTypes.cpp ../src/projectvault/ItemTypes.cpp
+        LIBS Qt6::Core)
+target_include_directories(testprojectvaultitemtypes PRIVATE ../src)
+
 add_unit_test(NAME testprojectvaultaudit
-        SOURCES projectvault/TestAuditEngine.cpp ../src/projectvault/AuditEngine.cpp
+        SOURCES projectvault/TestAuditEngine.cpp ../src/projectvault/AuditEngine.cpp ../src/projectvault/ItemTypes.cpp
         LIBS Qt6::Core)
 target_include_directories(testprojectvaultaudit PRIVATE ../src)
 
 add_unit_test(NAME testprojectvaultenvline
-        SOURCES projectvault/TestEnvLine.cpp ../src/projectvault/EnvLine.cpp
+        SOURCES projectvault/TestEnvLine.cpp ../src/projectvault/EnvLine.cpp ../src/projectvault/ItemTypes.cpp
         LIBS Qt6::Core)
 target_include_directories(testprojectvaultenvline PRIVATE ../src)
 

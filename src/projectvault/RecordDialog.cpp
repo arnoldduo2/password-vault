@@ -4,6 +4,7 @@
 
 #include "RecordDialog.h"
 #include "EnvLine.h"
+#include "ItemTypes.h"
 #include "core/PasswordGenerator.h"
 
 #include <QAbstractItemView>
@@ -48,23 +49,13 @@ namespace
 constexpr qint64 MaxValueBytes = 16 * 1024 * 1024;
 constexpr int MaxHistory = 20;
 const auto IndependentVault = QStringLiteral("Independent vault");
-const auto ConfigJson = QStringLiteral("Config (JSON)");
-
-const auto RecoveryCodes = QStringLiteral("Recovery codes");
-
 QStringList secretTypes()
 {
-    return {QStringLiteral("API key"),
-            QStringLiteral("OAuth token"),
-            QStringLiteral("Password"),
-            QStringLiteral("SSH private key"),
-            QStringLiteral("Certificate"),
-            QStringLiteral("Encryption key"),
-            ConfigJson,
-            QStringLiteral("Env file"),
-            QStringLiteral("OTP seed"),
-            QStringLiteral("Recovery codes"),
-            QStringLiteral("Secure note")};
+    QStringList names;
+    for (const auto& type : itemTypes()) {
+        names.append(type.name);
+    }
+    return names;
 }
 
 // The type a new developer secret starts with when created from a sidebar category.
@@ -72,15 +63,15 @@ QString typeForCategory(Category category)
 {
     switch (category) {
     case Category::SshCerts:
-        return QStringLiteral("SSH private key");
+        return TypeName::SshKey;
     case Category::EnvBundles:
-        return QStringLiteral("Env file");
+        return TypeName::EnvFile;
     case Category::RecoveryCodes:
-        return QStringLiteral("Recovery codes");
+        return TypeName::RecoveryCodes;
     case Category::Notes:
-        return QStringLiteral("Secure note");
+        return TypeName::SecureNote;
     default:
-        return QStringLiteral("API key");
+        return TypeName::ApiKey;
     }
 }
 
@@ -834,9 +825,7 @@ void RecordDialog::fillChips(bool project)
 // Standard otherwise.
 int RecordDialog::defaultTier() const
 {
-    static const QStringList highImpact{QStringLiteral("SSH private key"), QStringLiteral("Encryption key"),
-                                        QStringLiteral("Recovery codes")};
-    return isProductionEnvironment(m_environment->currentText()) && highImpact.contains(m_type->currentText()) ? 1 : 0;
+    return isProductionEnvironment(m_environment->currentText()) && itemType(m_type->currentText()).highImpact ? 1 : 0;
 }
 
 void RecordDialog::followDefaultTier()
@@ -860,7 +849,7 @@ void RecordDialog::applyKind()
         return;
     }
     // Recovery codes keep the username of the login they belong to.
-    m_form->setRowVisible(m_username, isAccount || m_type->currentText() == RecoveryCodes);
+    m_form->setRowVisible(m_username, isAccount || m_type->currentText() == TypeName::RecoveryCodes);
     // Sample mode stores no values, so there is nothing to create here.
     m_form->setRowVisible(m_seedBox, isAccount && !m_sample);
     m_form->setRowVisible(m_codesBox, isAccount && !m_sample);
@@ -879,7 +868,7 @@ void RecordDialog::applyKind()
     }
     m_urlLabel->setText(isAccount ? tr("&Website") : tr("&Console URL"));
     m_valueLabel->setText(isAccount ? tr("Pass&word") : tr("&Value"));
-    m_generate->setVisible(m_value->isEnabled() && (isAccount || m_type->currentText() == QStringLiteral("Password")));
+    m_generate->setVisible(m_value->isEnabled() && (isAccount || m_type->currentText() == TypeName::Password));
     m_import->setVisible(!isAccount);
     // A password needs little room, and the 2FA and recovery codes choices below it should be in view.
     m_value->setMaximumHeight(isAccount ? 110 : QWIDGETSIZE_MAX);
@@ -922,9 +911,9 @@ void RecordDialog::importFile()
         if (!m_existing && !account()) {
             const auto suffix = info.suffix().toLower();
             if (suffix == QStringLiteral("json")) {
-                m_type->setCurrentText(ConfigJson);
+                m_type->setCurrentText(TypeName::ConfigJson);
             } else if (suffix == QStringLiteral("env") || info.fileName().startsWith(QStringLiteral(".env"))) {
-                m_type->setCurrentText(QStringLiteral("Env file"));
+                m_type->setCurrentText(TypeName::EnvFile);
             }
         }
         m_error->hide();
@@ -976,7 +965,7 @@ void RecordDialog::showJsonStatus()
     auto text = m_value->toPlainText();
     const auto start = std::find_if_not(text.cbegin(), text.cend(), [](QChar c) { return c.isSpace(); });
     const bool looksJson = start != text.cend() && (*start == QLatin1Char('{') || *start == QLatin1Char('['));
-    if (m_type->currentText() != ConfigJson && !looksJson) {
+    if (m_type->currentText() != TypeName::ConfigJson && !looksJson) {
         text.fill(QChar());
         m_jsonStatus->hide();
         return;
@@ -1072,7 +1061,7 @@ void RecordDialog::save()
             fail(tr("Keep the environment name to 40 characters or fewer."));
             return;
         }
-        if (m_type->currentText() == ConfigJson && !m_value->document()->isEmpty()) {
+        if (m_type->currentText() == TypeName::ConfigJson && !m_value->document()->isEmpty()) {
             auto text = m_value->toPlainText();
             int line = 0;
             const bool valid = validateJson(text, line);
@@ -1102,7 +1091,7 @@ RecordDraft RecordDialog::takeDraft()
     if (isAccount) {
         record.username = m_username->text().trimmed();
         if (!m_existing || !m_existing->isAccount) {
-            record.type = QStringLiteral("Password");
+            record.type = TypeName::Password;
         }
         if (!record.hasPayload && (!m_existing || !m_existing->isAccount)) {
             record.protection = QStringLiteral("Standard");
@@ -1116,9 +1105,9 @@ RecordDraft RecordDialog::takeDraft()
         record.apps = m_apps;
         record.rotationDays = m_rotation->value();
         // Only recovery codes show the username; other secrets keep whatever they already had.
-        if (record.type == RecoveryCodes) {
+        if (record.type == TypeName::RecoveryCodes) {
             record.username = m_username->text().trimmed();
-        } else if (m_existing && m_existing->type == RecoveryCodes) {
+        } else if (m_existing && m_existing->type == TypeName::RecoveryCodes) {
             record.username.clear();
         }
         // Seeds and recovery codes belong to the chosen login; any other type loses the link when it changes.

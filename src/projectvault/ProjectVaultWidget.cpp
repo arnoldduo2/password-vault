@@ -15,6 +15,7 @@
 #include "EnvLine.h"
 #include "InspectorPane.h"
 #include "ItemListPane.h"
+#include "ItemTypes.h"
 #include "Navigation.h"
 #include "OverviewPage.h"
 #include "PayloadStore.h"
@@ -271,24 +272,24 @@ QVector<CatalogRecord> ProjectVaultWidget::sampleRecords() const
     };
     const auto isoDaysAgo = [](int days) { return QDate::currentDate().addDays(-days).toString(Qt::ISODate); };
     QVector<CatalogRecord> records{
-        make(tr("Claude API key"), m_projects[0], m_services[0], m_environments[0], m_types[0],
+        make(tr("Claude API key"), m_projects[0], m_services[0], m_environments[0], TypeName::ApiKey,
              QStringLiteral("ANTHROPIC_API_KEY"), tr("Standard"), {}, isoDaysAgo(30), {},
              tr("Production API access for the website."), {}),
-        make(tr("ElevenLabs API key"), m_projects[1], m_services[1], m_environments[1], m_types[0],
+        make(tr("ElevenLabs API key"), m_projects[1], m_services[1], m_environments[1], TypeName::ApiKey,
              QStringLiteral("ELEVENLABS_API_KEY"), tr("Standard"), {}, {}, {}, {}, {}),
-        make(tr("VPS sudo login"), m_projects[2], m_services[2], m_environments[0], m_types[1],
+        make(tr("VPS sudo login"), m_projects[2], m_services[2], m_environments[0], TypeName::Password,
              {}, tr("Standard"), {}, {}, {}, {}, tr("Set a rotation interval")),
-        make(tr("Deploy key"), m_projects[2], m_services[2], m_environments[0], m_types[3],
+        make(tr("Deploy key"), m_projects[2], m_services[2], m_environments[0], TypeName::SshKey,
              QStringLiteral("DEPLOY_SSH_KEY"), tr("Independent vault"), QStringLiteral("Ed25519"),
              isoDaysAgo(94), {}, tr("Dedicated production deployment key."), {}),
-        make(tr("Claude dev key"), m_projects[1], m_services[0], m_environments[1], m_types[0],
+        make(tr("Claude dev key"), m_projects[1], m_services[0], m_environments[1], TypeName::ApiKey,
              QStringLiteral("ANTHROPIC_API_KEY"), tr("Standard"), {}, {}, {}, {}, {}),
-        make(tr("GitHub OAuth token"), {}, QStringLiteral("GitHub"), m_environments[1], m_types[2],
+        make(tr("GitHub OAuth token"), {}, QStringLiteral("GitHub"), m_environments[1], TypeName::OAuthToken,
              QStringLiteral("GITHUB_TOKEN"), tr("Standard"), {}, {}, {}, tr("Token used by the coding agent."), {}),
-        make(tr("Hostinger login"), {}, m_services[2], {}, m_types[1], {}, tr("Standard"), {}, {}, {}, {}, {}),
-        make(tr("Website .env"), m_projects[0], QStringLiteral("Vercel"), m_environments[0], QStringLiteral("Env file"),
+        make(tr("Hostinger login"), {}, m_services[2], {}, TypeName::Password, {}, tr("Standard"), {}, {}, {}, {}, {}),
+        make(tr("Website .env"), m_projects[0], QStringLiteral("Vercel"), m_environments[0], TypeName::EnvFile,
              {}, tr("Standard"), {}, {}, {}, {}, {}),
-        make(tr("GitHub recovery codes"), m_projects[2], QStringLiteral("GitHub"), {}, m_types[6],
+        make(tr("GitHub recovery codes"), m_projects[2], QStringLiteral("GitHub"), {}, TypeName::RecoveryCodes,
              {}, tr("Standard"), {}, {}, {}, {}, {})};
     // ISO dates and rotation in days, as real records: Claude API key is due in 60 days, the deploy key is 4 days overdue.
     records[0].rotationDays = 90;
@@ -2478,7 +2479,7 @@ void ProjectVaultWidget::revealPayload()
     m_revealed = true;
     // For a stored website OTP seed, precompute only the codes needed for the 15-second window so
     // the seed itself is not kept for refreshing. Codes are display-only and never persisted.
-    const bool otp = record.type == m_types[5];
+    const bool otp = record.type == TypeName::OtpSeed;
     if (otp) {
         m_otpCodes = Authenticator::websiteCodes(*value, QDateTime::currentSecsSinceEpoch(), 15);
         if (!m_otpCodes.isEmpty()) {
@@ -2779,7 +2780,7 @@ void ProjectVaultWidget::copyPayload(bool asEnv)
         return;
     }
     const auto record = m_records[index];
-    const bool otpRecord = record.type == m_types[5];
+    const bool otpRecord = record.type == TypeName::OtpSeed;
     // An invalid variable name (or an Env file / JSON type) cannot be a `NAME=value` line; a seed copies its code.
     if (asEnv && !otpRecord && !canCopyAsEnv(record.variable, record.type)) {
         m_inspector->setStatus(tr("Copy as .env needs a variable name of letters, digits and underscores."));
@@ -2791,7 +2792,7 @@ void ProjectVaultWidget::copyPayload(bool asEnv)
     }
     auto value = readTextValue(m_records[index], key);
     // For a website OTP seed, copy the current one-time code rather than the seed.
-    const bool otp = record.type == m_types[5];
+    const bool otp = record.type == TypeName::OtpSeed;
     QString code;
     if (value && otp) {
         auto codes = Authenticator::websiteCodes(*value, QDateTime::currentSecsSinceEpoch());
@@ -3158,7 +3159,7 @@ bool ProjectVaultWidget::storeLinkedSecret(const CatalogRecord& account, LinkKin
         }
     } else {
         record.name = linkedName(kind, account);
-        record.type = kind == LinkKind::Seed ? m_types[5] : m_types[6];
+        record.type = kind == LinkKind::Seed ? TypeName::OtpSeed : TypeName::RecoveryCodes;
         record.protection = tr("Standard");
         record.linkedId = account.id;
         record.consoleUrl = account.consoleUrl;

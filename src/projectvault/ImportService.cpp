@@ -3,6 +3,7 @@
  */
 
 #include "ImportService.h"
+#include "ItemTypes.h"
 #include "PayloadStore.h"
 #include "keys/CompositeKey.h"
 
@@ -23,8 +24,6 @@ namespace
 constexpr int MaxName = 100;
 constexpr int MaxUsername = 200;
 constexpr int MaxNotes = 4000;
-
-const auto SecureNote = QStringLiteral("Secure note");
 
 QString message(const char* text)
 {
@@ -75,7 +74,7 @@ QString hiddenTitle(const ImportItem& item)
 bool samePlace(const ImportItem& item, const CatalogRecord& record)
 {
     if (item.secureNote) {
-        return record.type == SecureNote && !record.isAccount && record.name == item.name.left(MaxName);
+        return record.type == TypeName::SecureNote && !record.isAccount && record.name == item.name.left(MaxName);
     }
     const auto site = siteOf(item.url);
     return record.isAccount && siteOf(record.consoleUrl) == site
@@ -174,7 +173,7 @@ std::optional<QSet<int>> importSavedDuplicates(const CatalogStore& store,
     };
     const auto savedNote = [&saved](const QString& name, const QString& text) {
         return saved([&name](const CatalogRecord& record) {
-            return record.type == SecureNote && !record.isAccount && record.name == name.left(MaxName);
+            return record.type == TypeName::SecureNote && !record.isAccount && record.name == name.left(MaxName);
         }, text);
     };
 
@@ -198,7 +197,7 @@ std::optional<QSet<int>> importSavedDuplicates(const CatalogStore& store,
                 continue;
             }
             if (item.totp.isEmpty() || saved([&login](const CatalogRecord& record) {
-                    return record.linkedId == login.id && record.type == QStringLiteral("OTP seed");
+                    return record.linkedId == login.id && record.type == TypeName::OtpSeed;
                 }, item.totp)) {
                 duplicates.insert(i);
                 break;
@@ -256,7 +255,7 @@ bool commitImport(CatalogStore& store,
     const auto addNote = [&add](const QString& name, const QString& text) {
         CatalogRecord record;
         record.name = name;
-        record.type = SecureNote;
+        record.type = TypeName::SecureNote;
         record.projects = {message("Imported")};
         add(record, text);
     };
@@ -268,7 +267,7 @@ bool commitImport(CatalogStore& store,
         }
         CatalogRecord login;
         login.name = item.name;
-        login.type = QStringLiteral("Password");
+        login.type = TypeName::Password;
         login.isAccount = true;
         login.consoleUrl = item.url;
         login.username = item.username.left(MaxUsername);
@@ -281,7 +280,7 @@ bool commitImport(CatalogStore& store,
         if (!item.totp.isEmpty()) {
             CatalogRecord seed;
             seed.name = message("%1 2FA seed").arg(item.name.left(MaxName - 9));
-            seed.type = QStringLiteral("OTP seed");
+            seed.type = TypeName::OtpSeed;
             seed.linkedId = accountId;
             seed.consoleUrl = item.url;
             add(seed, item.totp);

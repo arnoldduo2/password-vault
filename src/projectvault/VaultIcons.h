@@ -5,6 +5,8 @@
 #ifndef PROJECTVAULT_VAULTICONS_H
 #define PROJECTVAULT_VAULTICONS_H
 
+#include "NavIcon.h"
+
 #include <QColor>
 #include <QIcon>
 #include <QPixmap>
@@ -12,41 +14,6 @@
 
 namespace ProjectVault
 {
-enum class NavIcon
-{
-    Vault,
-    Services,
-    Audit,
-    Projects,
-    ProjectItem,
-    Settings,
-    ThemeSun,
-    ThemeMoon,
-    Lock,
-    CollapseLeft,
-    ExpandRight,
-    ChevronDown,
-    ChevronRight,
-    Overview,
-    AllItems,
-    Login,
-    ApiKey,
-    SshCert,
-    EnvBundle,
-    RecoveryCodes,
-    SecureNote,
-    App,
-    KeyGenerator,
-    Search,
-    Plus,
-    Avatar,
-    Edit,
-    Copy,
-    Eye,
-    EyeOff,
-    Terminal
-};
-
 // Icon colours for each theme. Kept here so that no other source file carries colour literals.
 enum class IconTone
 {

@@ -3,6 +3,7 @@
  */
 
 #include "CatalogStore.h"
+#include "ItemTypes.h"
 #include "PayloadStore.h"
 
 #include "core/CustomData.h"
@@ -146,22 +147,17 @@ QSharedPointer<CompositeKey> compositeKey(const QString& password, const QByteAr
 
 bool validRecord(const CatalogRecord& record)
 {
-    // Accounts, and the recovery codes and 2FA seeds that may belong to one, need no project or app tag.
+    // Accounts, and the types that say so (see ItemTypes), need no project or app tag.
     return !record.name.trimmed().isEmpty() && !record.type.isEmpty()
-           && (record.isAccount || linkKind(record) || !record.projects.isEmpty() || !record.apps.isEmpty())
+           && (record.isAccount || !itemType(record.type).needsTag || !record.projects.isEmpty()
+               || !record.apps.isEmpty())
            && (record.consoleUrl.isEmpty() || validConsoleUrl(record.consoleUrl));
 }
 } // namespace
 
 std::optional<LinkKind> linkKind(const QString& type)
 {
-    if (type.compare(QStringLiteral("OTP seed"), Qt::CaseInsensitive) == 0) {
-        return LinkKind::Seed;
-    }
-    if (type.compare(QStringLiteral("Recovery codes"), Qt::CaseInsensitive) == 0) {
-        return LinkKind::Codes;
-    }
-    return std::nullopt;
+    return itemType(type).link;
 }
 
 std::optional<LinkKind> linkKind(const CatalogRecord& record)
@@ -203,14 +199,7 @@ QString exportFileName(const CatalogRecord& record)
     if (!original.isEmpty()) {
         return original;
     }
-    const auto is = [&record](const char* type) {
-        return record.type.compare(QLatin1String(type), Qt::CaseInsensitive) == 0;
-    };
-    const auto extension = is("Env file")                                   ? QStringLiteral(".env")
-                           : is("Config (JSON)")                            ? QStringLiteral(".json")
-                           : is("SSH private key") || is("Certificate")     ? QStringLiteral(".pem")
-                           : is("Recovery codes") || is("Secure note")      ? QStringLiteral(".txt")
-                                                                            : QStringLiteral(".bin");
+    const auto& extension = itemType(record.type).extension;
     auto name = safe(record.name);
     if (name.isEmpty()) {
         name = QStringLiteral("credential");
@@ -394,7 +383,7 @@ bool CatalogStore::open(const QString& password, bool create, QString& error, co
         if (schema == LegacySchemaValue) {
             // Schema 1: one project, a rotated date plus a due date, no account concept. Persisted on the next save.
             const auto project = entry->customData()->value(LegacyProjectKey).trimmed();
-            record.isAccount = record.type == QStringLiteral("Password") && !record.username.isEmpty()
+            record.isAccount = record.type == TypeName::Password && !record.username.isEmpty()
                                && record.variable.isEmpty();
             if (!project.isEmpty()) {
                 record.projects = {project};

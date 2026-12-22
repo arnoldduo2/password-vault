@@ -4,6 +4,7 @@
 
 #include "OverviewPage.h"
 #include "ElidedLabel.h"
+#include "ItemTypes.h"
 
 #include <QDate>
 #include <QFrame>
@@ -38,7 +39,7 @@ QString dayCount(int days)
 
 bool isLinkedSeed(const CatalogRecord& record)
 {
-    return !record.linkedId.isNull() && record.type.compare(QStringLiteral("OTP seed"), Qt::CaseInsensitive) == 0;
+    return !record.linkedId.isNull() && itemType(record.type).link == LinkKind::Seed;
 }
 
 QFrame* metricCard(const QString& title, const QString& value, const QString& detail, bool wide = false)
@@ -170,8 +171,7 @@ void OverviewPage::refresh(const QVector<CatalogRecord>& records, const NavCount
         }
         ++accounts;
         const bool seeded = std::any_of(records.cbegin(), records.cend(), [&record](const CatalogRecord& other) {
-            return other.linkedId == record.id && other.hasPayload
-                   && other.type.compare(QStringLiteral("OTP seed"), Qt::CaseInsensitive) == 0;
+            return other.linkedId == record.id && other.hasPayload && itemType(other.type).link == LinkKind::Seed;
         });
         withTwoFactor += seeded ? 1 : 0;
     }

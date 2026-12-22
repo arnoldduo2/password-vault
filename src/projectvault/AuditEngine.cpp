@@ -3,6 +3,7 @@
  */
 
 #include "AuditEngine.h"
+#include "ItemTypes.h"
 
 #include <QHash>
 #include <QSet>
@@ -24,7 +25,7 @@ QDate isoDate(const QString& value)
 
 bool isOtpSeed(const CatalogRecord& record)
 {
-    return record.type.compare(QStringLiteral("OTP seed"), Qt::CaseInsensitive) == 0;
+    return itemType(record.type).link == LinkKind::Seed;
 }
 } // namespace
 
