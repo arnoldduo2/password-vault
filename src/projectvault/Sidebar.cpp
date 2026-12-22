@@ -161,6 +161,7 @@ Sidebar::Sidebar(QWidget* parent)
     addEntry(tr("Env bundles"), NavIcon::EnvBundle, listSelection(Category::EnvBundles));
     addEntry(tr("Recovery codes"), NavIcon::RecoveryCodes, listSelection(Category::RecoveryCodes));
     addEntry(tr("Secure notes"), NavIcon::SecureNote, listSelection(Category::Notes));
+    addEntry(tr("Payments"), NavIcon::Payment, listSelection(Category::Payments));
 
     // Projects and Apps & Tools: collapsible tag sections, each with its own count of entries.
     const auto addTagSection = [this, nav](const QString& title, QPushButton*& header, QLabel*& count,

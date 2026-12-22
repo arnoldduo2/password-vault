@@ -56,6 +56,8 @@ public:
     // `editable` is false in sample mode.
     void setLinks(bool account, const QVector<LinkedRecord>& links, bool editable);
     void showEmpty();
+    // What the pane says while no item is selected.
+    void setEmptyText(const QString& text);
     // Shows a revealed value until mask(). The label then holds the only reference to it.
     void setRevealed(const QString& value);
     // The payment item is open, until mask(): of its fields, only those in `stored` have a value.
@@ -125,7 +127,7 @@ private:
     NavIcon m_icon = NavIcon::Vault;
     QString m_maskText;
     QStackedWidget* m_stack = nullptr;
-    QWidget* m_empty = nullptr;
+    QLabel* m_empty = nullptr;
     QWidget* m_content = nullptr;
     QTabWidget* m_tabs = nullptr;
     // Header.

@@ -67,7 +67,11 @@ int main()
                              {"Env file", Category::EnvBundles},
                              {"Recovery codes", Category::RecoveryCodes},
                              {"OTP seed", Category::RecoveryCodes},
-                             {"Secure note", Category::Notes}};
+                             {"Secure note", Category::Notes},
+                             {"Payment card", Category::Payments},
+                             {"Bank account", Category::Payments},
+                             {"Mobile or online wallet", Category::Payments},
+                             {"Crypto wallet", Category::Payments}};
         QVector<CatalogRecord> records;
         for (const auto& row : table) {
             records.append(secret(QString::fromLatin1(row.type), QString::fromLatin1(row.type), {QStringLiteral("P")}));
@@ -75,13 +79,14 @@ int main()
         for (qsizetype i = 0; i < records.size(); ++i) {
             const auto expected = table[i].category;
             for (auto category : {Category::Logins, Category::ApiKeys, Category::SshCerts, Category::EnvBundles,
-                                  Category::RecoveryCodes, Category::Notes}) {
+                                  Category::RecoveryCodes, Category::Notes, Category::Payments}) {
                 require(inSelection(records[i], select(category)) == (category == expected), table[i].type);
             }
             require(inSelection(records[i], select(Category::All)), "every secret is under All");
         }
         const auto counts = countRecords(records);
-        require(counts.categories.value(Category::All) == 10 && counts.categories.value(Category::ApiKeys) == 2
+        require(counts.categories.value(Category::All) == 14 && counts.categories.value(Category::Payments) == 4
+                    && counts.categories.value(Category::ApiKeys) == 2
                     && counts.categories.value(Category::SshCerts) == 3 && counts.categories.value(Category::EnvBundles) == 2
                     && counts.categories.value(Category::RecoveryCodes) == 2 && counts.categories.value(Category::Notes) == 1
                     && counts.categories.value(Category::Logins) == 0,
@@ -97,7 +102,7 @@ int main()
         require(inSelection(records[0], select(Category::All)) && inSelection(records[0], select(Category::Logins)),
                 "account under All and Logins");
         for (auto category : {Category::ApiKeys, Category::SshCerts, Category::EnvBundles, Category::RecoveryCodes,
-                              Category::Notes, Category::Project, Category::App}) {
+                              Category::Notes, Category::Payments, Category::Project, Category::App}) {
             require(!inSelection(records[0], select(category, QStringLiteral("P"))), "account only under All and Logins");
         }
         require(inSelection(records[1], select(Category::Logins)) && !inSelection(records[1], select(Category::ApiKeys)),
@@ -160,6 +165,22 @@ int main()
         require(itemsFor(records, select(Category::App, QStringLiteral("terraform")), QStringLiteral("deploy"))
                     == QVector<int>{0},
                 "query within an app");
+
+        // A payment item is found by what the catalog shows of it, never by its notes.
+        auto card = secret(QStringLiteral("Everyday card"), QStringLiteral("Payment card"), {});
+        card.service = QStringLiteral("Example Bank");
+        card.lastFour = QStringLiteral("1111");
+        card.notes = QStringLiteral("hunter2-notes-only");
+        auto wallet = secret(QStringLiteral("Savings"), QStringLiteral("Crypto wallet"), {});
+        wallet.network = QStringLiteral("Bitcoin");
+        const QVector<CatalogRecord> payments{first, card, wallet};
+        for (auto category : {Category::All, Category::Payments}) {
+            require(itemsFor(payments, select(category), QStringLiteral("everyday")) == QVector<int>{1}, "payment name");
+            require(itemsFor(payments, select(category), QStringLiteral("EXAMPLE BANK")) == QVector<int>{1}, "bank");
+            require(itemsFor(payments, select(category), QStringLiteral("1111")) == QVector<int>{1}, "last four");
+            require(itemsFor(payments, select(category), QStringLiteral("bitcoin")) == QVector<int>{2}, "network");
+            require(itemsFor(payments, select(category), QStringLiteral("hunter2")).isEmpty(), "payment notes");
+        }
     }
 
     // Invariant: every sidebar count equals the size of the list its entry shows.
@@ -182,12 +203,13 @@ int main()
             secret(QStringLiteral("Codes"), QStringLiteral("Recovery codes"), {QStringLiteral("Ops")}),
             secret(QStringLiteral("Seed"), QStringLiteral("OTP seed"), {QStringLiteral("Web")}),
             secret(QStringLiteral("Note"), QStringLiteral("Secure note"), {QStringLiteral("Ops")}),
+            secret(QStringLiteral("Card"), QStringLiteral("Payment card"), {}),
             secret(QStringLiteral("Unknown type"), QStringLiteral("Something else"), {QStringLiteral("Misc")}),
             secret(QStringLiteral("Same name"), QStringLiteral("API key"), {QStringLiteral("Vaultwerk")}),
             secret(QStringLiteral("Same name app"), QStringLiteral("API key"), {}, {QStringLiteral("Vaultwerk")})};
         const auto counts = countRecords(records);
         for (auto category : {Category::All, Category::Logins, Category::ApiKeys, Category::SshCerts, Category::EnvBundles,
-                              Category::RecoveryCodes, Category::Notes}) {
+                              Category::RecoveryCodes, Category::Notes, Category::Payments}) {
             require(counts.categories.value(category) == itemsFor(records, select(category), {}).size(),
                     "category count equals list size");
         }

@@ -2324,6 +2324,8 @@ QString ProjectVaultWidget::titleFor(const NavSelection& selection) const
         return tr("Recovery codes");
     case Category::Notes:
         return tr("Secure notes");
+    case Category::Payments:
+        return tr("Payments");
     case Category::Project:
     case Category::App:
         return selection.tag;
@@ -2338,6 +2340,9 @@ void ProjectVaultWidget::refreshList()
     if (effective.category == Category::All && m_filter != Category::All) {
         effective.category = m_filter;
     }
+    const bool noPayments = effective.category == Category::Payments && itemsFor(m_records, effective, {}).isEmpty();
+    m_inspector->setEmptyText(noPayments ? tr("No payment items yet.\nUse New secret to add a card, bank account or wallet.")
+                                         : tr("Select an item"));
     // setItems() reports the resulting selection through recordSelected, which masks and shows it.
     m_list->setItems(titleFor(m_selection), m_records, itemsFor(m_records, effective, m_list->query()));
 }

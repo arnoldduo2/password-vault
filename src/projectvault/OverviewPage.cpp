@@ -8,6 +8,7 @@
 
 #include <QDate>
 #include <QFrame>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPushButton>
@@ -22,6 +23,7 @@ namespace ProjectVault
 namespace
 {
 constexpr int ListLimit = 5;
+constexpr int TileColumns = 4;
 
 QLabel* plainLabel(const QString& text, const QString& role)
 {
@@ -75,7 +77,8 @@ QVector<Tile> tiles()
             {Category::SshCerts, NavIcon::SshCert, QObject::tr("SSH & certs")},
             {Category::EnvBundles, NavIcon::EnvBundle, QObject::tr("Env bundles")},
             {Category::RecoveryCodes, NavIcon::RecoveryCodes, QObject::tr("Recovery codes")},
-            {Category::Notes, NavIcon::SecureNote, QObject::tr("Secure notes")}};
+            {Category::Notes, NavIcon::SecureNote, QObject::tr("Secure notes")},
+            {Category::Payments, NavIcon::Payment, QObject::tr("Payments")}};
 }
 } // namespace
 
@@ -195,8 +198,12 @@ void OverviewPage::refresh(const QVector<CatalogRecord>& records, const NavCount
     // Category tiles.
     auto* tileTitle = plainLabel(tr("Vaults"), QStringLiteral("overviewSectionTitle"));
     layout->addWidget(tileTitle);
-    auto* tileRow = new QHBoxLayout();
-    tileRow->setSpacing(12);
+    // Two rows: seven tiles side by side cut their names in a small window.
+    auto* tileGrid = new QGridLayout();
+    tileGrid->setSpacing(12);
+    for (int column = 0; column < TileColumns; ++column) {
+        tileGrid->setColumnStretch(column, 1);
+    }
     for (const Tile& tile : tiles()) {
         auto* button = new QPushButton();
         button->setObjectName(QStringLiteral("categoryTile"));
@@ -224,9 +231,10 @@ void OverviewPage::refresh(const QVector<CatalogRecord>& records, const NavCount
         selection.page = Page::List;
         selection.category = tile.category;
         connect(button, &QPushButton::clicked, this, [this, selection] { emit navigate(selection); });
-        tileRow->addWidget(button, 1);
+        const int index = tileGrid->count();
+        tileGrid->addWidget(button, index / TileColumns, index % TileColumns);
     }
-    layout->addLayout(tileRow);
+    layout->addLayout(tileGrid);
 
     // Row lists.
     const auto section = [this](const QString& title, const QString& emptyText,

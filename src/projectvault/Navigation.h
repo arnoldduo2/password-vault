@@ -31,6 +31,7 @@ enum class Category
     EnvBundles,
     RecoveryCodes,
     Notes,
+    Payments,
     Project,
     App
 };
@@ -46,7 +47,8 @@ struct NavSelection
 // True when the record is listed under the selected category, project or app.
 bool inSelection(const CatalogRecord& record, const NavSelection& selection);
 // Indexes of the records in the selection that match the query (empty query matches all).
-// The query searches name, username, service, variable, environment, project/app tags and type; never notes.
+// The query searches name, username, service (bank or provider), last four digits, network, variable, environment,
+// project/app tags and type, all catalog metadata; never notes, and never an encrypted field.
 QVector<int> itemsFor(const QVector<CatalogRecord>& records, const NavSelection& selection, const QString& query);
 
 struct NavCounts

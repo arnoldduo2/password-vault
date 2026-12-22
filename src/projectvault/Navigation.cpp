@@ -40,6 +40,8 @@ QVector<int> itemsFor(const QVector<CatalogRecord>& records, const NavSelection&
             const QStringList searchable{record.name,
                                          record.username,
                                          record.service,
+                                         record.lastFour,
+                                         record.network,
                                          record.variable,
                                          record.environment,
                                          record.projects.join(QLatin1Char(' ')),

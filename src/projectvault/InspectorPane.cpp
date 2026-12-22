@@ -729,6 +729,11 @@ void InspectorPane::showEmpty()
     m_stack->setCurrentWidget(m_empty);
 }
 
+void InspectorPane::setEmptyText(const QString& text)
+{
+    m_empty->setText(text);
+}
+
 void InspectorPane::showRecord(const CatalogRecord& record, const QVector<Finding>& findings)
 {
     mask();

@@ -25,11 +25,13 @@
 #include <QEventLoop>
 #include <QInputDialog>
 #include <QJsonDocument>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QTabWidget>
 #include <QTemporaryDir>
 #include <QTimer>
@@ -387,6 +389,99 @@ QVector<Item> allItems()
              QStringLiteral("Example Wallet"),
              {},
              QStringLiteral("Bitcoin")}};
+}
+
+QPushButton* navEntry(QWidget& window, ProjectVault::Category category)
+{
+    for (auto* entry : window.findChildren<QPushButton*>(QStringLiteral("navItem"))) {
+        if (entry->property("category").isValid() && entry->property("category").toInt() == static_cast<int>(category)) {
+            return entry;
+        }
+    }
+    qFatal("Sidebar entry missing");
+    return nullptr;
+}
+
+// The Payments category: sidebar, empty text, a new item, search and the Overview tile.
+void testPaymentCategory()
+{
+    using ProjectVault::Category;
+    QTemporaryDir directory;
+    ProjectVaultWidget window(directory.filePath(QStringLiteral("catalog.kdbx")));
+    createVault(window);
+    window.resize(980, 640);
+    QApplication::processEvents();
+    auto* entry = navEntry(window, Category::Payments);
+    const auto emptyText = QStringLiteral("No payment items yet");
+    navEntry(window, Category::Notes)->click();
+    require(!showsText(window, emptyText), "the empty text belongs to Payments");
+
+    // Reached from its neighbour with Tab, scrolled into view, and opened with the keyboard.
+    window.activateWindow();
+    navEntry(window, Category::Notes)->setFocus();
+    const auto type = [](QWidget* target, int key, const QString& text) {
+        for (const auto kind : {QEvent::KeyPress, QEvent::KeyRelease}) {
+            QKeyEvent event(kind, key, Qt::NoModifier, text);
+            QApplication::sendEvent(target, &event);
+        }
+    };
+    type(navEntry(window, Category::Notes), Qt::Key_Tab, QStringLiteral("\t"));
+    require(entry->hasFocus(), "Tab goes from Secure notes to Payments");
+    QApplication::processEvents();
+    auto* view = window.findChild<QScrollArea*>(QStringLiteral("sidebarScroll"))->viewport();
+    require(view->rect().contains(QRect(entry->mapTo(view, QPoint()), entry->size())), "the focused entry is in view");
+    type(entry, Qt::Key_Space, QStringLiteral(" "));
+    QApplication::processEvents();
+    require(entry->isChecked() && showsText(window, emptyText), "an empty category explains itself");
+    button(window, QStringLiteral("Collapse sidebar"))->click();
+    require(entry->isVisible() && entry->text().isEmpty() && !entry->icon().isNull()
+                && entry->toolTip() == QStringLiteral("Payments"),
+            "the collapsed sidebar keeps its icon and name");
+    button(window, QStringLiteral("Expand sidebar"))->click();
+
+    bool started = false;
+    whenShown(activeRecordDialog, [&started](QWidget* dialog) {
+        started = button(*dialog, QStringLiteral("Payment"))->isChecked();
+        static_cast<QDialog*>(dialog)->reject();
+    });
+    button(window, QStringLiteral("New secret"))->click();
+    require(started, "a new item from Payments is a payment");
+
+    addItem(window, card());
+    addItem(window, allItems().last());
+    require(entry->isChecked() && credentials(window)->count() == 2 && !showsText(window, emptyText)
+                && entry->findChild<QLabel*>(QStringLiteral("navCount"))->text() == QStringLiteral("2"),
+            "new items stay listed under Payments");
+    auto* search = window.findChild<QLineEdit*>(QStringLiteral("listSearch"));
+    const auto found = [&](const QString& text) {
+        search->setText(text);
+        QApplication::processEvents();
+        return credentials(window)->count();
+    };
+    require(found(QStringLiteral("1111")) == 1 && found(QStringLiteral("example bank")) == 1
+                && found(QStringLiteral("bitcoin")) == 1 && found(QStringLiteral("Test card")) == 1,
+            "found by name, bank, last four and network");
+    for (const auto& hidden : {QStringLiteral("4111"), QStringLiteral("9876"), QStringLiteral("Test Person"),
+                               QStringLiteral("abandon"), QStringLiteral("dummy-public-address")}) {
+        require(found(hidden) == 0, "encrypted fields are never searched");
+    }
+    require(!showsText(window, emptyText), "a search without a match is not an empty category");
+    search->clear();
+
+    button(window, QStringLiteral("Overview"))->click();
+    QApplication::processEvents();
+    for (auto* tile : window.findChildren<QPushButton*>(QStringLiteral("categoryTile"))) {
+        auto* name = tile->findChild<QLabel*>(QStringLiteral("tileName"));
+        require(!name->text().contains(QChar(0x2026)), "tile names fit a small window");
+        if (tile->property("category").toInt() == static_cast<int>(Category::Payments)) {
+            require(tile->findChild<QLabel*>(QStringLiteral("tileCount"))->text() == QStringLiteral("2"), "Overview count");
+            tile->click();
+            QApplication::processEvents();
+            require(entry->isChecked() && credentials(window)->count() == 2, "the tile opens the category");
+            return;
+        }
+    }
+    qFatal("Payments tile missing");
 }
 
 // The form on its own: what it shows, refuses and warns about.
@@ -960,6 +1055,7 @@ int main(int argc, char** argv)
     require(Crypto::init(), "cryptography");
     // A prompt nobody answers would wait forever.
     QTimer::singleShot(600000, [] { qFatal("Payment window test timed out"); });
+    testPaymentCategory();
     testPaymentForm();
     testPaymentStorage();
     testOwnPassword();

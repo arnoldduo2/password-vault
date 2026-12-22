@@ -631,7 +631,7 @@ RecordDialog::RecordDialog(QWidget* parent,
     connect(buttons, &QDialogButtonBox::accepted, this, [this] { save(); });
 
     const bool startAsAccount = existing ? existing->isAccount : context.category == Category::Logins;
-    const bool startAsPayment = existing && isPayment(*existing);
+    const bool startAsPayment = existing ? isPayment(*existing) : context.category == Category::Payments;
     (startAsAccount ? m_accountKind : startAsPayment ? m_paymentKind : m_secretKind)->setChecked(true);
     // The kind of an existing record is fixed; only a new item chooses it.
     m_accountKind->setEnabled(!existing);

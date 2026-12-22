@@ -84,7 +84,8 @@ int main()
         require(type.payment == payment && isPayment(record) == payment, type.name + QStringLiteral(": payment"));
         if (payment) {
             require(type.name == payments[i - expected.size()] && !type.needsTag && !type.copyAsEnv && !type.link
-                        && !type.highImpact && !type.blockCaption && type.icon == NavIcon::Payment,
+                        && !type.highImpact && !type.blockCaption && type.icon == NavIcon::Payment
+                        && type.category == Category::Payments,
                     type.name + QStringLiteral(": payment rules"));
         }
         record.isAccount = true;
