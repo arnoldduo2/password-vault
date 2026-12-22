@@ -190,6 +190,64 @@ int main()
                 "record in two groups names every other record once");
     }
 
+    // A card is valid through the last day of its expiry month; the warning starts 60 days before that day.
+    {
+        CatalogRecord card;
+        card.id = QUuid::createUuid();
+        card.name = QStringLiteral("card");
+        card.type = QStringLiteral("Payment card");
+        card.expires = QStringLiteral("2027-02");
+        const auto on = [&card](const QDate& day) { return auditRecords({card}, day); };
+        const auto is = [&card](const QVector<Finding>& findings, FindingKind kind, int days) {
+            return findings.size() == 1 && findings[0].record == card.id && findings[0].kind == kind
+                   && findings[0].days == days;
+        };
+        const QDate last(2027, 2, 28);
+        require(on(last.addDays(-61)).isEmpty(), "61 days before the last valid day = none");
+        require(is(on(last.addDays(-60)), FindingKind::CardExpiresSoon, 60), "60 days before = soon");
+        require(is(on(QDate(2027, 2, 1)), FindingKind::CardExpiresSoon, 27), "the expiry month itself is still valid");
+        require(is(on(last), FindingKind::CardExpiresSoon, 0), "the last day of the month is still valid");
+        require(is(on(last.addDays(1)), FindingKind::CardExpired, 1), "the first day of the next month = expired");
+        require(is(on(QDate(2028, 2, 28)), FindingKind::CardExpired, 365), "still expired a year later");
+        card.expires = QStringLiteral("2028-02");
+        require(is(on(QDate(2028, 2, 29)), FindingKind::CardExpiresSoon, 0), "leap day is valid");
+        card.expires = QStringLiteral("2026-12");
+        require(is(on(QDate(2026, 12, 31)), FindingKind::CardExpiresSoon, 0)
+                    && is(on(QDate(2027, 1, 1)), FindingKind::CardExpired, 1),
+                "end of the year");
+        for (const auto& none : {QString(), QStringLiteral("2026-13"), QStringLiteral("soon")}) {
+            card.expires = none;
+            require(on(Today).isEmpty(), "no readable expiry = no finding");
+        }
+        auto other = secret(QStringLiteral("not a card"), 0, QString());
+        other.expires = QStringLiteral("2020-01");
+        require(auditRecords({other}, Today).isEmpty(), "only cards expire");
+    }
+
+    // Payment items take no part in the rotation, 2FA and reused-password checks.
+    {
+        QVector<CatalogRecord> payments;
+        QVector<QUuid> ids;
+        for (const auto* type : {"Payment card", "Bank account", "Mobile or online wallet", "Crypto wallet"}) {
+            auto record = secret(QString::fromLatin1(type), 30, isoDaysFromToday(-90));
+            record.type = QString::fromLatin1(type);
+            record.hasPayload = record.payloadShared = true;
+            payments.append(record);
+            ids.append(record.id);
+        }
+        require(auditRecords(payments, Today, {ids}).isEmpty(), "payment items only have an expiry check");
+        const auto login = account(QStringLiteral("login"));
+        const auto twin = account(QStringLiteral("twin"));
+        auto records = payments;
+        records.append({login, twin});
+        const auto findings = auditRecords(records, Today, {{ids[0], login.id}, {ids[1], login.id, twin.id}});
+        require(countKind(findings, FindingKind::Reused) == 2, "a payment item never counts as a reused password");
+        for (const auto& finding : findings) {
+            require(!ids.contains(finding.record) && !finding.others.contains(ids[0]) && !finding.others.contains(ids[1]),
+                    "a finding never names a payment item");
+        }
+    }
+
     // Health score: 3 of 4 records without any finding = 75.
     {
         QVector<CatalogRecord> records;

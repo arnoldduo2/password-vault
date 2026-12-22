@@ -23,6 +23,7 @@
 #include <QDialogButtonBox>
 #include <QElapsedTimer>
 #include <QEventLoop>
+#include <QFrame>
 #include <QInputDialog>
 #include <QJsonDocument>
 #include <QKeyEvent>
@@ -36,6 +37,7 @@
 #include <QTemporaryDir>
 #include <QTimer>
 
+#include <algorithm>
 #include <functional>
 
 namespace ProjectVault
@@ -482,6 +484,76 @@ void testPaymentCategory()
         }
     }
     qFatal("Payments tile missing");
+}
+
+// The audit warns about card expiry, opens the card, and never compares payment items as passwords.
+void testCardExpiryAudit()
+{
+    QTemporaryDir directory;
+    ProjectVaultWidget window(directory.filePath(QStringLiteral("catalog.kdbx")));
+    createVault(window);
+    window.resize(980, 640);
+    auto expired = card();
+    expired.name = QStringLiteral("Expired card");
+    expired.expires = QStringLiteral("01/20");
+    auto soon = card();
+    soon.name = QStringLiteral("Current card");
+    soon.expires = QDate::currentDate().toString(QStringLiteral("MM/yyyy"));
+    auto open = card();
+    open.name = QStringLiteral("Card without expiry");
+    open.expires.clear();
+    for (const auto& item : {soon, expired, open}) {
+        addItem(window, item);
+    }
+    const auto showAudit = [&window] {
+        for (auto* entry : window.findChildren<QPushButton*>(QStringLiteral("navItem"))) {
+            if (entry->accessibleName() == QStringLiteral("Security audit")) {
+                entry->click();
+            }
+        }
+        QApplication::processEvents();
+        QVector<QFrame*> rows;
+        for (auto* row : window.findChildren<QFrame*>(QStringLiteral("auditRow"))) {
+            if (row->isVisible()) {
+                rows.append(row);
+            }
+        }
+        std::sort(rows.begin(), rows.end(), [](QFrame* a, QFrame* b) { return a->y() < b->y(); });
+        return rows;
+    };
+    const auto rows = showAudit();
+    require(rows.size() == 2 && showsText(window, QStringLiteral("Card expired"))
+                && showsText(window, QStringLiteral("Card expires soon")),
+            "one finding for each card with a near or past expiry");
+    require(rows[0]->property("kind").toString() == QStringLiteral("cardExpired")
+                && rows[1]->property("kind").toString() == QStringLiteral("cardSoon"),
+            "the expired card comes first");
+    for (auto* tab : window.findChildren<QPushButton*>(QStringLiteral("auditTab"))) {
+        require(tab->mapTo(&window, QPoint(tab->width(), 0)).x() <= window.width() && tab->width() >= tab->sizeHint().width(),
+                "the tabs fit a small window");
+        if (tab->accessibleName() == QStringLiteral("Cards")) {
+            require(tab->property("count").toInt() == 2, "count of the Cards tab");
+        }
+    }
+
+    whenShown([]() -> QWidget* { return qobject_cast<QInputDialog*>(QApplication::activeModalWidget()); },
+              [](QWidget* prompt) {
+                  static_cast<QInputDialog*>(prompt)->setTextValue(Password);
+                  static_cast<QInputDialog*>(prompt)->accept();
+              });
+    button(window, QStringLiteral("Run audit"))->click();
+    QApplication::processEvents();
+    require(showsText(window, QStringLiteral("0 Standard accounts compared")) && showAudit().size() == 2,
+            "three cards with one number are not reused passwords");
+
+    showAudit()[0]->findChild<QPushButton*>(QStringLiteral("auditAction"))->click();
+    QApplication::processEvents();
+    const auto* current = credentials(window)->currentItem();
+    require(current && current->data(Qt::AccessibleTextRole).toString() == expired.name, "the finding opens the card");
+    showAudit()[1]->findChild<QPushButton*>(QStringLiteral("auditRowName"))->click();
+    QApplication::processEvents();
+    current = credentials(window)->currentItem();
+    require(current && current->data(Qt::AccessibleTextRole).toString() == soon.name, "so does its name");
 }
 
 // The form on its own: what it shows, refuses and warns about.
@@ -1056,6 +1128,7 @@ int main(int argc, char** argv)
     // A prompt nobody answers would wait forever.
     QTimer::singleShot(600000, [] { qFatal("Payment window test timed out"); });
     testPaymentCategory();
+    testCardExpiryAudit();
     testPaymentForm();
     testPaymentStorage();
     testOwnPassword();

@@ -18,10 +18,13 @@ enum class FindingKind
     RotationOverdue,
     RotationSoon,
     Reused,
-    NoTwoFactor
+    NoTwoFactor,
+    CardExpired,
+    CardExpiresSoon
 };
 
-// `days` is days past due for RotationOverdue, days remaining for RotationSoon, and 0 otherwise.
+// `days` is days past due for RotationOverdue, days remaining for RotationSoon, days since the last valid day for
+// CardExpired, days until it for CardExpiresSoon, and 0 otherwise.
 // `others` lists, for a Reused finding only, the other records that share the value (ids only, never a value).
 struct Finding
 {
@@ -36,7 +39,8 @@ struct Finding
 QDate nextDue(const CatalogRecord& record);
 
 // Findings for every record. Rotation applies to developer secrets only; NoTwoFactor applies to accounts
-// without an OTP seed linked to them. Each group of two or more record ids yields one Reused finding per id.
+// without an OTP seed linked to them; a payment card is checked for its expiry month only, other payment items for
+// nothing. Each group of two or more record ids yields one Reused finding per id, payment items left out.
 // reusedGroups come only from an approved "Run audit" (in memory, never stored); empty means "not checked".
 QVector<Finding> auditRecords(const QVector<CatalogRecord>& records, const QDate& today,
                               const QVector<QVector<QUuid>>& reusedGroups = {});

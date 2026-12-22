@@ -147,6 +147,10 @@ QString findingText(const Finding& finding)
         return QObject::tr("Same password as another record");
     case FindingKind::NoTwoFactor:
         return QObject::tr("No two-factor seed linked");
+    case FindingKind::CardExpired:
+        return QObject::tr("Card expired");
+    case FindingKind::CardExpiresSoon:
+        return QObject::tr("Card expires soon");
     }
     return {};
 }

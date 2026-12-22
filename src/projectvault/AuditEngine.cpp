@@ -17,6 +17,8 @@ namespace
 {
 // A rotation falling due within this many days (inclusive) is reported as soon.
 const int SoonWindowDays = 14;
+// The same for the last day a card is valid.
+const int CardWindowDays = 60;
 
 QDate isoDate(const QString& value)
 {
@@ -60,6 +62,19 @@ QVector<Finding> auditRecords(const QVector<CatalogRecord>& records, const QDate
             }
             continue;
         }
+        if (isPayment(record)) {
+            // A card is valid through the last day of its expiry month.
+            const QDate month = isoDate(record.expires + QStringLiteral("-01"));
+            if (month.isValid()) {
+                const int left = static_cast<int>(today.daysTo(month.addMonths(1).addDays(-1)));
+                if (left < 0) {
+                    findings.append({record.id, FindingKind::CardExpired, -left});
+                } else if (left <= CardWindowDays) {
+                    findings.append({record.id, FindingKind::CardExpiresSoon, left});
+                }
+            }
+            continue;
+        }
 
         const QDate due = nextDue(record);
         if (!due.isValid()) {
@@ -76,10 +91,16 @@ QVector<Finding> auditRecords(const QVector<CatalogRecord>& records, const QDate
     // A record reused across several groups still gets a single Reused finding, naming every other record once.
     QVector<QUuid> order;
     QHash<QUuid, QVector<QUuid>> others;
+    QSet<QUuid> payments;
+    for (const CatalogRecord& record : records) {
+        if (isPayment(record)) {
+            payments.insert(record.id);
+        }
+    }
     for (const QVector<QUuid>& group : reusedGroups) {
         QVector<QUuid> unique;
         for (const QUuid& id : group) {
-            if (!id.isNull() && !unique.contains(id)) {
+            if (!id.isNull() && !unique.contains(id) && !payments.contains(id)) {
                 unique.append(id);
             }
         }
