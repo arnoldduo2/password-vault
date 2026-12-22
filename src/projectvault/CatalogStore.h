@@ -15,6 +15,8 @@
 #include <QUuid>
 #include <QVector>
 
+#include <optional>
+
 class CompositeKey;
 
 namespace ProjectVault
@@ -66,6 +68,16 @@ struct SharedVaultReference
     QByteArray digest;
 };
 
+// The two kinds of record that can belong to a login (through linkedId). Neither needs a project or app tag.
+enum class LinkKind
+{
+    Seed, // an OTP seed; a login has at most one
+    Codes // recovery codes
+};
+std::optional<LinkKind> linkKind(const QString& type);
+// The same for a record; an account is never linked to another one.
+std::optional<LinkKind> linkKind(const CatalogRecord& record);
+
 bool validConsoleUrl(const QString& value);
 // The file name to suggest when exporting a record's value: the imported file's name, else the record name
 // with an extension by type. Always a plain file name Windows accepts.
@@ -101,6 +113,8 @@ public:
     // catalog change. The previous generation is removed only after the catalog commit; on failure
     // the staged generation is discarded and the previous one stays live.
     bool saveRecord(CatalogRecord& record, QString& error, const SharedVaultReference* shared = nullptr);
+    // Saves several records in one catalog commit: all of them or none.
+    bool saveRecords(QVector<CatalogRecord>& records, QString& error, const SharedVaultReference* shared = nullptr);
     // Adds several new records in one catalog commit (an import): all of them or none. A null id gets a new one.
     bool addRecords(QVector<CatalogRecord>& records, QString& error, const SharedVaultReference* shared = nullptr);
     bool removeRecord(const QUuid& id, QString& error, const SharedVaultReference* shared = nullptr);

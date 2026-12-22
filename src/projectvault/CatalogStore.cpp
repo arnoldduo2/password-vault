@@ -146,14 +146,28 @@ QSharedPointer<CompositeKey> compositeKey(const QString& password, const QByteAr
 
 bool validRecord(const CatalogRecord& record)
 {
-    // Recovery codes may be personal, so like accounts and linked 2FA seeds they need no project or app tag.
+    // Accounts, and the recovery codes and 2FA seeds that may belong to one, need no project or app tag.
     return !record.name.trimmed().isEmpty() && !record.type.isEmpty()
-           && (record.isAccount || record.type == QStringLiteral("Recovery codes")
-               || (!record.linkedId.isNull() && record.type == QStringLiteral("OTP seed"))
-               || !record.projects.isEmpty() || !record.apps.isEmpty())
+           && (record.isAccount || linkKind(record) || !record.projects.isEmpty() || !record.apps.isEmpty())
            && (record.consoleUrl.isEmpty() || validConsoleUrl(record.consoleUrl));
 }
 } // namespace
+
+std::optional<LinkKind> linkKind(const QString& type)
+{
+    if (type.compare(QStringLiteral("OTP seed"), Qt::CaseInsensitive) == 0) {
+        return LinkKind::Seed;
+    }
+    if (type.compare(QStringLiteral("Recovery codes"), Qt::CaseInsensitive) == 0) {
+        return LinkKind::Codes;
+    }
+    return std::nullopt;
+}
+
+std::optional<LinkKind> linkKind(const CatalogRecord& record)
+{
+    return record.isAccount ? std::nullopt : linkKind(record.type);
+}
 
 bool isProductionEnvironment(const QString& environment)
 {
@@ -429,38 +443,52 @@ void CatalogStore::close()
 
 bool CatalogStore::saveRecord(CatalogRecord& record, QString& error, const SharedVaultReference* shared)
 {
-    auto replacement = record;
-    normalize(replacement);
-    replacement.updated = QDate::currentDate().toString(Qt::ISODate);
-    if (!isOpen() || !validRecord(replacement)) {
-        error = message("Unlock the catalog and enter valid credential metadata.");
+    QVector<CatalogRecord> one{record};
+    if (!saveRecords(one, error, shared)) {
+        return false;
+    }
+    record = one.first();
+    return true;
+}
+
+bool CatalogStore::saveRecords(QVector<CatalogRecord>& records, QString& error, const SharedVaultReference* shared)
+{
+    auto next = m_records;
+    auto saved = records;
+    const auto refuse = [&](const QString& reason) {
+        error = reason;
         if (shared) {
             discardSharedVault(payloadDirectory(), shared->generation);
         }
         return false;
+    };
+    if (!isOpen() || saved.isEmpty()) {
+        return refuse(message("Unlock the catalog and enter valid credential metadata."));
     }
-    auto next = m_records;
-    if (record.id.isNull()) {
-        replacement.id = QUuid::createUuid();
-        next.append(replacement);
-    } else {
-        const auto index = std::find_if(next.begin(), next.end(), [&record](const CatalogRecord& current) {
-            return current.id == record.id;
-        });
-        if (index == next.end()) {
-            error = message("The credential no longer exists in this catalog.");
-            if (shared) {
-                discardSharedVault(payloadDirectory(), shared->generation);
-            }
-            return false;
+    const auto today = QDate::currentDate().toString(Qt::ISODate);
+    for (auto& record : saved) {
+        normalize(record);
+        record.updated = today;
+        if (!validRecord(record)) {
+            return refuse(message("Unlock the catalog and enter valid credential metadata."));
         }
-        *index = replacement;
+        if (record.id.isNull()) {
+            record.id = QUuid::createUuid();
+            next.append(record);
+            continue;
+        }
+        const auto current = std::find_if(next.begin(), next.end(),
+                                          [&record](const CatalogRecord& other) { return other.id == record.id; });
+        if (current == next.end()) {
+            return refuse(message("The credential no longer exists in this catalog."));
+        }
+        *current = record;
     }
     if (!commit(next, shared, error)) {
         return false;
     }
     m_records = std::move(next);
-    record = std::move(replacement);
+    records = std::move(saved);
     return true;
 }
 
@@ -524,9 +552,9 @@ bool CatalogStore::removeRecords(const QVector<QUuid>& ids, QString& error, cons
     }
     next.erase(std::remove_if(next.begin(), next.end(), [&ids](const CatalogRecord& record) { return ids.contains(record.id); }),
                next.end());
-    // Recovery codes outlive their login; they lose the link in the same commit.
+    // Recovery codes and any 2FA seed kept outlive their login; they lose the link in the same commit.
     for (auto& record : next) {
-        if (record.type == QStringLiteral("Recovery codes") && ids.contains(record.linkedId)) {
+        if (linkKind(record) && ids.contains(record.linkedId)) {
             record.linkedId = {};
         }
     }

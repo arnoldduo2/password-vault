@@ -766,7 +766,26 @@ int main(int argc, char** argv)
             linkedSeed.type = QStringLiteral("OTP seed");
             linkedSeed.linkedId = fresh.records()[0].id;
             require(fresh.saveRecord(linkedSeed, error), "linkedSeedNeedsNoTag");
-            // Only an OTP seed is exempt: any other developer secret with a linkedId still needs a tag.
+            // Unlinking leaves the seed without a tag, which is fine too.
+            linkedSeed.linkedId = QUuid();
+            require(fresh.saveRecord(linkedSeed, error), "unlinkedSeedNeedsNoTag");
+            // Several records change in one commit: all or none.
+            auto renamed = fresh.records()[0];
+            renamed.notes = QStringLiteral("changed together");
+            linkedSeed.linkedId = renamed.id;
+            ProjectVault::CatalogRecord gone;
+            gone.id = QUuid::createUuid();
+            gone.name = QStringLiteral("Not in this catalog");
+            gone.type = QStringLiteral("OTP seed");
+            QVector<ProjectVault::CatalogRecord> batch{renamed, linkedSeed, gone};
+            require(!fresh.saveRecords(batch, error) && fresh.records()[0].notes != renamed.notes
+                        && fresh.records().last().linkedId.isNull(),
+                    "a refused batch changes nothing");
+            batch.removeLast();
+            require(fresh.saveRecords(batch, error) && fresh.records()[0].notes == renamed.notes
+                        && fresh.records().last().linkedId == renamed.id,
+                    "a batch saves every record");
+            // Only seeds and recovery codes are exempt: any other developer secret with a linkedId still needs a tag.
             ProjectVault::CatalogRecord linkedKey;
             linkedKey.name = QStringLiteral("Linked but untagged key");
             linkedKey.type = QStringLiteral("API key");
