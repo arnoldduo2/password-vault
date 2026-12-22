@@ -501,8 +501,9 @@ void InspectorPane::addPaymentRows(QVBoxLayout* cardLayout)
             entry.reveal = iconButton(tr("Reveal %1").arg(name));
             entry.copy = iconButton(tr("Copy %1").arg(name));
             content->addLayout(texts, 1);
-            content->addWidget(entry.reveal, 0, Qt::AlignVCenter);
-            content->addWidget(entry.copy, 0, Qt::AlignVCenter);
+            // Without an alignment: that would shrink them to the size hint of their style.
+            content->addWidget(entry.reveal);
+            content->addWidget(entry.copy);
             rowLayout->addLayout(content);
             entry.row->hide();
             connect(entry.reveal, &QPushButton::clicked, this, [this, id = field.id] { emit paymentRevealRequested(id); });
@@ -530,6 +531,18 @@ void InspectorPane::hidePaymentRow(PaymentRow& row)
     row.reveal->setAccessibleName(text);
     row.reveal->setToolTip(text);
     row.reveal->setIcon(renderNavIcon(NavIcon::Eye, iconColor(IconTone::Muted, m_dark), 18));
+}
+
+void InspectorPane::setPaymentOpen(const QStringList& stored)
+{
+    for (auto& row : m_paymentRows) {
+        const bool empty = row.type == m_payment && !stored.contains(row.field.id);
+        if (empty) {
+            row.value->setText(tr("Not set"));
+        }
+        row.reveal->setEnabled(!empty);
+        row.copy->setEnabled(!empty);
+    }
 }
 
 void InspectorPane::hidePaymentField(const QString& field)
@@ -952,7 +965,12 @@ void InspectorPane::mask()
     stopCountdown();
     // The label holds the only reference to a revealed value, so this overwrites that buffer in place.
     wipeText(m_secret, m_maskText);
-    hidePaymentFields();
+    // Every row, as "Not set" also goes when the item closes.
+    for (auto& row : m_paymentRows) {
+        hidePaymentRow(row);
+        row.reveal->setEnabled(true);
+        row.copy->setEnabled(true);
+    }
     wipeText(m_otpCode);
     m_otpRow->hide();
     m_shown = false;

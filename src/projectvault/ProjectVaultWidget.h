@@ -14,6 +14,7 @@
 #include "SignInPolicy.h"
 #include "ProtectedClipboard.h"
 
+#include <QDeadlineTimer>
 #include <QDir>
 #include <QMainWindow>
 #include <QSet>
@@ -48,6 +49,7 @@ class UpdateService;
 class Toast;
 class Sidebar;
 struct PaymentChange;
+struct PaymentData;
 struct RecordDraft;
 
 // Controller: owns the catalog, every secret action (reveal, copy, store, approve, mask) and the pages.
@@ -119,8 +121,14 @@ private:
     void revokeClipboard();
     // `field` is the field's id for a payment item, else empty.
     void requestSampleAction(bool reveal, const QString& field = {});
-    // Reveals (or hides) or copies one field of the selected payment item.
+    // Reveals (or hides) or copies one field of the selected payment item. The full approval for `action` opens the
+    // item for m_paymentWindowMs, in which its other fields need no further approval. Revealing and copying
+    // follow the same Settings row, so either approval covers both.
     void usePaymentField(const QString& field, SecretAction action);
+    // Whether `id` is open, and its time not over: checked at every use, so a late timer gives nothing away.
+    bool paymentOpen(const QUuid& id) const;
+    // Overwrites the decrypted payment fields. maskSecret() does this too, for every reason it runs.
+    void closePayment();
     void revealPayload();
     void copyPayload(bool asEnv = false);
     void copyGenerated(const QString& value);
@@ -251,6 +259,12 @@ private:
     QVector<QVector<QUuid>> m_reuseGroups;
     QUuid m_reuseGeneration;
     bool m_reuseChecked = false;
+    // The open payment item: the only place its decrypted fields are held.
+    std::unique_ptr<PaymentData> m_payment;
+    QUuid m_paymentId;
+    QDeadlineTimer m_paymentDeadline;
+    // Tests shorten it; production never sets it.
+    int m_paymentWindowMs = 60000;
     bool m_revealed = false;
     bool m_sample = false;
     bool m_createCatalog = false;

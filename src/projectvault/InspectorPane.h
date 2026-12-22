@@ -58,6 +58,8 @@ public:
     void showEmpty();
     // Shows a revealed value until mask(). The label then holds the only reference to it.
     void setRevealed(const QString& value);
+    // The payment item is open, until mask(): of its fields, only those in `stored` have a value.
+    void setPaymentOpen(const QStringList& stored);
     // Shows one field of the payment item, in groups where that helps reading, until it is hidden or mask() runs.
     void showPaymentField(const QString& field, const QString& value);
     void hidePaymentField(const QString& field);

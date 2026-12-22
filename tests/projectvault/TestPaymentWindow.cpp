@@ -11,14 +11,18 @@
 #include "projectvault/PayloadStore.h"
 #include "projectvault/PaymentData.h"
 #include "projectvault/ProjectVaultWidget.h"
+#include "core/Totp.h"
 #include "crypto/Crypto.h"
 #include "keys/CompositeKey.h"
 #include "keys/PasswordKey.h"
 
 #include <QApplication>
 #include <QComboBox>
+#include <QDateTime>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QElapsedTimer>
+#include <QEventLoop>
 #include <QInputDialog>
 #include <QJsonDocument>
 #include <QLabel>
@@ -26,6 +30,7 @@
 #include <QListWidget>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QTabWidget>
 #include <QTemporaryDir>
 #include <QTimer>
 
@@ -47,6 +52,20 @@ public:
     static void setPublisher(ProjectVaultWidget& widget, std::function<bool(const QString&)> publisher)
     {
         widget.m_publishOverride = std::move(publisher);
+    }
+    static void setPaymentWindow(ProjectVaultWidget& widget, int milliseconds)
+    {
+        widget.m_paymentWindowMs = milliseconds;
+    }
+    // Whether decrypted fields are in memory.
+    static bool paymentHeld(const ProjectVaultWidget& widget)
+    {
+        return widget.m_payment != nullptr;
+    }
+    // As if the time were over while the timer has not fired yet.
+    static void delayTimer(ProjectVaultWidget& widget)
+    {
+        widget.m_paymentDeadline = QDeadlineTimer(0);
     }
     static CatalogStore& store(ProjectVaultWidget& widget)
     {
@@ -362,7 +381,7 @@ QVector<Item> allItems()
              TypeName::CryptoWallet,
              {{QStringLiteral("address"), QStringLiteral("dummy-public-address")},
               {QStringLiteral("phrase"), QStringLiteral("abandon ").repeated(12)},
-              {QStringLiteral("privateKey"), QStringLiteral("dummy-private-key")},
+              {QStringLiteral("privateKey"), QStringLiteral("0123456789abcdef").repeated(4)},
               {QStringLiteral("passphrase"), QStringLiteral("dummy extra passphrase")},
               {QStringLiteral("pin"), QStringLiteral("8642")}},
              QStringLiteral("Example Wallet"),
@@ -698,6 +717,187 @@ void testItemPage()
     }
 }
 
+const auto RevealNumber = QStringLiteral("Reveal Card number");
+const auto RevealCvv = QStringLiteral("Reveal Security code (CVV)");
+const auto CopyNumber = QStringLiteral("Copy Card number");
+const auto CopyPin = QStringLiteral("Copy PIN");
+
+void wait(int milliseconds)
+{
+    QEventLoop loop;
+    QTimer::singleShot(milliseconds, &loop, &QEventLoop::quit);
+    loop.exec();
+}
+
+// One approval opens a payment item for a fixed time, and everything that ends it wipes the fields.
+void testApprovalWindow()
+{
+    QTemporaryDir directory;
+    ProjectVaultWidget window(directory.filePath(QStringLiteral("catalog.kdbx")));
+    QStringList published;
+    Access::setPublisher(window, [&published](const QString& text) {
+        published.append(text);
+        return true;
+    });
+    createVault(window);
+    auto item = card();
+    item.fields.remove(QStringLiteral("cardholder"));
+    addItem(window, item);
+    addItem(window, allItems().at(1));
+    const auto number = QStringLiteral("number");
+    const auto open = [&] {
+        if (!findButton(window, QStringLiteral("Lock vault"))) {
+            for (auto* input : window.findChildren<QLineEdit*>()) {
+                if (input->isVisible() && input->accessibleName() == QStringLiteral("Master key")) {
+                    input->setText(Password);
+                }
+            }
+            button(window, QStringLiteral("Unlock vault"))->click();
+            QApplication::processEvents();
+        }
+        select(window, item.name);
+        require(!Access::paymentHeld(window) && clickField(window, RevealNumber, Password) && Access::paymentHeld(window)
+                    && fieldText(window, number) == CardNumber,
+                "the approval opens the item");
+    };
+
+    open();
+    require(!clickField(window, RevealCvv) && fieldText(window, QStringLiteral("cvv")) == QStringLiteral("123")
+                && fieldText(window, number) == CardNumber && fieldText(window, QStringLiteral("pin")) == Masked,
+            "other fields need no further approval, and only the chosen ones are shown");
+    require(!clickField(window, CopyPin) && !clickField(window, CopyNumber)
+                && published == QStringList({QStringLiteral("9876"), QStringLiteral("4111111111111111")}),
+            "fields are copied as plain digits");
+    require(fieldText(window, QStringLiteral("cardholder")) == QStringLiteral("Not set"), "an empty field says so");
+    clickField(window, QStringLiteral("Hide Card number"));
+    require(fieldText(window, number) == Masked && Access::paymentHeld(window) && !clickField(window, RevealNumber),
+            "hiding one field keeps the item open");
+
+    // Leaving the app, to paste a field, hides the fields but keeps the item open.
+    emit qApp->applicationStateChanged(Qt::ApplicationInactive);
+    require(fieldText(window, number) == Masked && fieldText(window, QStringLiteral("cvv")) == Masked
+                && Access::paymentHeld(window) && !clickField(window, CopyNumber),
+            "leaving the app hides the fields");
+
+    // A late timer gives nothing away.
+    published.clear();
+    Access::delayTimer(window);
+    require(clickField(window, CopyNumber) && published.isEmpty() && !Access::paymentHeld(window),
+            "an item whose time is over asks again");
+
+    // The time runs from the approval, however often a field is used.
+    Access::setPaymentWindow(window, 1500);
+    open();
+    QElapsedTimer elapsed;
+    elapsed.start();
+    while (Access::paymentHeld(window) && elapsed.elapsed() < 10000) {
+        clickField(window, CopyPin);
+        wait(100);
+    }
+    require(elapsed.elapsed() < 6000 && fieldText(window, number) == Masked, "using the item does not extend its time");
+    Access::setPaymentWindow(window, 60000);
+
+    // Everything that ends it early. Each step checks itself where it raises a dialog.
+    const auto closedInDialog = [&window](QWidget* dialog) {
+        require(!Access::paymentHeld(window), "an edit or a deletion closes the item before it asks");
+        static_cast<QDialog*>(dialog)->reject();
+    };
+    const auto modalDialog = [] { return qobject_cast<QDialog*>(QApplication::activeModalWidget()); };
+    const QVector<QPair<const char*, std::function<void()>>> endings{
+        {"another item", [&] { select(window, QStringLiteral("Test account")); }},
+        {"another page", [&] { button(window, QStringLiteral("Settings"))->click(); }},
+        {"the Notes tab", [&] { window.findChild<QTabWidget*>(QStringLiteral("inspectorTabs"))->setCurrentIndex(2); }},
+        {"minimising", [&] { window.showMinimized(); QApplication::processEvents(); window.showNormal(); }},
+        {"locking", [&] { button(window, QStringLiteral("Lock vault"))->click(); }},
+        {"editing", [&] { whenShown(activeRecordDialog, closedInDialog); button(window, QStringLiteral("Edit"))->click(); }},
+        {"deleting", [&] { whenShown(modalDialog, closedInDialog);
+                           button(window, QStringLiteral("Delete credential"))->click(); }},
+        {"closing the window", [&] { window.close(); window.show(); }}};
+    for (const auto& [name, end] : endings) {
+        open();
+        end();
+        QApplication::processEvents();
+        require(!Access::paymentHeld(window), name);
+    }
+    select(window, item.name);
+    require(fieldText(window, number) == Masked && Access::record(window, item.name).lastFour == QStringLiteral("1111"),
+            "a cancelled deletion keeps the item");
+}
+
+// The Settings factors for revealing and copying open the item; the password alone does not.
+void testApprovalFactors()
+{
+    QTemporaryDir directory;
+    ProjectVaultWidget window(directory.filePath(QStringLiteral("catalog.kdbx")));
+    QStringList published;
+    Access::setPublisher(window, [&published](const QString& text) {
+        published.append(text);
+        return true;
+    });
+    auto* hello = Access::useFakeHello(window);
+    createVault(window);
+    addItem(window, card());
+    auto wallet = allItems().last();
+    wallet.ownPassword = true;
+    addItem(window, wallet);
+
+    // An item with its own password opens with that one only.
+    require(clickField(window, QStringLiteral("Reveal Recovery phrase"), Password) && !Access::paymentHeld(window),
+            "the catalog password does not open it");
+    require(clickField(window, QStringLiteral("Reveal Recovery phrase"), OwnPassword)
+                && fieldText(window, QStringLiteral("phrase")) == QStringLiteral("abandon ").repeated(12).trimmed()
+                && !clickField(window, QStringLiteral("Reveal Private key")),
+            "its own password opens every field");
+
+    auto& store = Access::store(window);
+    QString error;
+    const QByteArray secret(32, 's');
+    hello->hasKey = true;
+    require(store.setProtection(Password, secret, QByteArrayLiteral("dummy-blob"), error), "turn the second factor on");
+    const auto seed = ProjectVault::Authenticator::newSeed();
+    const auto code = [&seed](qint64 at) {
+        bool valid = false;
+        return Totp::generateTotp(Totp::createSettings(seed), &valid, static_cast<quint64>(at));
+    };
+    const auto then = QDateTime::currentSecsSinceEpoch() - 60;
+    require(ProjectVault::Authenticator::enroll(store, seed, ProjectVault::Authenticator::newRecoveryCode(), {}, code(then),
+                                                then, error),
+            "enroll the authenticator");
+    using namespace ProjectVault;
+    require(store.saveSignInPolicy(withFactor(withFactor({}, GatedAction::Reveal, Factor::Hello, true), GatedAction::Reveal,
+                                              Factor::Authenticator, true),
+                                   error),
+            "require both factors");
+
+    select(window, card().name);
+    const auto prompts = hello->prompts;
+    // The password is right, but the code is refused.
+    const auto codePrompt = [] {
+        auto* widget = QApplication::activeModalWidget();
+        return widget && widget->isVisible() && widget->windowTitle() == QStringLiteral("Authenticator approval")
+                   ? qobject_cast<QInputDialog*>(widget)
+                   : nullptr;
+    };
+    whenShown(codePrompt, [](QWidget* dialog) { static_cast<QDialog*>(dialog)->reject(); });
+    clickField(window, CopyNumber, Password);
+    require(hello->prompts == prompts + 1 && !Access::paymentHeld(window) && published.isEmpty(),
+            "copying needs the authenticator");
+    whenShown(codePrompt, [&code](QWidget* dialog) {
+        auto* prompt = static_cast<QInputDialog*>(dialog);
+        prompt->setTextValue(code(QDateTime::currentSecsSinceEpoch()));
+        prompt->accept();
+    });
+    clickField(window, CopyNumber, Password);
+    require(hello->prompts == prompts + 2 && Access::paymentHeld(window) && published.size() == 1, "all factors open the item");
+    require(!clickField(window, RevealCvv) && hello->prompts == prompts + 2, "the approval covers the other fields");
+    // Another item needs its own approval, with every factor again.
+    select(window, wallet.name);
+    whenShown(codePrompt, [](QWidget* dialog) { static_cast<QDialog*>(dialog)->reject(); });
+    require(clickField(window, QStringLiteral("Reveal Recovery phrase"), OwnPassword) && !Access::paymentHeld(window)
+                && hello->prompts == prompts + 3,
+            "an approval opens one item");
+}
+
 // Password change, Windows Hello on and off, backup and restore keep every payment item.
 void testVaultChanges()
 {
@@ -759,11 +959,13 @@ int main(int argc, char** argv)
     QApplication application(argc, argv);
     require(Crypto::init(), "cryptography");
     // A prompt nobody answers would wait forever.
-    QTimer::singleShot(240000, [] { qFatal("Payment window test timed out"); });
+    QTimer::singleShot(600000, [] { qFatal("Payment window test timed out"); });
     testPaymentForm();
     testPaymentStorage();
     testOwnPassword();
     testItemPage();
+    testApprovalWindow();
+    testApprovalFactors();
     testVaultChanges();
     return 0;
 }

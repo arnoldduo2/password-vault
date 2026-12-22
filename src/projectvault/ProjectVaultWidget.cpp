@@ -337,6 +337,8 @@ ProjectVaultWidget::ProjectVaultWidget(const QString& catalogPath, const QString
     resize(1220, 760);
     m_expiry = new QTimer(this);
     m_expiry->setSingleShot(true);
+    // The default type may fire three seconds late on a minute.
+    m_expiry->setTimerType(Qt::PreciseTimer);
     connect(m_expiry, &QTimer::timeout, this, [this] { maskSecret(false); });
     m_idle = new QTimer(this);
     m_idle->setObjectName(QStringLiteral("vaultIdleTimer"));
@@ -354,7 +356,13 @@ ProjectVaultWidget::ProjectVaultWidget(const QString& catalogPath, const QString
     connect(m_backupSchedule, &QTimer::timeout, this, &ProjectVaultWidget::runAutomaticBackup);
     connect(qApp, &QApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
         if (state != Qt::ApplicationActive) {
-            maskSecret(false);
+            if (paymentOpen(m_selectedId)) {
+                // Pasting a copied field elsewhere leaves the app: the fields are hidden, but the item stays open
+                // until its time is over.
+                m_inspector->hidePaymentFields();
+            } else {
+                maskSecret(false);
+            }
             setMasterKeyVisible(false);
             // A generated value does not stay on screen while the app is in the background.
             if (m_generatorPage) {
@@ -2382,6 +2390,7 @@ void ProjectVaultWidget::maskSecret(bool clearClipboard)
         revokeClipboard();
     }
     m_revealed = false;
+    closePayment();
     if (m_otpTimer) {
         m_otpTimer->stop();
     }
@@ -2401,6 +2410,10 @@ void ProjectVaultWidget::maskSecret(bool clearClipboard)
                            : !record                   ? tr("Store a value or import a credential file.")
                            : isPayment(*record) && !record->hasPayload
                                ? tr("No payment details are stored yet. Choose Edit to add them.")
+                           : isPayment(*record)
+                               ? (record->payloadShared
+                                      ? tr("The catalog password opens every field for 60 seconds. Changes ask for it again.")
+                                      : tr("This item's own password opens every field for 60 seconds. Changes ask for it again."))
                            : record->payloadShared    ? tr("Each reveal, copy, or change asks for the catalog password.")
                            : record->hasPayload        ? tr("Each reveal, copy, or change asks for this credential's own password.")
                            : record->protection == tr("Independent vault")
@@ -2529,7 +2542,7 @@ void ProjectVaultWidget::usePaymentField(const QString& field, SecretAction acti
 {
     const bool copy = action == SecretAction::Copy;
     if (!copy && m_inspector->paymentFieldShown(field)) {
-        maskSecret(false);
+        m_inspector->hidePaymentField(field);
         return;
     }
     const auto index = selectedRecord();
@@ -2538,44 +2551,59 @@ void ProjectVaultWidget::usePaymentField(const QString& field, SecretAction acti
         return;
     }
     const auto record = m_records[index];
-    const auto key = approvePayload(record, action, copy ? tr("Approve copying") : tr("Reveal payment details"));
-    if (!key) {
-        return;
+    if (!paymentOpen(record.id)) {
+        // approvePayload() masks first, which closes any payment item whose time is over.
+        const auto key = approvePayload(record, action, tr("Open payment item"));
+        if (!key) {
+            return;
+        }
+        auto text = readTextValue(record, key);
+        // Reading the vault runs a nested event loop, in which the app can lock.
+        const auto current = selectedRecord();
+        const bool still = current >= 0 && m_records[current].id == record.id && m_store->isOpen();
+        auto data = std::make_unique<PaymentData>();
+        const auto read = text && still ? readPayment(record.type, *text, *data) : PaymentRead::Damaged;
+        const bool opened = text.has_value();
+        if (text) {
+            text->fill(QChar());
+        }
+        if (!still) {
+            return;
+        }
+        if (!opened || read != PaymentRead::Ok) {
+            m_inspector->setStatus(opened ? paymentReadError(read) : tr("Could not open the stored payment details."));
+            return;
+        }
+        m_payment = std::move(data);
+        m_paymentId = record.id;
+        // Counted from the approval and never extended by use.
+        m_paymentDeadline = QDeadlineTimer(m_paymentWindowMs, Qt::PreciseTimer);
+        m_expiry->start(m_paymentWindowMs);
+        m_inspector->setPaymentOpen(m_payment->values.keys());
+        m_inspector->startCountdown(m_paymentWindowMs);
+        m_inspector->setStatus(tr("Open for %1 seconds. Reveal or copy any field.").arg(m_paymentWindowMs / 1000));
     }
-    auto text = readTextValue(record, key);
-    // Reading the vault runs a nested event loop, in which the app can lock.
-    const auto current = selectedRecord();
-    const bool still = current >= 0 && m_records[current].id == record.id && m_store->isOpen();
-    PaymentData data;
-    const auto read = text && still ? readPayment(record.type, *text, data) : PaymentRead::Damaged;
-    const bool opened = text.has_value();
-    if (text) {
-        text->fill(QChar());
-    }
-    if (!still) {
-        return;
-    }
-    if (!opened || read != PaymentRead::Ok) {
-        m_inspector->setStatus(opened ? paymentReadError(read) : tr("Could not open the stored payment details."));
-        return;
-    }
-    const auto value = data.values.constFind(field);
-    if (value == data.values.constEnd()) {
-        m_inspector->setStatus(tr("This field is empty."));
+    const auto value = m_payment->values.constFind(field);
+    if (value == m_payment->values.constEnd()) {
         return;
     }
     if (copy) {
-        const bool copied = copyProtected(*value);
-        if (copied) {
-            m_inspector->startCountdown(20000);
-        }
-        m_inspector->setStatus(copied ? tr("Copied for 20 seconds.") : tr("Could not copy the field."));
-        return;
+        m_inspector->setStatus(copyProtected(*value) ? tr("Copied for 20 seconds.") : tr("Could not copy the field."));
+    } else {
+        m_inspector->showPaymentField(field, *value);
     }
-    m_inspector->showPaymentField(field, *value);
-    m_inspector->setStatus(tr("Value visible for 15 seconds."));
-    m_expiry->start(15000);
-    m_inspector->startCountdown(15000);
+}
+
+bool ProjectVaultWidget::paymentOpen(const QUuid& id) const
+{
+    return m_payment && m_paymentId == id && !m_paymentDeadline.hasExpired() && m_store->isOpen();
+}
+
+void ProjectVaultWidget::closePayment()
+{
+    // The fields overwrite themselves when released.
+    m_payment.reset();
+    m_paymentId = {};
 }
 
 QSharedPointer<CompositeKey>
