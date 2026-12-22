@@ -17,7 +17,7 @@ Both builds keep vault data in **%LOCALAPPDATA%\Vaultwerk**.
 - **Import** from Google, Chrome and Edge, Bitwarden, LastPass, 1Password, or any CSV with column mapping.
 - **Windows Hello** (face, fingerprint or PIN) as an optional second factor, with a recovery key.
 - **Sign-in requirements** for unlock, reveal and copy, and export.
-- **Recovery codes** can be linked to a login, or kept as personal items.
+- **2FA seeds and recovery codes** can belong to a login. In the login form, or on the login's **2FA and recovery codes** card, choose a saved item or create a new one. They can also be kept on their own.
 - **Settings** is now a page; the top menu bar is gone.
 
 ## Fixed
