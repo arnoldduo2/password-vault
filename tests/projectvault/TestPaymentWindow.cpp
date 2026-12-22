@@ -42,6 +42,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <memory>
 
 namespace ProjectVault
 {
@@ -111,6 +112,25 @@ public:
         if (!widget.writeSharedValue(record, text, {}, widget.m_store->keyFor(password))) {
             qFatal("Test overwrite failed");
         }
+    }
+    // Adds "Filler 0", "Filler 1" and so on: API keys without a value.
+    static void fill(ProjectVaultWidget& widget, int count)
+    {
+        QVector<CatalogRecord> records;
+        for (int i = 0; i < count; ++i) {
+            CatalogRecord record;
+            record.name = QStringLiteral("Filler %1").arg(i);
+            record.type = TypeName::ApiKey;
+            record.projects = {QStringLiteral("Test")};
+            records.append(record);
+        }
+        QString error;
+        if (!widget.m_store->addRecords(records, error)) {
+            qFatal("Test records failed");
+        }
+        widget.m_records = widget.m_store->records();
+        widget.refreshSidebar();
+        widget.navigate(NavSelection{});
     }
 };
 } // namespace ProjectVault
@@ -248,9 +268,20 @@ QWidget* activeStorePrompt()
     auto* widget = QApplication::activeModalWidget();
     return widget && widget->isVisible()
                    && (widget->windowTitle() == QStringLiteral("Store credential value")
-                       || widget->windowTitle() == QStringLiteral("Replace credential value"))
+                       || widget->windowTitle() == QStringLiteral("Replace credential value")
+                       || widget->windowTitle() == QStringLiteral("Recover stored value"))
                ? widget
                : nullptr;
+}
+
+void enterPassword(QWidget* prompt, const QString& password)
+{
+    for (auto* input : prompt->findChildren<QLineEdit*>()) {
+        if (input->isVisible()) {
+            input->setText(password);
+        }
+    }
+    press(prompt);
 }
 
 // Answers the password prompt that follows a save; an empty password cancels it.
@@ -259,19 +290,33 @@ void answerStore(const QString& password)
     whenShown(activeStorePrompt, [password](QWidget* dialog) {
         if (password.isEmpty()) {
             press(dialog, QDialogButtonBox::Cancel);
-            return;
+        } else {
+            enterPassword(dialog, password);
         }
-        for (auto* input : dialog->findChildren<QLineEdit*>()) {
-            if (input->isVisible()) {
-                input->setText(password);
-            }
-        }
-        press(dialog);
     });
+}
+
+// Runs `action` in the next nested event loop without a dialog. After a password was entered, that is the read of the
+// vault. `*ran` tells whether it was reached.
+void duringRead(const std::shared_ptr<bool>& ran, const std::function<void()>& action)
+{
+    // Every turn of the event loop, because the read of a small vault is short.
+    auto* poll = new QTimer();
+    QObject::connect(poll, &QTimer::timeout, [poll, ran, action] {
+        if (!QApplication::activeModalWidget()) {
+            poll->stop();
+            poll->deleteLater();
+            *ran = true;
+            action();
+        }
+    });
+    poll->start(0);
 }
 
 void createVault(ProjectVaultWidget& window)
 {
+    // Clicks made by a test do not count as use, so a slow one would be locked out half-way.
+    window.findChild<QTimer*>(QStringLiteral("vaultIdleTimer"))->setInterval(60 * 60 * 1000);
     window.resize(1280, 800);
     window.show();
     QApplication::processEvents();
@@ -286,6 +331,22 @@ void createVault(ProjectVaultWidget& window)
     QApplication::processEvents();
 }
 
+// Opens the vault again if it was locked.
+void unlock(ProjectVaultWidget& window)
+{
+    if (findButton(window, QStringLiteral("Lock vault"))) {
+        return;
+    }
+    for (auto* input : window.findChildren<QLineEdit*>()) {
+        if (input->isVisible() && input->accessibleName() == QStringLiteral("Master key")) {
+            input->setText(Password);
+        }
+    }
+    button(window, QStringLiteral("Unlock vault"))->click();
+    QApplication::processEvents();
+    button(window, QStringLiteral("All items"))->click();
+}
+
 struct Item
 {
     QString name;
@@ -297,9 +358,14 @@ struct Item
     bool ownPassword = false;
 };
 
-void addItem(ProjectVaultWidget& window, const Item& item)
+// `prompt` answers the password prompt that follows; without it, the right password is entered.
+void addItem(ProjectVaultWidget& window, const Item& item, const std::function<void(QWidget*)>& prompt = {})
 {
-    answerStore(item.ownPassword ? OwnPassword : Password);
+    if (prompt) {
+        whenShown(activeStorePrompt, prompt);
+    } else {
+        answerStore(item.ownPassword ? OwnPassword : Password);
+    }
     whenShown(activeRecordDialog, [&item](QWidget* dialog) {
         button(*dialog, QStringLiteral("Payment"))->click();
         field<QComboBox>(dialog, "recordPaymentType")->setCurrentText(item.type);
@@ -332,6 +398,28 @@ void editItem(ProjectVaultWidget& window, const QString& name, const std::functi
     whenShown(activeRecordDialog, [change](QWidget* dialog) {
         change(dialog);
         press(dialog);
+    });
+    button(window, QStringLiteral("Edit"))->click();
+    QApplication::processEvents();
+}
+
+// The same for a change that may not ask for a password.
+void editDetails(ProjectVaultWidget& window, const QString& name, const std::function<void(QWidget*)>& change)
+{
+    select(window, name);
+    QTimer watch;
+    QObject::connect(&watch, &QTimer::timeout, [] {
+        if (activeStorePrompt()) {
+            qFatal("An edit of the details asks for a password");
+        }
+    });
+    watch.start(5);
+    whenShown(activeRecordDialog, [change](QWidget* dialog) {
+        change(dialog);
+        press(dialog);
+        if (dialog->isVisible()) {
+            qFatal("The edit was not accepted: %s", qPrintable(formError(dialog)));
+        }
     });
     button(window, QStringLiteral("Edit"))->click();
     QApplication::processEvents();
@@ -549,14 +637,28 @@ void testCardExpiryAudit()
     require(showsText(window, QStringLiteral("0 Standard accounts compared")) && showAudit().size() == 2,
             "three cards with one number are not reused passwords");
 
+    // What the item page says about the expiry.
+    const auto shownFinding = [&window] {
+        QStringList texts;
+        for (auto* candidate : window.findChildren<QLabel*>(QStringLiteral("findingRow"))) {
+            if (candidate->isVisible()) {
+                texts.append(candidate->text());
+            }
+        }
+        return texts.join(QLatin1Char('|'));
+    };
     showAudit()[0]->findChild<QPushButton*>(QStringLiteral("auditAction"))->click();
     QApplication::processEvents();
     const auto* current = credentials(window)->currentItem();
     require(current && current->data(Qt::AccessibleTextRole).toString() == expired.name, "the finding opens the card");
+    require(shownFinding() == QStringLiteral("Card expired"), "the item page says that the card expired");
     showAudit()[1]->findChild<QPushButton*>(QStringLiteral("auditRowName"))->click();
     QApplication::processEvents();
     current = credentials(window)->currentItem();
     require(current && current->data(Qt::AccessibleTextRole).toString() == soon.name, "so does its name");
+    require(shownFinding() == QStringLiteral("Card expires soon"), "the item page says that the card expires soon");
+    select(window, open.name);
+    require(shownFinding().isEmpty(), "a card without an expiry has no finding");
 }
 
 // Imports a Bitwarden export and gives the preview, the message that follows, and "offer" when that message offers to
@@ -631,6 +733,17 @@ void testCardImport()
                            {QStringLiteral("cvv"), QStringLiteral("123")}}),
             "the imported card's fields");
 
+    texts = importJson(window, path, R"({"type": 3, "name": "Noted card", "notes": "made-up note",
+        "fields": [{"name": "limit", "value": "low", "type": 0}, {"name": "amount", "value": 5.5, "type": 0}],
+        "card": {"brand": "Visa", "number": "5555555555554444"}})");
+    require(texts[0].contains(QStringLiteral("Values that could not be read, left out: 1"))
+                && texts[1].contains(QStringLiteral("Values that could not be read, left out: 1")) && texts[2].isEmpty(),
+            "an unreadable value keeps the file");
+    require(Access::record(window, QStringLiteral("Noted card")).notes == QStringLiteral("Brand: Visa")
+                && Access::stored(window, Access::record(window, QStringLiteral("Noted card notes and fields")), Password)
+                       == QStringLiteral("made-up note\nlimit: low"),
+            "a card's notes and fields are encrypted");
+
     texts = importJson(window, path, passkey);
     require(texts[0].contains(QStringLiteral("Logins: 1.")) && texts[0].contains(QStringLiteral("Passkeys, left out: 1"))
                 && texts[1].contains(QStringLiteral("Passkeys, left out: 1")) && texts[2].isEmpty()
@@ -665,6 +778,8 @@ void testPaymentForm()
             button(*dialog, kind)->click();
             require(rowsHidden(), "payment rows stay out of the other kinds");
         }
+        // Typed as another kind, then hidden: it must not block the payment item saved at the end.
+        field<QLineEdit>(dialog, "recordUrl")->setText(QStringLiteral("not an address"));
         require(field<QComboBox>(dialog, "recordType")->findText(TypeName::PaymentCard) < 0,
                 "a developer secret is not a payment");
         button(*dialog, QStringLiteral("Payment"))->click();
@@ -719,8 +834,77 @@ void testPaymentForm()
     });
     button(window, QStringLiteral("New secret"))->click();
     QApplication::processEvents();
-    require(checked && Access::record(window, QStringLiteral("Test item")).lastFour == QStringLiteral("1112"),
+    require(checked && Access::record(window, QStringLiteral("Test item")).lastFour == QStringLiteral("1112")
+                && Access::record(window, QStringLiteral("Test item")).consoleUrl.isEmpty(),
             "an item with a warning is saved");
+}
+
+// The first save of a new item, in a vault large enough that the list of records is reallocated.
+void testFirstSave()
+{
+    QTemporaryDir directory;
+    ProjectVaultWidget window(directory.filePath(QStringLiteral("catalog.kdbx")));
+    createVault(window);
+    Access::fill(window, 100);
+    const auto saved = QStringLiteral("Payment details saved.");
+    const auto missing = QStringLiteral("Saved without its payment details");
+    addItem(window, card());
+    require(showsText(window, saved) && storedFields(window, card().name).size() == 4
+                && credentials(window)->currentItem()->data(Qt::AccessibleTextRole).toString() == card().name,
+            "a new item in a large vault");
+
+    const auto named = [](const QString& name, bool ownPassword = false) {
+        auto item = card();
+        item.name = name;
+        item.ownPassword = ownPassword;
+        return item;
+    };
+    addItem(window, named(QStringLiteral("Locked card")),
+            [&window](QWidget*) { button(window, QStringLiteral("Lock vault"))->click(); });
+    require(!findButton(window, QStringLiteral("Lock vault")), "the vault locks during the prompt");
+    unlock(window);
+    addItem(window, named(QStringLiteral("Cancelled card")), [](QWidget* prompt) { press(prompt, QDialogButtonBox::Cancel); });
+    require(showsText(window, missing), "a cancelled prompt is explained");
+    addItem(window, named(QStringLiteral("Refused card")),
+            [](QWidget* prompt) { enterPassword(prompt, QStringLiteral("dummy wrong password")); });
+    require(showsText(window, missing) && showsText(window, QStringLiteral("Enter the catalog password.")),
+            "a wrong password is named as the reason");
+    addItem(window, named(QStringLiteral("Own card"), true), [](QWidget* prompt) { enterPassword(prompt, Password); });
+    require(showsText(window, missing) && showsText(window, QStringLiteral("different from the catalog password")),
+            "an own password equal to the catalog password is named as the reason");
+
+    // Without its details, an item can still be renamed or get a bank, and the details can be added later.
+    for (const auto& name : {QStringLiteral("Locked card"), QStringLiteral("Cancelled card"), QStringLiteral("Refused card"),
+                             QStringLiteral("Own card")}) {
+        require(!Access::record(window, name).hasPayload && Access::record(window, name).lastFour.isEmpty(),
+                "nothing is stored");
+        editDetails(window, name, [](QWidget* dialog) {
+            field<QLineEdit>(dialog, "recordService")->setText(QStringLiteral("Other Bank"));
+        });
+        require(Access::record(window, name).service == QStringLiteral("Other Bank")
+                    && !Access::record(window, name).hasPayload,
+                "the bank changes without the details");
+        const auto own = name == QStringLiteral("Own card") ? OwnPassword : Password;
+        editItem(window, name,
+                 [](QWidget* dialog) {
+                     paymentWidget<QLineEdit>(dialog, "paymentInput", QStringLiteral("pin"))->setText(QStringLiteral("9876"));
+                     press(dialog);
+                     require(dialog->isVisible() && !formError(dialog).isEmpty(), "a PIN alone is not a card");
+                     paymentWidget<QLineEdit>(dialog, "paymentInput", QStringLiteral("number"))->setText(CardNumber);
+                 },
+                 own);
+        require(showsText(window, saved) && Access::record(window, name).lastFour == QStringLiteral("1111")
+                    && storedFields(window, name, own).size() == 2,
+                "the details are added later");
+    }
+
+    // A value that is no payment says why it was not saved, too.
+    editItem(window, QStringLiteral("Filler 7"),
+             [](QWidget* dialog) { field<QPlainTextEdit>(dialog, "recordValue")->setPlainText(QStringLiteral("made-up")); },
+             QStringLiteral("dummy wrong password"));
+    require(showsText(window, QStringLiteral("Enter the catalog password."))
+                && showsText(window, QStringLiteral("Saved without a value")),
+            "the reason stays visible for other items");
 }
 
 // Every type, saved without a tag: what is public, what is encrypted, and what an edit keeps.
@@ -749,8 +933,23 @@ void testPaymentStorage()
                 && Access::record(window, QStringLiteral("Test crypto")).lastFour.isEmpty(),
             "only the last four and the expiry are public");
 
-    // Editing never shows what is stored. Blank keeps, Clear removes, and a typed value replaces.
+    // Changing only the details asks for no password and leaves the encrypted fields alone.
     const auto name = card().name;
+    const auto before = Access::stored(window, Access::record(window, name), Password);
+    editDetails(window, name, [](QWidget* dialog) {
+        field<QLineEdit>(dialog, "recordService")->setText(QStringLiteral("Third Bank"));
+        field<QLineEdit>(dialog, "recordExpires")->setText(QStringLiteral("10/2028"));
+    });
+    auto changed = Access::record(window, name);
+    require(changed.service == QStringLiteral("Third Bank") && changed.expires == QStringLiteral("2028-10")
+                && changed.lastFour == QStringLiteral("1111") && Access::stored(window, changed, Password) == before,
+            "an edit of the details keeps the fields");
+    editDetails(window, name, [](QWidget* dialog) {
+        field<QLineEdit>(dialog, "recordService")->setText(card().service);
+        field<QLineEdit>(dialog, "recordExpires")->setText(card().expires);
+    });
+
+    // Editing never shows what is stored. Blank keeps, Clear removes, and a typed value replaces.
     editItem(window, name,
              [](QWidget* dialog) {
                  require(!field<QComboBox>(dialog, "recordPaymentType")->isEnabled(), "the type is fixed");
@@ -844,6 +1043,39 @@ void testOwnPassword()
     require(Access::record(window, item.name).network == QStringLiteral("Ethereum")
                 && !fields.contains(QStringLiteral("privateKey")) && fields.size() == 4,
             "its own password changes it");
+
+    // A file that an earlier save wrote but could not link is linked first; the new edit waits.
+    auto own = card();
+    own.ownPassword = true;
+    addItem(window, own);
+    const auto stored = Access::record(window, own.name);
+    const auto staged = ProjectVault::payloadForRecord(
+        QUuid::createUuidV5(ProjectVault::payloadForRecord(stored).vaultId, QByteArrayLiteral("replacement")));
+    auto key = QSharedPointer<CompositeKey>::create();
+    key->addKey(QSharedPointer<PasswordKey>::create(OwnPassword));
+    require(ProjectVault::writePayloadPassword(Access::payloads(window), staged, key,
+                                               QStringLiteral("{\"version\":1,\"fields\":{\"number\":\"5555555555554444\"}}"),
+                                               false),
+            "leave a staged file behind");
+    const auto renew = [](QWidget* dialog) {
+        paymentWidget<QLineEdit>(dialog, "paymentInput", QStringLiteral("number"))->setText(QStringLiteral("4242 4242 4242 4242"));
+        field<QLineEdit>(dialog, "recordExpires")->setText(QStringLiteral("01/2031"));
+        field<QLineEdit>(dialog, "recordService")->setText(QStringLiteral("Other Bank"));
+    };
+    editItem(window, own.name, renew, OwnPassword);
+    record = Access::record(window, own.name);
+    require(record.lastFour == QStringLiteral("4444") && record.expires == stored.expires && record.service == stored.service
+                && storedFields(window, own.name, OwnPassword)
+                       == Fields({{QStringLiteral("number"), QStringLiteral("5555555555554444")}}),
+            "the recovered card keeps its details apart from the last four");
+    require(showsText(window, QStringLiteral("An earlier save was recovered. Edit again to apply your changes."))
+                && !showsText(window, QStringLiteral("Payment details saved.")),
+            "the edit is not reported as saved");
+    editItem(window, own.name, renew, OwnPassword);
+    record = Access::record(window, own.name);
+    require(record.lastFour == QStringLiteral("4242") && record.expires == QStringLiteral("2031-01")
+                && record.service == QStringLiteral("Other Bank"),
+            "the edit can be made again");
 }
 
 // The label of a field on the item page.
@@ -946,6 +1178,20 @@ void testItemPage()
             require(fieldText(window, entry.id) == Masked, "copying does not show the field");
         }
     }
+    // Break points never fall inside a character that takes two UTF-16 units.
+    auto emoji = allItems().at(2);
+    emoji.name = QStringLiteral("Test emoji");
+    const auto pictures = QStringLiteral("1234567") + QString::fromUtf8("\xF0\x9F\x94\x91").repeated(12);
+    emoji.fields.insert(QStringLiteral("password"), pictures);
+    addItem(window, emoji);
+    select(window, emoji.name);
+    clickField(window, QStringLiteral("Reveal Password"), Password);
+    const auto shown = fieldLabel(window, QStringLiteral("password"))->text();
+    require(fieldText(window, QStringLiteral("password")) == pictures && shown.contains(QChar(0x200B)), "the value is shown");
+    for (qsizetype i = 1; i < shown.size(); ++i) {
+        require(!shown.at(i).isLowSurrogate() || shown.at(i - 1).isHighSurrogate(), "no character is split");
+    }
+
     select(window, card().name);
     require(showsText(window, QStringLiteral("1111")) && showsText(window, QStringLiteral("09/2027")),
             "the last four and the expiry need no password");
@@ -1001,15 +1247,7 @@ void testApprovalWindow()
     addItem(window, allItems().at(1));
     const auto number = QStringLiteral("number");
     const auto open = [&] {
-        if (!findButton(window, QStringLiteral("Lock vault"))) {
-            for (auto* input : window.findChildren<QLineEdit*>()) {
-                if (input->isVisible() && input->accessibleName() == QStringLiteral("Master key")) {
-                    input->setText(Password);
-                }
-            }
-            button(window, QStringLiteral("Unlock vault"))->click();
-            QApplication::processEvents();
-        }
+        unlock(window);
         select(window, item.name);
         require(!Access::paymentHeld(window) && clickField(window, RevealNumber, Password) && Access::paymentHeld(window)
                     && fieldText(window, number) == CardNumber,
@@ -1079,6 +1317,114 @@ void testApprovalWindow()
             "a cancelled deletion keeps the item");
 }
 
+// Whatever hides the fields also counts while the vault is still being read, when there is nothing to hide yet.
+void testInterruptedRead()
+{
+    QTemporaryDir directory;
+    ProjectVaultWidget window(directory.filePath(QStringLiteral("catalog.kdbx")));
+    QStringList published;
+    Access::setPublisher(window, [&published](const QString& text) {
+        published.append(text);
+        return true;
+    });
+    createVault(window);
+    addItem(window, card());
+    auto own = card();
+    own.name = QStringLiteral("Own card");
+    own.ownPassword = true;
+    addItem(window, own);
+    Access::fill(window, 1);
+    const auto filler = QStringLiteral("Filler 0");
+    const auto value = QStringLiteral("made-up-api-key");
+    Access::overwrite(window, Access::record(window, filler), value, Password);
+    window.activateWindow();
+    QApplication::processEvents();
+
+    const QVector<QPair<const char*, std::function<void()>>> interruptions{
+        {"leaving the app", [] { emit qApp->applicationStateChanged(Qt::ApplicationInactive); }},
+        {"another page", [&window] { button(window, QStringLiteral("Settings"))->click(); }},
+        {"an edit", [&window] {
+             whenShown(activeRecordDialog, [](QWidget* dialog) { static_cast<QDialog*>(dialog)->reject(); });
+             button(window, QStringLiteral("Edit"))->click();
+         }},
+        {"minimising", [&window] { window.showMinimized(); QApplication::processEvents(); window.showNormal(); }},
+        {"locking", [&window] { button(window, QStringLiteral("Lock vault"))->click(); }}};
+    const auto number = QStringLiteral("number");
+    for (const auto& [name, interrupt] : interruptions) {
+        // Clicks the action, enters the password and interrupts the read that follows.
+        const auto use = [&, interrupt = interrupt](const QString& item, const QString& action, const QString& password) {
+            unlock(window);
+            select(window, item);
+            const auto ran = std::make_shared<bool>(false);
+            whenShown([]() -> QWidget* { return qobject_cast<QInputDialog*>(QApplication::activeModalWidget()); },
+                      [&, ran](QWidget* prompt) {
+                          duringRead(ran, interrupt);
+                          static_cast<QInputDialog*>(prompt)->setTextValue(password);
+                          static_cast<QInputDialog*>(prompt)->accept();
+                      });
+            for (auto* candidate : window.findChildren<QPushButton*>(QStringLiteral("iconButton"))) {
+                if (candidate->accessibleName() == action && candidate->parentWidget()->isVisible()) {
+                    candidate->click();
+                    break;
+                }
+            }
+            require(*ran, "the read is interrupted");
+            QApplication::processEvents();
+            require(!Access::paymentHeld(window) && !showsText(window, value) && published.isEmpty(), name);
+            // Another page and a locked vault do not show the item any more.
+            require(!findButton(window, QStringLiteral("Edit"))
+                        || showsText(window, QStringLiteral("The action was interrupted. Try again.")),
+                    "an interrupted read is explained");
+            unlock(window);
+            select(window, item);
+        };
+        use(card().name, RevealNumber, Password);
+        require(fieldText(window, number) == Masked, name);
+        // Leaving the app and locking go through every kind of read; the others end the same way.
+        const bool everyRead = name == interruptions.first().first || name == interruptions.last().first;
+        if (everyRead) {
+            use(card().name, CopyNumber, Password);
+            use(own.name, RevealNumber, OwnPassword);
+            require(fieldText(window, number) == Masked, name);
+            use(filler, QStringLiteral("Reveal"), Password);
+            use(filler, QStringLiteral("Copy value"), Password);
+        }
+
+        // A save changes nothing either, and says so where it can't be missed.
+        for (const auto& item : everyRead ? QStringList{card().name, own.name} : QStringList{card().name}) {
+            const auto password = item == own.name ? OwnPassword : Password;
+            const auto fields = storedFields(window, item, password);
+            const auto ran = std::make_shared<bool>(false);
+            bool told = false;
+            select(window, item);
+            whenShown(activeStorePrompt, [&, ran, interrupt = interrupt](QWidget* prompt) {
+                duringRead(ran, interrupt);
+                enterPassword(prompt, password);
+            });
+            whenShown(activeRecordDialog, [&](QWidget* dialog) {
+                whenShown([]() -> QWidget* { return qobject_cast<QMessageBox*>(QApplication::activeModalWidget()); },
+                          [&told](QWidget* box) {
+                              told = box->objectName() == QStringLiteral("paymentInterrupted");
+                              static_cast<QDialog*>(box)->accept();
+                          });
+                paymentWidget<QLineEdit>(dialog, "paymentInput", QStringLiteral("pin"))->setText(QStringLiteral("5555"));
+                field<QLineEdit>(dialog, "recordService")->setText(QStringLiteral("Other Bank"));
+                press(dialog);
+            });
+            button(window, QStringLiteral("Edit"))->click();
+            require(*ran && told, "an interrupted save is explained");
+            QApplication::processEvents();
+            unlock(window);
+            require(storedFields(window, item, password) == fields
+                        && Access::record(window, item).service == card().service,
+                    name);
+        }
+    }
+    select(window, card().name);
+    require(clickField(window, RevealNumber, Password) && fieldText(window, number) == CardNumber,
+            "an undisturbed read still opens the item");
+}
+
 // The Settings factors for revealing and copying open the item; the password alone does not.
 void testApprovalFactors()
 {
@@ -1109,6 +1455,29 @@ void testApprovalFactors()
     const QByteArray secret(32, 's');
     hello->hasKey = true;
     require(store.setProtection(Password, secret, QByteArrayLiteral("dummy-blob"), error), "turn the second factor on");
+
+    // The real prompt takes the focus: the app is left and entered again before the prompt returns. That may not count
+    // as an interruption of the approval, for a payment item or any other value.
+    hello->onPrompt = [] {
+        emit qApp->applicationStateChanged(Qt::ApplicationInactive);
+        emit qApp->applicationStateChanged(Qt::ApplicationActive);
+    };
+    require(store.saveSignInPolicy(ProjectVault::withFactor({}, ProjectVault::GatedAction::Reveal, ProjectVault::Factor::Hello, true),
+                                   error),
+            "require Windows Hello");
+    Access::fill(window, 1);
+    const auto filler = QStringLiteral("Filler 0");
+    const auto value = QStringLiteral("made-up-api-key");
+    Access::overwrite(window, Access::record(window, filler), value, Password);
+    select(window, filler);
+    require(clickField(window, QStringLiteral("Reveal"), Password) && showsText(window, value), "Hello reveals a value");
+    require(clickField(window, QStringLiteral("Copy value"), Password) && published == QStringList(value), "Hello copies a value");
+    published.clear();
+    select(window, card().name);
+    require(clickField(window, RevealNumber, Password) && Access::paymentHeld(window) && hello->prompts == 3,
+            "Hello opens a payment item");
+    select(window, wallet.name);
+
     const auto seed = ProjectVault::Authenticator::newSeed();
     const auto code = [&seed](qint64 at) {
         bool valid = false;
@@ -1214,15 +1583,17 @@ int main(int argc, char** argv)
     QApplication application(argc, argv);
     require(Crypto::init(), "cryptography");
     // A prompt nobody answers would wait forever.
-    QTimer::singleShot(600000, [] { qFatal("Payment window test timed out"); });
+    QTimer::singleShot(1200000,[] { qFatal("Payment window test timed out"); });
     testPaymentCategory();
     testCardExpiryAudit();
     testCardImport();
     testPaymentForm();
+    testFirstSave();
     testPaymentStorage();
     testOwnPassword();
     testItemPage();
     testApprovalWindow();
+    testInterruptedRead();
     testApprovalFactors();
     testVaultChanges();
     return 0;

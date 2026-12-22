@@ -145,14 +145,23 @@ private:
     // Merges what the form changed into the stored fields of `record` (the selected record with its new metadata)
     // and saves both in one catalog commit, under the same approval as any other value. If the stored value can't
     // be read, nothing is changed. Returns what to tell the user.
-    QString storePayment(const CatalogRecord& record, const PaymentChange& change);
+    // The records here and below are copies on purpose: saving and locking replace m_records, and every prompt and
+    // every read of a vault runs a nested event loop in which the app can lock.
+    QString storePayment(CatalogRecord record, const PaymentChange& change);
     // Standard tier: asks for the catalog password (and the Authenticator code) before a shared-vault write.
-    QSharedPointer<CompositeKey> approveSharedWrite(const CatalogRecord& record, bool replacing);
+    QSharedPointer<CompositeKey> approveSharedWrite(CatalogRecord record, bool replacing);
     bool writeSharedValue(CatalogRecord& record, QString& value, const QString& filePath, const QSharedPointer<CompositeKey>& key);
     // Replaces the account's 2FA seed, or creates a linked Standard record for the seed or recovery codes.
     bool storeLinkedSecret(const CatalogRecord& account, LinkKind kind, QString& secret,
                            const QSharedPointer<CompositeKey>& key);
-    std::optional<QString> readTextValue(const CatalogRecord& record, const QSharedPointer<CompositeKey>& key) const;
+    std::optional<QString> readTextValue(CatalogRecord record, const QSharedPointer<CompositeKey>& key) const;
+    // Whether an approval for `id` still counts after a read: false once anything masked (see m_maskCount) since it
+    // was given, when `masks` was the count.
+    bool stillApproved(quint64 masks, const QUuid& id) const;
+    // Says that a read was dropped because it no longer counted, if `id` is still the item shown.
+    void reportInterrupted(const QUuid& id);
+    // Shows why a save failed, and keeps it for the message that storeValues() or storePayment() ends with.
+    void reportSaveProblem(const QString& text);
     void refreshOtpCode();
     QStringList environmentChoices() const;
     void exportPayload();
@@ -265,6 +274,10 @@ private:
     QDeadlineTimer m_paymentDeadline;
     // Tests shorten it; production never sets it.
     int m_paymentWindowMs = 60000;
+    // Counts maskSecret(): reading a vault runs a nested event loop, in which leaving the app, another page or an
+    // edit can mask before there is anything to hide.
+    quint64 m_maskCount = 0;
+    QString m_saveProblem;
     bool m_revealed = false;
     bool m_sample = false;
     bool m_createCatalog = false;

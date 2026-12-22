@@ -1376,7 +1376,7 @@ bool ProjectVaultWidget::approveAuthenticator(const CatalogRecord& record, Secre
             const auto index = selectedRecord();
             return index >= 0 && m_records[index].id == id;
         },
-        [this](const QString& text) { m_inspector->setStatus(text); });
+        [this](const QString& text) { reportSaveProblem(text); });
 }
 
 bool ProjectVaultWidget::approveSecondFactor(const std::string& requestId,
@@ -2389,6 +2389,7 @@ void ProjectVaultWidget::showSelected()
 
 void ProjectVaultWidget::maskSecret(bool clearClipboard)
 {
+    ++m_maskCount;
     m_expiry->stop();
     m_access.invalidate();
     if (clearClipboard) {
@@ -2440,13 +2441,32 @@ void ProjectVaultWidget::refreshOtpCode()
     maskSecret(false);
 }
 
-std::optional<QString> ProjectVaultWidget::readTextValue(const CatalogRecord& record,
-                                                         const QSharedPointer<CompositeKey>& key) const
+std::optional<QString> ProjectVaultWidget::readTextValue(CatalogRecord record, const QSharedPointer<CompositeKey>& key) const
 {
     if (record.payloadShared) {
         return readSharedPassword(m_payloadDirectory, m_store->sharedVault(), payloadForRecord(record).entryId, key);
     }
     return readPayloadPassword(m_payloadDirectory, payloadForRecord(record), key, record.payloadDigest);
+}
+
+bool ProjectVaultWidget::stillApproved(quint64 masks, const QUuid& id) const
+{
+    const auto index = selectedRecord();
+    return masks == m_maskCount && index >= 0 && m_records[index].id == id && m_store->isOpen();
+}
+
+void ProjectVaultWidget::reportInterrupted(const QUuid& id)
+{
+    const auto index = selectedRecord();
+    if (m_store->isOpen() && index >= 0 && m_records[index].id == id) {
+        m_inspector->setStatus(tr("The action was interrupted. Try again."));
+    }
+}
+
+void ProjectVaultWidget::reportSaveProblem(const QString& text)
+{
+    m_saveProblem = text;
+    m_inspector->setStatus(text);
 }
 
 void ProjectVaultWidget::revokeClipboard()
@@ -2510,10 +2530,18 @@ void ProjectVaultWidget::revealPayload()
     }
     const auto record = m_records[index];
     const auto key = approvePayload(record, SecretAction::Reveal, tr("Reveal credential"));
+    const auto masks = m_maskCount;
     if (!key) {
         return;
     }
-    auto value = readTextValue(m_records[index], key);
+    auto value = readTextValue(m_records[selectedRecord()], key);
+    if (!stillApproved(masks, record.id)) {
+        if (value) {
+            value->fill(QChar());
+        }
+        reportInterrupted(record.id);
+        return;
+    }
     if (!value) {
         m_inspector->setStatus(record.payloadShared
                               ? tr("Could not open the value from the shared vault, or the shared vault does not match the catalog.")
@@ -2559,13 +2587,12 @@ void ProjectVaultWidget::usePaymentField(const QString& field, SecretAction acti
     if (!paymentOpen(record.id)) {
         // approvePayload() masks first, which closes any payment item whose time is over.
         const auto key = approvePayload(record, action, tr("Open payment item"));
+        const auto masks = m_maskCount;
         if (!key) {
             return;
         }
         auto text = readTextValue(record, key);
-        // Reading the vault runs a nested event loop, in which the app can lock.
-        const auto current = selectedRecord();
-        const bool still = current >= 0 && m_records[current].id == record.id && m_store->isOpen();
+        const bool still = stillApproved(masks, record.id);
         auto data = std::make_unique<PaymentData>();
         const auto read = text && still ? readPayment(record.type, *text, *data) : PaymentRead::Damaged;
         const bool opened = text.has_value();
@@ -2573,6 +2600,7 @@ void ProjectVaultWidget::usePaymentField(const QString& field, SecretAction acti
             text->fill(QChar());
         }
         if (!still) {
+            reportInterrupted(record.id);
             return;
         }
         if (!opened || read != PaymentRead::Ok) {
@@ -2664,20 +2692,25 @@ ProjectVaultWidget::approvePayload(const CatalogRecord& record, SecretAction act
         return key;
     }
     QByteArray checksum;
-    if (!verifyPayload(m_payloadDirectory, payloadForRecord(record), key, &checksum)
-        || (!record.payloadDigest.isEmpty() && record.payloadDigest != checksum)) {
+    const auto masks = m_maskCount;
+    const bool verified = verifyPayload(m_payloadDirectory, payloadForRecord(record), key, &checksum);
+    if (!stillApproved(masks, record.id)) {
+        reportInterrupted(record.id);
+        return {};
+    }
+    if (!verified || (!record.payloadDigest.isEmpty() && record.payloadDigest != checksum)) {
         m_inspector->setStatus(tr("Could not unlock the credential file or verify its saved identity."));
         return {};
     }
     if (record.payloadDigest.isEmpty()) {
-        auto verified = record;
-        verified.payloadDigest = checksum;
+        auto checked = record;
+        checked.payloadDigest = checksum;
         QString error;
-        if (!m_store->saveRecord(verified, error)) {
+        if (!m_store->saveRecord(checked, error)) {
             m_inspector->setStatus(error);
             return {};
         }
-        m_records[current] = verified;
+        m_records[selectedRecord()] = checked;
     }
     return key;
 }
@@ -2705,11 +2738,13 @@ void ProjectVaultWidget::exportPayload()
         return;
     }
     std::optional<QByteArray> bytes;
+    // A copy: the app can lock during the read. The approval may have just recorded the digest.
+    const auto approved = m_records[selectedRecord()];
     if (record.payloadFile) {
         bytes = record.payloadShared
                     ? readSharedFile(m_payloadDirectory, m_store->sharedVault(), payloadForRecord(record).entryId, key)
-                    : readPayloadFile(m_payloadDirectory, payloadForRecord(record), key, m_records[index].payloadDigest);
-    } else if (auto text = readTextValue(m_records[index], key)) {
+                    : readPayloadFile(m_payloadDirectory, payloadForRecord(record), key, approved.payloadDigest);
+    } else if (auto text = readTextValue(approved, key)) {
         bytes = text->toUtf8();
         text->fill(QChar());
     }
@@ -2894,10 +2929,18 @@ void ProjectVaultWidget::copyPayload(bool asEnv)
         return;
     }
     const auto key = approvePayload(record, SecretAction::Copy, tr("Approve copying credential"));
+    const auto masks = m_maskCount;
     if (!key) {
         return;
     }
-    auto value = readTextValue(m_records[index], key);
+    auto value = readTextValue(m_records[selectedRecord()], key);
+    if (!stillApproved(masks, record.id)) {
+        if (value) {
+            value->fill(QChar());
+        }
+        reportInterrupted(record.id);
+        return;
+    }
     // For a website OTP seed, copy the current one-time code rather than the seed.
     const bool otp = record.type == TypeName::OtpSeed;
     QString code;
@@ -3089,6 +3132,7 @@ QString ProjectVaultWidget::storeValues(RecordDraft& draft)
         return {};
     }
     maskSecret();
+    m_saveProblem.clear();
     const auto record = m_records[index];
     const bool hasValue = !draft.value.isEmpty() || !draft.filePath.isEmpty();
     // A new value makes the last reuse check stale, whether or not the store below succeeds.
@@ -3132,6 +3176,9 @@ QString ProjectVaultWidget::storeValues(RecordDraft& draft)
     if (!codesSaved) {
         problems.append(tr("Saved without the recovery codes. Edit the account to add them."));
     }
+    if (!problems.isEmpty() && !m_saveProblem.isEmpty()) {
+        problems.prepend(m_saveProblem);
+    }
     return !problems.isEmpty()   ? problems.join(QLatin1Char(' '))
            : hasSeed && hasCodes ? tr("Account, 2FA seed and recovery codes saved.")
            : hasSeed             ? tr("Account and 2FA seed saved.")
@@ -3139,7 +3186,7 @@ QString ProjectVaultWidget::storeValues(RecordDraft& draft)
                                  : tr("Credential value saved.");
 }
 
-QSharedPointer<CompositeKey> ProjectVaultWidget::approveSharedWrite(const CatalogRecord& record, bool replacing)
+QSharedPointer<CompositeKey> ProjectVaultWidget::approveSharedWrite(CatalogRecord record, bool replacing)
 {
     const auto id = record.id.toString().toStdString();
     const auto request = m_access.begin(id, SecretAction::Edit);
@@ -3179,7 +3226,7 @@ QSharedPointer<CompositeKey> ProjectVaultWidget::approveSharedWrite(const Catalo
     }
     auto key = masterKey(text);
     if (!m_store->usesKey(*key)) {
-        m_inspector->setStatus(tr("Enter the catalog password. Standard credentials are stored with it."));
+        reportSaveProblem(tr("Enter the catalog password. Standard credentials are stored with it."));
         return {};
     }
     // Approve the second factor before the shared vault is decrypted.
@@ -3200,8 +3247,8 @@ bool ProjectVaultWidget::writeSharedValue(CatalogRecord& record, QString& value,
     const bool importFile = !filePath.isEmpty();
     const bool replacing = record.hasPayload;
     if (replacing && record.payloadFile != importFile) {
-        m_inspector->setStatus(record.payloadFile ? tr("This item holds a file. Import a file to replace it.")
-                                                  : tr("This item holds a text value. Enter a value to replace it."));
+        reportSaveProblem(record.payloadFile ? tr("This item holds a file. Import a file to replace it.")
+                                             : tr("This item holds a text value. Enter a value to replace it."));
         return false;
     }
     const auto entryId = payloadForRecord(record).entryId;
@@ -3211,7 +3258,7 @@ bool ProjectVaultWidget::writeSharedValue(CatalogRecord& record, QString& value,
         QFile input(filePath);
         if (!QFileInfo(filePath).isFile() || !input.open(QIODevice::ReadOnly)
             || input.size() <= 0 || input.size() > MaxCredentialFile) {
-            m_inspector->setStatus(tr("Choose a readable credential file between 1 byte and 16 MiB."));
+            reportSaveProblem(tr("Choose a readable credential file between 1 byte and 16 MiB."));
             return false;
         }
         auto bytes = input.read(MaxCredentialFile + 1);
@@ -3221,14 +3268,14 @@ bool ProjectVaultWidget::writeSharedValue(CatalogRecord& record, QString& value,
         bytes.fill(0);
     } else {
         if (!valueFitsLimit(value)) {
-            m_inspector->setStatus(tr("Keep the value under 16 MiB."));
+            reportSaveProblem(tr("Keep the value under 16 MiB."));
             return false;
         }
         staged = stageSharedPassword(m_payloadDirectory, m_store->sharedVault(), entryId, key, value, replacing);
         value.fill(QChar());
     }
     if (!staged) {
-        m_inspector->setStatus(tr("Could not save to the shared vault. The previous version was retained."));
+        reportSaveProblem(tr("Could not save to the shared vault. The previous version was retained."));
         return false;
     }
     auto saved = record;
@@ -3240,7 +3287,7 @@ bool ProjectVaultWidget::writeSharedValue(CatalogRecord& record, QString& value,
     QString saveError;
     // Catalog second: it publishes the staged shared generation, or discards it on failure.
     if (!m_store->saveRecord(saved, saveError, &*staged)) {
-        m_inspector->setStatus(tr("%1 The previous version was retained; retry the action.").arg(saveError));
+        reportSaveProblem(tr("%1 The previous version was retained; retry the action.").arg(saveError));
         return false;
     }
     record = saved;
@@ -3261,7 +3308,7 @@ bool ProjectVaultWidget::storeLinkedSecret(const CatalogRecord& account, LinkKin
     if (linked != m_records.cend()) {
         record = *linked;
         if (seedValueLocked(record)) {
-            m_inspector->setStatus(tr("The linked 2FA seed uses its own password. Edit it from its own item."));
+            reportSaveProblem(tr("The linked 2FA seed uses its own password. Edit it from its own item."));
             return false;
         }
     } else {
@@ -3277,7 +3324,7 @@ bool ProjectVaultWidget::storeLinkedSecret(const CatalogRecord& account, LinkKin
         QString error;
         // Metadata first: the shared entry is keyed by the record's id.
         if (!m_store->saveRecord(record, error)) {
-            m_inspector->setStatus(error);
+            reportSaveProblem(error);
             return false;
         }
         m_records = m_store->records();
@@ -3301,47 +3348,60 @@ struct ProjectVaultWidget::PaymentWrite
 {
     const CatalogRecord& record;
     const PaymentChange& change;
-    // Why the stored fields could not be changed.
-    QString problem;
+    // Something masked while the stored fields were read, so nothing was written.
+    bool interrupted = false;
+    // An earlier save was linked instead, without `record` and `change`.
+    bool recovered = false;
 };
 
-QString ProjectVaultWidget::storePayment(const CatalogRecord& record, const PaymentChange& change)
+QString ProjectVaultWidget::storePayment(CatalogRecord record, const PaymentChange& change)
 {
     maskSecret();
     clearReuse();
+    m_saveProblem.clear();
     const bool shared = record.hasPayload ? record.payloadShared : record.protection != tr("Independent vault");
-    PaymentWrite payment{record, change, {}};
+    PaymentWrite payment{record, change};
     bool saved = false;
     if (!shared) {
         QString none;
         saved = storeIndependentValue(none, {}, {}, &payment);
     } else if (const auto key = approveSharedWrite(record, record.hasPayload)) {
+        const auto masks = m_maskCount;
         auto next = record;
-        std::optional<QString> stored = QString();
-        if (record.hasPayload) {
-            stored = readTextValue(record, key);
-        }
-        // Reading the vault runs a nested event loop, in which the app can lock.
-        const auto current = selectedRecord();
-        if (!stored || current < 0 || m_records[current].id != record.id || !m_store->isOpen()) {
-            payment.problem = tr("Could not read the stored payment details.");
-        } else {
-            const ScopedWipe wipeStored(*stored);
+        auto stored = record.hasPayload ? readTextValue(record, key) : std::optional<QString>(QString());
+        QString none;
+        const ScopedWipe wipeStored(stored ? *stored : none);
+        payment.interrupted = !stillApproved(masks, record.id);
+        if (!stored && !payment.interrupted) {
+            reportSaveProblem(tr("Could not read the stored payment details."));
+        } else if (!payment.interrupted) {
             QString value;
             const ScopedWipe wipeValue(value);
-            saved = mergePayment(next, *stored, change, value, payment.problem) && writeSharedValue(next, value, {}, key);
+            saved = mergePayment(next, *stored, change, value, m_saveProblem) && writeSharedValue(next, value, {}, key);
         }
+    }
+    if (payment.interrupted) {
+        // The typed changes are gone, and the item page may be out of sight: never drop them without a word.
+        QMessageBox box(QMessageBox::Warning, tr("Payment details not saved"),
+                        tr("Vaultwerk was locked or left, or something else was opened in it, while the payment details "
+                           "were being saved. What you typed was not saved. Edit the item to enter it again."),
+                        QMessageBox::Ok, this);
+        box.setObjectName(QStringLiteral("paymentInterrupted"));
+        box.setTextFormat(Qt::PlainText);
+        box.exec();
+        m_saveProblem = tr("The save was interrupted.");
     }
     refreshSidebar();
     refreshList();
     m_list->selectRecord(record.id);
     showSelected();
     if (saved) {
-        return tr("Payment details saved.");
+        return payment.recovered ? tr("An earlier save was recovered. Edit again to apply your changes.")
+                                 : tr("Payment details saved.");
     }
     const auto kept = record.hasPayload ? tr("Nothing was changed; the previous details are kept.")
                                         : tr("Saved without its payment details. Edit the item to add them.");
-    return payment.problem.isEmpty() ? kept : payment.problem + QLatin1Char(' ') + kept;
+    return m_saveProblem.isEmpty() ? kept : m_saveProblem + QLatin1Char(' ') + kept;
 }
 
 bool ProjectVaultWidget::storeIndependentValue(QString& value, const QString& filePath, const QString& originalName,
@@ -3360,13 +3420,18 @@ bool ProjectVaultWidget::storeIndependentValue(QString& value, const QString& fi
                                : previousReference;
     const QFileInfo file(payloadPath(m_payloadDirectory, reference));
     const bool recover = file.exists();
+    if (payment && recover) {
+        // The new metadata describes the typed fields, which recovering does not save.
+        record = m_records[index];
+        payment->recovered = true;
+    }
     if (record.hasPayload && !QFileInfo(payloadPath(m_payloadDirectory, previousReference)).isFile()) {
-        m_inspector->setStatus(tr("The credential file is missing. Restore its KDBX file before replacing the value."));
+        reportSaveProblem(tr("The credential file is missing. Restore its KDBX file before replacing the value."));
         return false;
     }
     if (record.hasPayload && !recover && record.payloadFile != importFile) {
-        m_inspector->setStatus(record.payloadFile ? tr("This item holds a file. Import a file to replace it.")
-                                                  : tr("This item holds a text value. Enter a value to replace it."));
+        reportSaveProblem(record.payloadFile ? tr("This item holds a file. Import a file to replace it.")
+                                             : tr("This item holds a text value. Enter a value to replace it."));
         return false;
     }
     const auto id = record.id.toString().toStdString();
@@ -3448,21 +3513,19 @@ bool ProjectVaultWidget::storeIndependentValue(QString& value, const QString& fi
     const bool isCatalogPassword = m_store->usesKey(*m_store->keyFor(text));
     const auto key = payloadKey(text);
     if (!record.hasPayload && !recover && isCatalogPassword) {
-        m_inspector->setStatus(tr("Use a credential password different from the catalog password."));
+        reportSaveProblem(tr("Use a credential password different from the catalog password."));
         return false;
     }
     // Approve the second factor before the current credential KDBX is decrypted.
     if (!approveAuthenticator(record, SecretAction::Edit)) {
         return false;
     }
+    const auto masks = m_maskCount;
     if (record.hasPayload) {
         QByteArray checksum;
         if (!verifyPayload(m_payloadDirectory, previousReference, key, &checksum)
             || (!record.payloadDigest.isEmpty() && record.payloadDigest != checksum)) {
-            m_inspector->setStatus(tr("Could not unlock or verify the current credential file."));
-            if (payment) {
-                payment->problem = tr("Could not unlock or verify the current credential file.");
-            }
+            reportSaveProblem(tr("Could not unlock or verify the current credential file."));
             return false;
         }
     }
@@ -3474,13 +3537,18 @@ bool ProjectVaultWidget::storeIndependentValue(QString& value, const QString& fi
         } else if (record.hasPayload) {
             stored = readTextValue(record, key);
         }
-        if (!stored) {
-            payment->problem = tr("Could not read the stored payment details. Check the item's own password.");
+        QString nothing;
+        const ScopedWipe wipeStored(stored ? *stored : nothing);
+        payment->interrupted = !stillApproved(masks, record.id);
+        if (payment->interrupted) {
             return false;
         }
-        const ScopedWipe wipeStored(*stored);
+        if (!stored) {
+            reportSaveProblem(tr("Could not read the stored payment details. Check the item's own password."));
+            return false;
+        }
         const PaymentChange none;
-        if (!mergePayment(record, *stored, recover ? none : payment->change, value, payment->problem)) {
+        if (!mergePayment(record, *stored, recover ? none : payment->change, value, m_saveProblem)) {
             return false;
         }
     }
@@ -3494,7 +3562,7 @@ bool ProjectVaultWidget::storeIndependentValue(QString& value, const QString& fi
         QFile input(filePath);
         if (!QFileInfo(filePath).isFile() || !input.open(QIODevice::ReadOnly)
             || input.size() <= 0 || input.size() > MaxCredentialFile) {
-            m_inspector->setStatus(tr("Choose a readable credential file between 1 byte and 16 MiB."));
+            reportSaveProblem(tr("Choose a readable credential file between 1 byte and 16 MiB."));
             return false;
         }
         auto bytes = input.read(MaxCredentialFile + 1);
@@ -3504,14 +3572,14 @@ bool ProjectVaultWidget::storeIndependentValue(QString& value, const QString& fi
         record.payloadFile = true;
     } else {
         if (!valueFitsLimit(value)) {
-            m_inspector->setStatus(tr("Keep the value under 16 MiB."));
+            reportSaveProblem(tr("Keep the value under 16 MiB."));
             return false;
         }
         saved = writePayloadPassword(m_payloadDirectory, reference, key, value, false);
         value.fill(QChar());
     }
     if (!saved || !verifyPayload(m_payloadDirectory, reference, key, &record.payloadDigest)) {
-        m_inspector->setStatus(tr("Could not save or open the credential file. Check its password and try again."));
+        reportSaveProblem(tr("Could not save or open the credential file. Check its password and try again."));
         return false;
     }
     const bool replacing = record.hasPayload;
@@ -3523,7 +3591,7 @@ bool ProjectVaultWidget::storeIndependentValue(QString& value, const QString& fi
     markRotated(record, QDate::currentDate());
     QString saveError;
     if (!m_store->saveRecord(record, saveError)) {
-        m_inspector->setStatus(tr("%1 Retry the action to finish linking the staged credential.").arg(saveError));
+        reportSaveProblem(tr("%1 Retry the action to finish linking the staged credential.").arg(saveError));
         return false;
     }
     m_records = m_store->records();

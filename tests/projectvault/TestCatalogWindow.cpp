@@ -2551,7 +2551,8 @@ void testLinkedItems()
     const auto before = Access::records(window).size();
     createCodes(QStringLiteral("not the password"));
     if (Access::records(window).size() != before
-        || !labelWithText(window, QStringLiteral("Saved without the recovery codes. Edit the account to add them."))) {
+        || !labelWithText(window, QStringLiteral("Enter the catalog password. Standard credentials are stored with it. "
+                                                 "Saved without the recovery codes. Edit the account to add them."))) {
         qFatal("A refused save left recovery codes behind or was not reported");
     }
     createCodes(password);
@@ -4249,7 +4250,8 @@ int main(int argc, char** argv)
         button(reopened, QStringLiteral("Edit"))->click();
         if (QApplication::activeModalWidget() || seedsOf(account.id).size() != 1
             || Access::sharedValue(reopened, seed.first(), password) != QStringLiteral("JBSWY3DPEHPK3PXP")
-            || !labelWithText(reopened, QStringLiteral("Saved without the 2FA seed. Edit the account to add it."))) {
+            || !labelWithText(reopened, QStringLiteral("Enter the catalog password. Standard credentials are stored with it. "
+                                                       "Saved without the 2FA seed. Edit the account to add it."))) {
             qFatal("A refused seed store changed the seed or left a prompt open");
         }
         // Deleting the account deletes its seed too, in the same shared-vault generation.
