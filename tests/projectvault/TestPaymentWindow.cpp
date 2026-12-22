@@ -44,6 +44,10 @@ public:
         widget.m_hello = std::move(fake);
         return raw;
     }
+    static void setPublisher(ProjectVaultWidget& widget, std::function<bool(const QString&)> publisher)
+    {
+        widget.m_publishOverride = std::move(publisher);
+    }
     static CatalogStore& store(ProjectVaultWidget& widget)
     {
         return *widget.m_store;
@@ -568,6 +572,132 @@ void testOwnPassword()
             "its own password changes it");
 }
 
+// The label of a field on the item page.
+QLabel* fieldLabel(QWidget& window, const QString& id)
+{
+    for (auto* candidate : window.findChildren<QLabel*>(QStringLiteral("fieldValueMono"))) {
+        if (candidate->isVisible() && candidate->property("field").toString() == id) {
+            return candidate;
+        }
+    }
+    qFatal("Field row missing: %s", qPrintable(id));
+    return nullptr;
+}
+
+// What the item page shows for a field, without the invisible break points.
+QString fieldText(QWidget& window, const QString& id)
+{
+    return fieldLabel(window, id)->text().remove(QChar(0x200B));
+}
+
+QString fieldName(const QString& type, const QString& id)
+{
+    for (const auto& entry : ProjectVault::paymentFields(type)) {
+        if (entry.id == id) {
+            return QString::fromLatin1(entry.label);
+        }
+    }
+    return {};
+}
+
+// Clicks Reveal, Hide or Copy of a field; a password answers the prompt it raises, and without one none may appear.
+bool clickField(ProjectVaultWidget& window, const QString& action, const QString& password = {})
+{
+    bool prompted = false;
+    QTimer watch;
+    QObject::connect(&watch, &QTimer::timeout, [&prompted, &password, &watch] {
+        auto* prompt = qobject_cast<QInputDialog*>(QApplication::activeModalWidget());
+        if (prompt && prompt->isVisible()) {
+            prompted = true;
+            watch.stop();
+            if (password.isEmpty()) {
+                prompt->reject();
+            } else {
+                prompt->setTextValue(password);
+                prompt->accept();
+            }
+        }
+    });
+    watch.start(5);
+    // Copy is hidden on the offscreen platform, where only the test's publisher can copy.
+    for (auto* candidate : window.findChildren<QPushButton*>(QStringLiteral("iconButton"))) {
+        if (candidate->accessibleName() == action && candidate->parentWidget()->isVisible()) {
+            candidate->click();
+            QApplication::processEvents();
+            return prompted;
+        }
+    }
+    qFatal("Field action missing: %s", qPrintable(action));
+    return false;
+}
+
+const auto Masked = QString(8, QChar(0x2022));
+
+// The item page: what is public, and every field of every type revealed and copied.
+void testItemPage()
+{
+    QTemporaryDir directory;
+    ProjectVaultWidget window(directory.filePath(QStringLiteral("catalog.kdbx")));
+    QStringList published;
+    Access::setPublisher(window, [&published](const QString& text) {
+        published.append(text);
+        return true;
+    });
+    createVault(window);
+    for (const auto& item : allItems()) {
+        addItem(window, item);
+        select(window, item.name);
+        require(showsText(window, item.service) && showsText(window, item.type), "the page names the type and the bank");
+        require(!findButton(window, QStringLiteral("Copy")) && !findButton(window, QStringLiteral("Copy as .env"))
+                    && !findButton(window, QStringLiteral("Export file")) && !findButton(window, QStringLiteral("Reveal")),
+                "a payment item has no single value");
+        for (const auto& entry : ProjectVault::paymentFields(item.type)) {
+            require(fieldText(window, entry.id) == Masked, "a field starts hidden");
+        }
+        for (const auto& entry : ProjectVault::paymentFields(item.type)) {
+            const auto name = fieldName(item.type, entry.id);
+            const auto stored = ProjectVault::cleanPaymentValue(entry.format, item.fields.value(entry.id));
+            // Selecting the item again ends any earlier approval.
+            select(window, card().name);
+            select(window, item.name);
+            require(clickField(window, QStringLiteral("Reveal %1").arg(name), Password), "revealing asks for the password");
+            require(fieldText(window, entry.id) == ProjectVault::groupPaymentValue(entry.format, stored), "the field is shown");
+            clickField(window, QStringLiteral("Hide %1").arg(name));
+            require(fieldText(window, entry.id) == Masked, "the field is hidden again");
+            select(window, card().name);
+            select(window, item.name);
+            published.clear();
+            require(clickField(window, QStringLiteral("Copy %1").arg(name), Password) && published == QStringList{stored},
+                    "copy gives the plain value");
+            require(fieldText(window, entry.id) == Masked, "copying does not show the field");
+        }
+    }
+    select(window, card().name);
+    require(showsText(window, QStringLiteral("1111")) && showsText(window, QStringLiteral("09/2027")),
+            "the last four and the expiry need no password");
+    require(clickField(window, QStringLiteral("Reveal Card number"), QStringLiteral("dummy wrong password"))
+                && fieldText(window, QStringLiteral("number")) == Masked,
+            "a wrong password reveals nothing");
+    published.clear();
+    clickField(window, QStringLiteral("Copy Card number"));
+    require(published.isEmpty(), "a cancelled prompt copies nothing");
+
+    // A value from a newer version, or a damaged one, is explained without being shown.
+    for (const auto& text : {QStringLiteral("{\"version\":2,\"fields\":{\"number\":\"4111111111111111\"}}"),
+                             QStringLiteral("dummy damaged value")}) {
+        Access::overwrite(window, Access::record(window, card().name), text, Password);
+        select(window, QStringLiteral("Test account"));
+        select(window, card().name);
+        clickField(window, QStringLiteral("Reveal Card number"), Password);
+        require(fieldText(window, QStringLiteral("number")) == Masked && !showsText(window, QStringLiteral("4111"))
+                    && !showsText(window, QStringLiteral("dummy damaged value"))
+                    && showsText(window, text.startsWith(QLatin1Char('{'))
+                                             ? ProjectVault::paymentReadError(ProjectVault::PaymentRead::Newer)
+                                             : ProjectVault::paymentReadError(ProjectVault::PaymentRead::Damaged)),
+                "an unreadable value is explained");
+    }
+}
+
 // Password change, Windows Hello on and off, backup and restore keep every payment item.
 void testVaultChanges()
 {
@@ -633,6 +763,7 @@ int main(int argc, char** argv)
     testPaymentForm();
     testPaymentStorage();
     testOwnPassword();
+    testItemPage();
     testVaultChanges();
     return 0;
 }

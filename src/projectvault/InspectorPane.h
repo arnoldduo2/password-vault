@@ -7,6 +7,7 @@
 
 #include "AuditEngine.h"
 #include "CatalogStore.h"
+#include "PaymentData.h"
 #include "VaultIcons.h"
 
 #include <QVector>
@@ -57,6 +58,11 @@ public:
     void showEmpty();
     // Shows a revealed value until mask(). The label then holds the only reference to it.
     void setRevealed(const QString& value);
+    // Shows one field of the payment item, in groups where that helps reading, until it is hidden or mask() runs.
+    void showPaymentField(const QString& field, const QString& value);
+    void hidePaymentField(const QString& field);
+    void hidePaymentFields();
+    bool paymentFieldShown(const QString& field) const;
     // Shows the current one-time code line (overwrites the previous text).
     void setOtpText(const QString& text);
     // Overwrites the revealed value and the one-time code, and resets the Reveal button.
@@ -70,6 +76,9 @@ signals:
     void revealRequested();
     void copyRequested();
     void copyEnvRequested();
+    // `field` is the id of one field of the payment item shown.
+    void paymentRevealRequested(const QString& field);
+    void paymentCopyRequested(const QString& field);
     void editRequested();
     void removeRequested();
     void exportFileRequested();
@@ -85,6 +94,21 @@ signals:
     void tabChanged();
 
 private:
+    // One encrypted field of a payment type.
+    struct PaymentRow
+    {
+        QString type;
+        PaymentField field;
+        QFrame* row = nullptr;
+        QLabel* value = nullptr;
+        QPushButton* reveal = nullptr;
+        QPushButton* copy = nullptr;
+        bool shown = false;
+    };
+    void addPaymentRows(QVBoxLayout* card);
+    PaymentRow* paymentRow(const QString& field);
+    void hidePaymentRow(PaymentRow& row);
+    void showPaymentSummary(const CatalogRecord& record);
     QFrame* addRow(QVBoxLayout* card, const QString& caption, QLabel** captionOut = nullptr);
     void updateRowDividers();
     void refreshIcons();
@@ -135,6 +159,21 @@ private:
     QPushButton* m_link = nullptr;
     QFrame* m_otpRow = nullptr;
     QLabel* m_otpCode = nullptr;
+    // Payment items: what the catalog knows about them, then one row per encrypted field.
+    QFrame* m_paymentTypeRow = nullptr;
+    QLabel* m_paymentType = nullptr;
+    QFrame* m_providerRow = nullptr;
+    QLabel* m_providerCaption = nullptr;
+    QLabel* m_provider = nullptr;
+    QFrame* m_lastFourRow = nullptr;
+    QLabel* m_lastFour = nullptr;
+    QFrame* m_expiresRow = nullptr;
+    QLabel* m_expires = nullptr;
+    QFrame* m_networkRow = nullptr;
+    QLabel* m_network = nullptr;
+    QVector<PaymentRow> m_paymentRows;
+    // The payment type shown, or empty.
+    QString m_payment;
     // Spec cards (SSH keys and certificates).
     QWidget* m_specGrid = nullptr;
     QLabel* m_specAlgorithm = nullptr;
@@ -145,6 +184,8 @@ private:
     QWidget* m_linksHost = nullptr;
     QVBoxLayout* m_linksLayout = nullptr;
     // Metadata cards.
+    QFrame* m_tagsCard = nullptr;
+    QFrame* m_policyCard = nullptr;
     QGridLayout* m_chipGrid = nullptr;
     QWidget* m_chipHost = nullptr;
     QLabel* m_policy = nullptr;

@@ -291,7 +291,16 @@ QVector<CatalogRecord> ProjectVaultWidget::sampleRecords() const
         make(tr("Website .env"), m_projects[0], QStringLiteral("Vercel"), m_environments[0], TypeName::EnvFile,
              {}, tr("Standard"), {}, {}, {}, {}, {}),
         make(tr("GitHub recovery codes"), m_projects[2], QStringLiteral("GitHub"), {}, TypeName::RecoveryCodes,
+             {}, tr("Standard"), {}, {}, {}, {}, {}),
+        make(tr("Everyday card"), {}, tr("Example Bank"), {}, TypeName::PaymentCard,
+             {}, tr("Standard"), {}, {}, {}, tr("A sample card. No number is stored."), {}),
+        make(tr("Savings wallet"), {}, tr("Example Wallet"), {}, TypeName::CryptoWallet,
              {}, tr("Standard"), {}, {}, {}, {}, {})};
+    records[9].projects.clear();
+    records[9].lastFour = QStringLiteral("1111");
+    records[9].expires = QDate::currentDate().addYears(2).toString(QStringLiteral("yyyy-MM"));
+    records[10].projects.clear();
+    records[10].network = QStringLiteral("Bitcoin");
     // ISO dates and rotation in days, as real records: Claude API key is due in 60 days, the deploy key is 4 days overdue.
     records[0].rotationDays = 90;
     records[3].rotationDays = 90;
@@ -2204,6 +2213,20 @@ QWidget* ProjectVaultWidget::createWorkspace()
             copyPayload(true);
         }
     });
+    connect(m_inspector, &InspectorPane::paymentRevealRequested, this, [this](const QString& field) {
+        if (m_sample) {
+            requestSampleAction(true, field);
+        } else {
+            usePaymentField(field, SecretAction::Reveal);
+        }
+    });
+    connect(m_inspector, &InspectorPane::paymentCopyRequested, this, [this](const QString& field) {
+        if (m_sample) {
+            requestSampleAction(false, field);
+        } else {
+            usePaymentField(field, SecretAction::Copy);
+        }
+    });
     connect(m_inspector, &InspectorPane::exportFileRequested, this, &ProjectVaultWidget::exportPayload);
     connect(m_inspector, &InspectorPane::editRequested, this, [this] { editMetadata(false); });
     connect(m_inspector, &InspectorPane::removeRequested, this, &ProjectVaultWidget::deleteCredential);
@@ -2376,7 +2399,9 @@ void ProjectVaultWidget::maskSecret(bool clearClipboard)
     const auto* record = index >= 0 && index < m_records.size() ? &m_records[index] : nullptr;
     m_inspector->setStatus(m_sample                    ? tr("Reveal and copy each require sample approval.")
                            : !record                   ? tr("Store a value or import a credential file.")
-                           : record->payloadShared     ? tr("Each reveal, copy, or change asks for the catalog password.")
+                           : isPayment(*record) && !record->hasPayload
+                               ? tr("No payment details are stored yet. Choose Edit to add them.")
+                           : record->payloadShared    ? tr("Each reveal, copy, or change asks for the catalog password.")
                            : record->hasPayload        ? tr("Each reveal, copy, or change asks for this credential's own password.")
                            : record->protection == tr("Independent vault")
                                ? tr("Store a value or import a file. It gets its own password (Independent vault).")
@@ -2496,6 +2521,59 @@ void ProjectVaultWidget::revealPayload()
     m_inspector->setStatus(!otp                    ? tr("Value visible for 15 seconds.")
                       : m_otpCodes.isEmpty() ? tr("Seed visible for 15 seconds. It is not a usable TOTP seed, so no code is shown.")
                                              : tr("Current code and seed visible for 15 seconds."));
+    m_expiry->start(15000);
+    m_inspector->startCountdown(15000);
+}
+
+void ProjectVaultWidget::usePaymentField(const QString& field, SecretAction action)
+{
+    const bool copy = action == SecretAction::Copy;
+    if (!copy && m_inspector->paymentFieldShown(field)) {
+        maskSecret(false);
+        return;
+    }
+    const auto index = selectedRecord();
+    if (index < 0 || !m_store->isOpen() || !m_records[index].hasPayload || !isPayment(m_records[index])
+        || (copy && !m_publishOverride && QApplication::platformName() != QStringLiteral("windows"))) {
+        return;
+    }
+    const auto record = m_records[index];
+    const auto key = approvePayload(record, action, copy ? tr("Approve copying") : tr("Reveal payment details"));
+    if (!key) {
+        return;
+    }
+    auto text = readTextValue(record, key);
+    // Reading the vault runs a nested event loop, in which the app can lock.
+    const auto current = selectedRecord();
+    const bool still = current >= 0 && m_records[current].id == record.id && m_store->isOpen();
+    PaymentData data;
+    const auto read = text && still ? readPayment(record.type, *text, data) : PaymentRead::Damaged;
+    const bool opened = text.has_value();
+    if (text) {
+        text->fill(QChar());
+    }
+    if (!still) {
+        return;
+    }
+    if (!opened || read != PaymentRead::Ok) {
+        m_inspector->setStatus(opened ? paymentReadError(read) : tr("Could not open the stored payment details."));
+        return;
+    }
+    const auto value = data.values.constFind(field);
+    if (value == data.values.constEnd()) {
+        m_inspector->setStatus(tr("This field is empty."));
+        return;
+    }
+    if (copy) {
+        const bool copied = copyProtected(*value);
+        if (copied) {
+            m_inspector->startCountdown(20000);
+        }
+        m_inspector->setStatus(copied ? tr("Copied for 20 seconds.") : tr("Could not copy the field."));
+        return;
+    }
+    m_inspector->showPaymentField(field, *value);
+    m_inspector->setStatus(tr("Value visible for 15 seconds."));
     m_expiry->start(15000);
     m_inspector->startCountdown(15000);
 }
@@ -3427,12 +3505,12 @@ bool ProjectVaultWidget::storeIndependentValue(QString& value, const QString& fi
     return true;
 }
 
-void ProjectVaultWidget::requestSampleAction(bool reveal)
+void ProjectVaultWidget::requestSampleAction(bool reveal, const QString& field)
 {
     if (!m_sample) {
         return;
     }
-    if (reveal && m_revealed) {
+    if (reveal && (field.isEmpty() ? m_revealed : m_inspector->paymentFieldShown(field))) {
         maskSecret();
         return;
     }
@@ -3453,8 +3531,13 @@ void ProjectVaultWidget::requestSampleAction(bool reveal)
         return;
     }
     if (reveal) {
-        m_revealed = true;
-        m_inspector->setRevealed(tr("sample-value-%1").arg(index + 1));
+        const auto value = tr("sample-value-%1").arg(index + 1);
+        if (field.isEmpty()) {
+            m_revealed = true;
+            m_inspector->setRevealed(value);
+        } else {
+            m_inspector->showPaymentField(field, value);
+        }
         m_inspector->setStatus(tr("Sample value visible for 15 seconds."));
         m_expiry->start(15000);
         m_inspector->startCountdown(15000);

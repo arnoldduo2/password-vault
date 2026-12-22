@@ -117,7 +117,10 @@ private:
     void showSelected();
     void maskSecret(bool clearClipboard = true);
     void revokeClipboard();
-    void requestSampleAction(bool reveal);
+    // `field` is the field's id for a payment item, else empty.
+    void requestSampleAction(bool reveal, const QString& field = {});
+    // Reveals (or hides) or copies one field of the selected payment item.
+    void usePaymentField(const QString& field, SecretAction action);
     void revealPayload();
     void copyPayload(bool asEnv = false);
     void copyGenerated(const QString& value);

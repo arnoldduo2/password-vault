@@ -26,6 +26,8 @@
 #include <QVariantAnimation>
 #include <QVBoxLayout>
 
+#include <algorithm>
+
 namespace ProjectVault
 {
 namespace
@@ -55,6 +57,25 @@ void wipeText(QLabel* widget, const QString& replacement = {})
     auto shown = widget->text();
     widget->setText(replacement);
     shown.fill(QChar());
+}
+
+// Lets a label wrap a long value without spaces, such as a private key, at any eighth character. Always a new string,
+// so that wiping it never touches or duplicates the caller's.
+QString breakable(const QString& value)
+{
+    QString text;
+    text.reserve(value.size() + value.size() / 8 + 1);
+    int run = 0;
+    for (const auto c : value) {
+        if (c.isSpace()) {
+            run = 0;
+        } else if (++run > 8) {
+            text.append(QChar(0x200B));
+            run = 1;
+        }
+        text.append(c);
+    }
+    return text;
 }
 
 void repolish(QWidget* widget)
@@ -315,6 +336,7 @@ InspectorPane::InspectorPane(QWidget* parent)
     m_otpCode = label({}, QStringLiteral("mono"));
     m_otpCode->setAccessibleName(tr("Current one-time code"));
     m_otpRow->layout()->addWidget(m_otpCode);
+    addPaymentRows(fieldsLayout);
     fields->addWidget(m_fieldsCard);
 
     m_linksCard = card(QStringLiteral("metaCard"));
@@ -354,6 +376,8 @@ InspectorPane::InspectorPane(QWidget* parent)
     m_policy = label({}, QStringLiteral("policyValue"));
     policyLayout->addWidget(m_policy);
     policyLayout->addStretch(1);
+    m_tagsCard = tagsCard;
+    m_policyCard = policyCard;
     metaGrid->addWidget(tagsCard, 1);
     metaGrid->addWidget(policyCard, 1);
     fields->addLayout(metaGrid);
@@ -442,6 +466,134 @@ QFrame* InspectorPane::addRow(QVBoxLayout* cardLayout, const QString& caption, Q
     return row;
 }
 
+void InspectorPane::addPaymentRows(QVBoxLayout* cardLayout)
+{
+    const auto addSummary = [this, cardLayout](const QString& caption, QLabel*& value, QLabel** captionOut = nullptr) {
+        auto* row = addRow(cardLayout, caption, captionOut);
+        value = label({}, QStringLiteral("fieldValue"));
+        row->layout()->addWidget(value);
+        row->hide();
+        return row;
+    };
+    m_paymentTypeRow = addSummary(tr("Type"), m_paymentType);
+    m_providerRow = addSummary(tr("Provider"), m_provider, &m_providerCaption);
+    m_lastFourRow = addSummary(tr("Number ends in"), m_lastFour);
+    m_expiresRow = addSummary(tr("Expires"), m_expires);
+    m_networkRow = addSummary(tr("Network"), m_network);
+    for (const auto& type : itemTypes()) {
+        for (const auto& field : paymentFields(type.name)) {
+            const auto name = QObject::tr(field.label);
+            PaymentRow entry;
+            entry.type = type.name;
+            entry.field = field;
+            QLabel* caption = nullptr;
+            entry.row = addRow(cardLayout, name, &caption);
+            auto* rowLayout = static_cast<QVBoxLayout*>(entry.row->layout());
+            rowLayout->removeWidget(caption);
+            auto* content = new QHBoxLayout();
+            content->setSpacing(8);
+            auto* texts = new QVBoxLayout();
+            texts->setSpacing(4);
+            entry.value = label(QString(8, QChar(0x2022)), QStringLiteral("fieldValueMono"));
+            entry.value->setProperty("field", field.id);
+            texts->addWidget(caption);
+            texts->addWidget(entry.value);
+            entry.reveal = iconButton(tr("Reveal %1").arg(name));
+            entry.copy = iconButton(tr("Copy %1").arg(name));
+            content->addLayout(texts, 1);
+            content->addWidget(entry.reveal, 0, Qt::AlignVCenter);
+            content->addWidget(entry.copy, 0, Qt::AlignVCenter);
+            rowLayout->addLayout(content);
+            entry.row->hide();
+            connect(entry.reveal, &QPushButton::clicked, this, [this, id = field.id] { emit paymentRevealRequested(id); });
+            connect(entry.copy, &QPushButton::clicked, this, [this, id = field.id] { emit paymentCopyRequested(id); });
+            m_paymentRows.append(entry);
+        }
+    }
+}
+
+InspectorPane::PaymentRow* InspectorPane::paymentRow(const QString& field)
+{
+    for (auto& row : m_paymentRows) {
+        if (row.type == m_payment && row.field.id == field) {
+            return &row;
+        }
+    }
+    return nullptr;
+}
+
+void InspectorPane::hidePaymentRow(PaymentRow& row)
+{
+    wipeText(row.value, QString(8, QChar(0x2022)));
+    row.shown = false;
+    const auto text = tr("Reveal %1").arg(QObject::tr(row.field.label));
+    row.reveal->setAccessibleName(text);
+    row.reveal->setToolTip(text);
+    row.reveal->setIcon(renderNavIcon(NavIcon::Eye, iconColor(IconTone::Muted, m_dark), 18));
+}
+
+void InspectorPane::hidePaymentField(const QString& field)
+{
+    if (auto* row = paymentRow(field)) {
+        hidePaymentRow(*row);
+    }
+}
+
+void InspectorPane::hidePaymentFields()
+{
+    for (auto& row : m_paymentRows) {
+        if (row.shown) {
+            hidePaymentRow(row);
+        }
+    }
+}
+
+bool InspectorPane::paymentFieldShown(const QString& field) const
+{
+    return std::any_of(m_paymentRows.cbegin(), m_paymentRows.cend(), [this, &field](const PaymentRow& row) {
+        return row.shown && row.type == m_payment && row.field.id == field;
+    });
+}
+
+void InspectorPane::showPaymentField(const QString& field, const QString& value)
+{
+    auto* row = paymentRow(field);
+    if (!row) {
+        return;
+    }
+    // The label gets its own copy, which hidePaymentRow() overwrites. As with any revealed value, Qt's text layout
+    // makes transient copies while painting that are freed unwiped.
+    auto grouped = groupPaymentValue(row->field.format, value);
+    auto shown = breakable(grouped);
+    grouped.fill(QChar());
+    wipeText(row->value, shown);
+    shown = QString();
+    row->shown = true;
+    const auto text = tr("Hide %1").arg(QObject::tr(row->field.label));
+    row->reveal->setAccessibleName(text);
+    row->reveal->setToolTip(text);
+    row->reveal->setIcon(renderNavIcon(NavIcon::EyeOff, iconColor(IconTone::Muted, m_dark), 18));
+}
+
+// What the catalog knows about a payment item without a password.
+void InspectorPane::showPaymentSummary(const CatalogRecord& record)
+{
+    m_payment = isPayment(record) ? itemType(record.type).name : QString();
+    const bool payment = !m_payment.isEmpty();
+    const auto show = [payment](QFrame* row, QLabel* value, const QString& text) {
+        value->setText(payment ? text : QString());
+        row->setVisible(payment && !text.isEmpty());
+    };
+    m_providerCaption->setText(m_payment == TypeName::PaymentCard || m_payment == TypeName::BankAccount ? tr("Bank")
+                               : m_payment == TypeName::CryptoWallet                                 ? tr("Wallet app")
+                                                                                                     : tr("Provider"));
+    show(m_paymentTypeRow, m_paymentType, record.type);
+    show(m_providerRow, m_provider, record.service);
+    show(m_lastFourRow, m_lastFour, record.lastFour);
+    show(m_expiresRow, m_expires, displayExpiry(record.expires));
+    show(m_networkRow, m_network, record.network);
+}
+
 void InspectorPane::updateRowDividers()
 {
     bool first = true;
@@ -468,6 +620,13 @@ void InspectorPane::refreshIcons()
     m_copy->setIcon(renderNavIcon(NavIcon::Copy, onAccent, 16));
     m_copyIcon->setIcon(renderNavIcon(NavIcon::Copy, muted, 18));
     m_revealIcon->setIcon(renderNavIcon(m_shown ? NavIcon::EyeOff : NavIcon::Eye, muted, 18));
+    const auto eye = renderNavIcon(NavIcon::Eye, muted, 18);
+    const auto eyeOff = renderNavIcon(NavIcon::EyeOff, muted, 18);
+    const auto copy = renderNavIcon(NavIcon::Copy, muted, 18);
+    for (const auto& row : std::as_const(m_paymentRows)) {
+        row.reveal->setIcon(row.shown ? eyeOff : eye);
+        row.copy->setIcon(copy);
+    }
 }
 
 void InspectorPane::setBlockMode(bool block, const QString& caption)
@@ -551,6 +710,7 @@ void InspectorPane::showEmpty()
     m_specFile->clear();
     fillChips({});
     fillHistory(CatalogRecord{}, {});
+    showPaymentSummary({});
     m_notes->clear();
     m_status->clear();
     m_stack->setCurrentWidget(m_empty);
@@ -559,11 +719,17 @@ void InspectorPane::showEmpty()
 void InspectorPane::showRecord(const CatalogRecord& record, const QVector<Finding>& findings)
 {
     mask();
+    const bool payment = isPayment(record);
     {
         // The controller has already masked for this selection; do not report a second tab change.
         const QSignalBlocker blocker(m_tabs);
         m_tabs->setCurrentIndex(0);
+        // Payment details are not rotated, and have no environment or tags.
+        m_tabs->setTabVisible(1, !payment);
     }
+    m_rotatedAge->setVisible(!payment);
+    m_tagsCard->setVisible(!payment);
+    m_policyCard->setVisible(!payment);
     m_stack->setCurrentWidget(m_content);
     m_recordTitle->setText(record.name);
     m_icon = recordIcon(record);
@@ -590,7 +756,8 @@ void InspectorPane::showRecord(const CatalogRecord& record, const QVector<Findin
     canCopy = m_sample || (record.hasPayload && !record.payloadFile
                            && QApplication::platformName() == QStringLiteral("windows"));
 #endif
-    m_copy->setVisible(canCopy);
+    // A payment item is revealed and copied field by field.
+    m_copy->setVisible(canCopy && !payment);
     m_copyIcon->setVisible(canCopy);
     // Only a valid variable name and a single-value type make a `NAME=value` line.
     m_copyEnv->setVisible(canCopy && canCopyAsEnv(record.variable, record.type));
@@ -601,7 +768,18 @@ void InspectorPane::showRecord(const CatalogRecord& record, const QVector<Findin
     m_userRow->setVisible(!record.username.isEmpty());
     m_userCaption->setText(record.username.contains(QLatin1Char('@')) ? tr("Email") : tr("Username"));
     m_userValue->setText(record.username);
-    m_secretRow->setVisible(hasValue);
+    m_secretRow->setVisible(hasValue && !payment);
+    showPaymentSummary(record);
+    // The countdown belongs to the secret row, or to the whole card of a payment item.
+    if (payment) {
+        static_cast<QVBoxLayout*>(m_fieldsCard->layout())->insertWidget(0, m_countdownBar);
+    } else {
+        m_secretRow->layout()->addWidget(m_countdownBar);
+    }
+    for (const auto& row : std::as_const(m_paymentRows)) {
+        row.row->setVisible(hasValue && row.type == m_payment);
+        row.copy->setVisible(canCopy);
+    }
     m_variableRow->setVisible(!record.variable.isEmpty());
     m_variableValue->setText(record.variable);
     m_accountRow->setVisible(!record.account.isEmpty());
@@ -774,6 +952,7 @@ void InspectorPane::mask()
     stopCountdown();
     // The label holds the only reference to a revealed value, so this overwrites that buffer in place.
     wipeText(m_secret, m_maskText);
+    hidePaymentFields();
     wipeText(m_otpCode);
     m_otpRow->hide();
     m_shown = false;
