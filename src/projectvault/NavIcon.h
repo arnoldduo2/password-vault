@@ -40,7 +40,8 @@ enum class NavIcon
     Copy,
     Eye,
     EyeOff,
-    Terminal
+    Terminal,
+    Payment
 };
 } // namespace ProjectVault
 

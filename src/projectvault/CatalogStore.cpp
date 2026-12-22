@@ -38,9 +38,10 @@ namespace ProjectVault
 namespace
 {
 const auto SchemaKey = QStringLiteral("Vaultwerk.Catalog.Schema");
-// 3 added OriginalName; a build that only knows 2 would drop it on its next save, so it must refuse the file.
-const auto SchemaValue = QStringLiteral("3");
-const auto PreviousSchemaValue = QStringLiteral("2");
+// 3 added OriginalName, 4 the payment fields. A build that only knows an older schema would drop them on its next
+// save, so it must refuse the file.
+const auto SchemaValue = QStringLiteral("4");
+const QStringList PreviousSchemaValues{QStringLiteral("2"), QStringLiteral("3")};
 const auto LegacySchemaValue = QStringLiteral("1");
 const auto ProjectTagsKey = QStringLiteral("ProjectTags");
 const auto AppTagsKey = QStringLiteral("AppTags");
@@ -79,6 +80,9 @@ const QPair<QString, QString CatalogRecord::*> Fields[] = {
     {QStringLiteral("ConsoleUrl"), &CatalogRecord::consoleUrl},
     {QStringLiteral("Username"), &CatalogRecord::username},
     {QStringLiteral("OriginalName"), &CatalogRecord::originalName},
+    {QStringLiteral("LastFour"), &CatalogRecord::lastFour},
+    {QStringLiteral("Expires"), &CatalogRecord::expires},
+    {QStringLiteral("Network"), &CatalogRecord::network},
 };
 
 QString message(const char* text)
@@ -129,6 +133,19 @@ void normalize(CatalogRecord& record)
     record.rotationDays = std::clamp(record.rotationDays, 0, MaxRotationDays);
     while (record.history.size() > MaxHistory) {
         record.history.removeLast();
+    }
+    // The catalog shows these without a password, so anything but four characters and a month is dropped.
+    static const QRegularExpression four(QStringLiteral("\\A[0-9A-Z]{4}\\z"));
+    static const QRegularExpression month(QStringLiteral("\\A20[0-9]{2}-(0[1-9]|1[0-2])\\z"));
+    const bool payment = isPayment(record);
+    if (!payment || !four.match(record.lastFour).hasMatch()) {
+        record.lastFour.clear();
+    }
+    if (!payment || !month.match(record.expires).hasMatch()) {
+        record.expires.clear();
+    }
+    if (!payment) {
+        record.network.clear();
     }
 }
 
@@ -322,7 +339,7 @@ bool CatalogStore::open(const QString& password, bool create, QString& error, co
         return false;
     }
     const auto schema = db.metadata()->customData()->value(SchemaKey);
-    if ((schema != SchemaValue && schema != PreviousSchemaValue && schema != LegacySchemaValue)
+    if ((schema != SchemaValue && !PreviousSchemaValues.contains(schema) && schema != LegacySchemaValue)
         || !db.rootGroup()->children().isEmpty()) {
         error = message("This file is not a supported Vaultwerk catalog.");
         close();

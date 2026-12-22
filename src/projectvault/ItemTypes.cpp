@@ -64,8 +64,17 @@ const QVector<ItemType>& itemTypes()
         {.name = TypeName::SecureNote,
          .category = Category::Notes,
          .icon = NavIcon::SecureNote,
-         .extension = QStringLiteral(".txt")}};
+         .extension = QStringLiteral(".txt")},
+        {.name = TypeName::PaymentCard, .icon = NavIcon::Payment, .needsTag = false, .copyAsEnv = false, .payment = true},
+        {.name = TypeName::BankAccount, .icon = NavIcon::Payment, .needsTag = false, .copyAsEnv = false, .payment = true},
+        {.name = TypeName::OnlineWallet, .icon = NavIcon::Payment, .needsTag = false, .copyAsEnv = false, .payment = true},
+        {.name = TypeName::CryptoWallet, .icon = NavIcon::Payment, .needsTag = false, .copyAsEnv = false, .payment = true}};
     return types;
+}
+
+bool isPayment(const CatalogRecord& record)
+{
+    return !record.isAccount && itemType(record.type).payment;
 }
 
 const ItemType& itemType(const QString& name)

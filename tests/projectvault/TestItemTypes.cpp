@@ -72,6 +72,25 @@ int main()
         check(itemType(QString::fromLatin1(expected[i].name).toUpper()), expected[i]);
     }
 
+    // The payment types come after them. They need no tag and are never one `NAME=value` line.
+    const QStringList payments{QStringLiteral("Payment card"), QStringLiteral("Bank account"),
+                               QStringLiteral("Mobile or online wallet"), QStringLiteral("Crypto wallet")};
+    require(itemTypes().size() == expected.size() + payments.size(), QStringLiteral("number of types"));
+    for (int i = 0; i < itemTypes().size(); ++i) {
+        const auto& type = itemTypes().at(i);
+        CatalogRecord record;
+        record.type = type.name;
+        const bool payment = i >= expected.size();
+        require(type.payment == payment && isPayment(record) == payment, type.name + QStringLiteral(": payment"));
+        if (payment) {
+            require(type.name == payments[i - expected.size()] && !type.needsTag && !type.copyAsEnv && !type.link
+                        && !type.highImpact && !type.blockCaption && type.icon == NavIcon::Payment,
+                    type.name + QStringLiteral(": payment rules"));
+        }
+        record.isAccount = true;
+        require(!isPayment(record), type.name + QStringLiteral(": an account is not a payment"));
+    }
+
     // A type written by another build stays visible under All items, with no special treatment.
     check(itemType(QStringLiteral("Something else")),
           {"unknown", Category::All, NavIcon::Vault, ".bin", true, true, false, false, nullptr, {}});

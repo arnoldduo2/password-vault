@@ -501,8 +501,8 @@ int main(int argc, char** argv)
             auto key = QSharedPointer<CompositeKey>::create();
             key->addKey(QSharedPointer<PasswordKey>::create(schemaPassword));
             require(raw.open(QIODevice::ReadOnly) && reader.readDatabase(&raw, key, &db), "read raw schema 2 catalog");
-            require(db.metadata()->customData()->value(QStringLiteral("Vaultwerk.Catalog.Schema")) == QStringLiteral("3"),
-                    "schema3IsWritten");
+            require(db.metadata()->customData()->value(QStringLiteral("Vaultwerk.Catalog.Schema")) == QStringLiteral("4"),
+                    "schema4IsWritten");
         }
 
 
@@ -612,7 +612,7 @@ int main(int argc, char** argv)
             clamp.close();
         }
 
-        // Schema 2 (1.0.0) opens and is upgraded to 3 on the next save, so 1.0.0 refuses it rather than
+        // Schema 2 (1.0.0) opens and is upgraded to 4 on the next save, so 1.0.0 refuses it rather than
         // dropping the original file name. Newer schemas are refused.
         {
             const auto upgradePath = schemaRoot.filePath(QStringLiteral("upgrade.kdbx"));
@@ -630,7 +630,7 @@ int main(int argc, char** argv)
             upgrade.close();
             require(upgrade.open(schemaPassword, false, error)
                         && upgrade.records().first().originalName == QStringLiteral(".env.production"),
-                    "schema 3 keeps the original file name");
+                    "the upgraded catalog keeps the original file name");
             upgrade.close();
             QFile raw(upgradePath);
             Database db;
@@ -639,12 +639,67 @@ int main(int argc, char** argv)
             key->addKey(QSharedPointer<PasswordKey>::create(schemaPassword));
             require(raw.open(QIODevice::ReadOnly) && reader.readDatabase(&raw, key, &db)
                         && db.metadata()->customData()->value(QStringLiteral("Vaultwerk.Catalog.Schema"))
-                               == QStringLiteral("3"),
-                    "schema 2 to 3 upgrade is written");
+                               == QStringLiteral("4"),
+                    "schema 2 to 4 upgrade is written");
             const auto futurePath = schemaRoot.filePath(QStringLiteral("future.kdbx"));
-            writeFixture(futurePath, schemaPassword, {stored}, QStringLiteral("4"));
+            writeFixture(futurePath, schemaPassword, {stored}, QStringLiteral("5"));
             ProjectVault::CatalogStore future(futurePath);
             require(!future.open(schemaPassword, false, error), "a newer schema is refused");
+        }
+
+        // Schema 3 (1.1.0) opens unchanged and becomes 4 on the next save, which keeps the payment summary.
+        {
+            const auto paymentPath = schemaRoot.filePath(QStringLiteral("payments.kdbx"));
+            const QMap<QString, QString> stored{{QStringLiteral("Title"), QStringLiteral("Env")},
+                                                {QStringLiteral("Type"), QStringLiteral("Env file")},
+                                                {QStringLiteral("OriginalName"), QStringLiteral(".env.local")},
+                                                {QStringLiteral("LastFour"), QStringLiteral("9999")},
+                                                {QStringLiteral("ProjectTags"), QStringLiteral("[\"Website\"]")}};
+            writeFixture(paymentPath, schemaPassword, {stored}, QStringLiteral("3"));
+            ProjectVault::CatalogStore payments(paymentPath);
+            require(payments.open(schemaPassword, false, error) && payments.records().size() == 1
+                        && payments.records().first().originalName == QStringLiteral(".env.local")
+                        && payments.records().first().lastFour.isEmpty(),
+                    "schema 3 catalog opens, and only payment items have a payment summary");
+            ProjectVault::CatalogRecord card;
+            card.name = QStringLiteral("Test card");
+            card.type = QStringLiteral("Payment card");
+            card.service = QStringLiteral("Example Bank");
+            card.lastFour = QStringLiteral("1111");
+            card.expires = QStringLiteral("2027-09");
+            require(payments.saveRecord(card, error), "a payment item needs no tag");
+            ProjectVault::CatalogRecord wallet;
+            wallet.name = QStringLiteral("Test wallet");
+            wallet.type = QStringLiteral("Crypto wallet");
+            wallet.network = QStringLiteral("Bitcoin");
+            // More than the end of a number, or anything but a month, never reaches the catalog.
+            wallet.lastFour = QStringLiteral("4111111111111111");
+            wallet.expires = QStringLiteral("2027-09-01");
+            require(payments.saveRecord(wallet, error), "save a crypto wallet");
+            payments.close();
+            require(payments.open(schemaPassword, false, error) && payments.records().size() == 3, "reopen schema 4 catalog");
+            for (const auto& record : payments.records()) {
+                if (record.id == card.id) {
+                    require(record.lastFour == QStringLiteral("1111") && record.expires == QStringLiteral("2027-09")
+                                && record.service == QStringLiteral("Example Bank"),
+                            "the payment summary is kept");
+                }
+                if (record.id == wallet.id) {
+                    require(record.network == QStringLiteral("Bitcoin") && record.lastFour.isEmpty()
+                                && record.expires.isEmpty(),
+                            "a malformed summary is dropped");
+                }
+            }
+            payments.close();
+            QFile raw(paymentPath);
+            Database db;
+            KeePass2Reader reader;
+            auto key = QSharedPointer<CompositeKey>::create();
+            key->addKey(QSharedPointer<PasswordKey>::create(schemaPassword));
+            require(raw.open(QIODevice::ReadOnly) && reader.readDatabase(&raw, key, &db)
+                        && db.metadata()->customData()->value(QStringLiteral("Vaultwerk.Catalog.Schema"))
+                               == QStringLiteral("4"),
+                    "schema 3 to 4 upgrade is written");
         }
 
         // The suggested export name: the imported file's own name, else the record name plus an extension by type.

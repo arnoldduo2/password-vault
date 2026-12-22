@@ -53,7 +53,9 @@ QStringList secretTypes()
 {
     QStringList names;
     for (const auto& type : itemTypes()) {
-        names.append(type.name);
+        if (!type.payment) {
+            names.append(type.name);
+        }
     }
     return names;
 }

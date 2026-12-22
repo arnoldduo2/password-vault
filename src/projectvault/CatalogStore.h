@@ -58,6 +58,13 @@ struct CatalogRecord
     QUuid linkedId;
     // Schema 3. The name of the file the value was imported from; only used to suggest the export name.
     QString originalName;
+    // Schema 4: what a payment item shows without a password, beside the bank or provider in `service`.
+    // The end of the card or account number, always saved together with the value it comes from.
+    QString lastFour;
+    // The month a card expires, "yyyy-MM".
+    QString expires;
+    // The network of a crypto wallet.
+    QString network;
 };
 
 // Identifies the current generation of the shared Standard-tier vault. Each write produces a new

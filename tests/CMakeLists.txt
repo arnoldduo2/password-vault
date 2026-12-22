@@ -234,6 +234,11 @@ add_unit_test(NAME testprojectvaultitemtypes
         LIBS Qt6::Core)
 target_include_directories(testprojectvaultitemtypes PRIVATE ../src)
 
+add_unit_test(NAME testprojectvaultpayment
+        SOURCES projectvault/TestPaymentData.cpp ../src/projectvault/ItemTypes.cpp ../src/projectvault/PaymentData.cpp
+        LIBS Qt6::Core)
+target_include_directories(testprojectvaultpayment PRIVATE ../src)
+
 add_unit_test(NAME testprojectvaultaudit
         SOURCES projectvault/TestAuditEngine.cpp ../src/projectvault/AuditEngine.cpp ../src/projectvault/ItemTypes.cpp
         LIBS Qt6::Core)

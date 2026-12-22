@@ -30,6 +30,10 @@ inline const QString EnvFile = QStringLiteral("Env file");
 inline const QString OtpSeed = QStringLiteral("OTP seed");
 inline const QString RecoveryCodes = QStringLiteral("Recovery codes");
 inline const QString SecureNote = QStringLiteral("Secure note");
+inline const QString PaymentCard = QStringLiteral("Payment card");
+inline const QString BankAccount = QStringLiteral("Bank account");
+inline const QString OnlineWallet = QStringLiteral("Mobile or online wallet");
+inline const QString CryptoWallet = QStringLiteral("Crypto wallet");
 } // namespace TypeName
 
 // Everything that depends only on a record's type. A type this build does not know gets the defaults below.
@@ -54,12 +58,16 @@ struct ItemType
     const char* blockCaption = nullptr;
     // How it can belong to a login.
     std::optional<LinkKind> link;
+    // Holds the fields of PaymentData.h instead of one value. It is never exported, imported from a file,
+    // generated or copied as .env, and its type can't be changed.
+    bool payment = false;
 };
 
 // Every known type, in the order the form offers them.
 const QVector<ItemType>& itemTypes();
 // Looks the name up without regard to case.
 const ItemType& itemType(const QString& name);
+bool isPayment(const CatalogRecord& record);
 } // namespace ProjectVault
 
 #endif

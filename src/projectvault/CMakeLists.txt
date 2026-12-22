@@ -26,6 +26,7 @@ add_library(vaultwerk_ui STATIC
     OverviewPage.cpp
     Navigation.cpp
     PayloadStore.cpp
+    PaymentData.cpp
     ProjectVaultWidget.cpp
     ProtectedClipboard.cpp
     RecordDialog.cpp
