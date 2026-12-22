@@ -18,14 +18,14 @@ From 1.1.0 you can also use **Check for updates** in the app. Both builds keep v
 ## New
 
 - **Payments.** Keep payment cards, bank accounts, mobile or online wallets, and crypto wallets. They have their own **Payments** category and need no project or app tag.
-- **Field by field.** Each field is hidden until you reveal it, and each can be copied on its own. One approval opens that item for 60 seconds. The fields are hidden again when the time is up, when you open another item or page, when you switch to another window, or when the vault locks.
+- **Field by field.** Each field is hidden until you reveal it, and each can be copied on its own. One approval opens that item for 60 seconds. Opening another item or page, editing the item, minimising Vaultwerk or locking the vault closes it sooner. Switching to another window hides the fields, but the item stays open until the 60 seconds end, so you can copy the next field without approving again.
 - **Card expiry warnings.** The security audit lists cards that have expired or expire within 60 days.
 - **Search** also finds a payment item by its bank or provider, its last four digits or its network. It never searches the encrypted fields.
-- **Bitwarden cards.** Importing a Bitwarden JSON export now brings in its cards. The card brand goes to the notes. A card without a number becomes a secure note.
+- **Bitwarden cards.** Importing a Bitwarden JSON export now brings in its cards. Only the card brand, and an expiry that could not be read as a date, go to the item's notes, which show without a password. The card's own notes and all its custom fields go to an encrypted secure note named after the card, "... notes and fields". A card without a number becomes a secure note.
 
 ## Changed
 
-- Import counts the passkeys and earlier passwords it leaves out. If anything in the file was not imported, Vaultwerk says what and why, and does not offer to delete the file.
+- Import counts what it leaves out: passkeys, earlier passwords, unsupported or empty entries, values it could not read, and duplicates. If any of these were left out, Vaultwerk says so and does not offer to delete the file. **Folders and favourites are not imported and not counted**, so keep the export file if you need them.
 
 ## Know the risks
 
@@ -38,7 +38,7 @@ From 1.1.0 you can also use **Check for updates** in the app. Both builds keep v
 - Filling in cards in the browser, scanning cards, balances and sending payments.
 - Importing payment items from anything other than a Bitwarden JSON export.
 - Exporting a payment item to a file, and linking one to a login.
-- Importing passkeys and identities. Keep the export file if you need them.
+- Importing passkeys, identities, folders and favourites. Keep the export file if you need them.
 
 ## Known limits
 
