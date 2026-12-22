@@ -7,6 +7,7 @@
 
 #include "FakeHello.h"
 #include "projectvault/BackupService.h"
+#include "projectvault/ImportDialog.h"
 #include "projectvault/ItemTypes.h"
 #include "projectvault/PayloadStore.h"
 #include "projectvault/PaymentData.h"
@@ -23,6 +24,7 @@
 #include <QDialogButtonBox>
 #include <QElapsedTimer>
 #include <QEventLoop>
+#include <QFile>
 #include <QFrame>
 #include <QInputDialog>
 #include <QJsonDocument>
@@ -30,6 +32,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScrollArea>
@@ -554,6 +557,91 @@ void testCardExpiryAudit()
     QApplication::processEvents();
     current = credentials(window)->currentItem();
     require(current && current->data(Qt::AccessibleTextRole).toString() == soon.name, "so does its name");
+}
+
+// Imports a Bitwarden export and gives the preview, the message that follows, and "offer" when that message offers to
+// delete the file. The file is always kept.
+QStringList importJson(ProjectVaultWidget& window, const QString& path, const QByteArray& items)
+{
+    QFile file(path);
+    require(file.open(QIODevice::WriteOnly) && file.write("{\"items\": [" + items + "]}") > 0, "write the export");
+    file.close();
+    QStringList texts;
+    whenShown([]() -> QWidget* { return dynamic_cast<ProjectVault::ImportDialog*>(QApplication::activeModalWidget()); },
+              [&](QWidget* shown) {
+                  auto* dialog = static_cast<ProjectVault::ImportDialog*>(shown);
+                  dialog->loadFile(path);
+                  texts.append(dialog->findChild<QLabel*>(QStringLiteral("importPreview"))->text());
+                  whenShown([]() -> QWidget* { return qobject_cast<QInputDialog*>(QApplication::activeModalWidget()); },
+                            [&](QWidget* prompt) {
+                                whenShown([]() -> QWidget* {
+                                    return qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+                                }, [&](QWidget* message) {
+                                    auto* box = static_cast<QMessageBox*>(message);
+                                    texts.append(box->text());
+                                    texts.append(findButton(*box, QStringLiteral("Delete file")) ? QStringLiteral("offer")
+                                                                                                 : QString());
+                                    if (auto* keep = findButton(*box, QStringLiteral("Keep file"))) {
+                                        keep->click();
+                                    } else {
+                                        box->accept();
+                                    }
+                                });
+                                static_cast<QInputDialog*>(prompt)->setTextValue(Password);
+                                static_cast<QInputDialog*>(prompt)->accept();
+                            });
+                  button(*dialog, QStringLiteral("Import"))->click();
+              });
+    button(window, QStringLiteral("Settings"))->click();
+    button(window, QStringLiteral("Import passwords"))->click();
+    QApplication::processEvents();
+    require(texts.size() == 3 && QFile::exists(path), "the import ran and kept the file");
+    for (const auto& text : std::as_const(texts)) {
+        for (const auto* value : {"4111", "123", "Test Person", "ada", "passkey\""}) {
+            require(!text.contains(QLatin1String(value)), "no value in the messages");
+        }
+    }
+    return texts;
+}
+
+// Bitwarden cards become payment cards. The file is offered for deletion only when everything in it was imported.
+void testCardImport()
+{
+    QTemporaryDir directory;
+    ProjectVaultWidget window(directory.filePath(QStringLiteral("catalog.kdbx")));
+    createVault(window);
+    const auto path = directory.filePath(QStringLiteral("made-up-export.json"));
+    const QByteArray cardJson = R"({"type": 3, "name": "Imported card", "card": {"cardholderName": "Test Person",
+        "brand": "Visa", "number": "4111111111111111", "expMonth": "9", "expYear": "2031", "code": "123"}})";
+    const QByteArray passkey = R"({"type": 1, "name": "Forge", "login": {"username": "ada", "password": "made-up",
+        "fido2Credentials": [{"keyValue": "made-up-passkey"}]}})";
+
+    auto texts = importJson(window, path, cardJson);
+    require(texts[0] == QStringLiteral("Logins: 0. Payment cards: 1. Secure notes: 0. 2FA seeds: 0.")
+                && texts[2] == QStringLiteral("offer"),
+            "a file that was imported in full may be deleted");
+    const auto record = Access::record(window, QStringLiteral("Imported card"));
+    require(record.type == TypeName::PaymentCard && record.lastFour == QStringLiteral("1111")
+                && record.expires == QStringLiteral("2031-09") && record.service.isEmpty()
+                && record.notes == QStringLiteral("Brand: Visa"),
+            "the imported card's details");
+    require(storedFields(window, record.name)
+                == Fields({{QStringLiteral("cardholder"), QStringLiteral("Test Person")},
+                           {QStringLiteral("number"), QStringLiteral("4111111111111111")},
+                           {QStringLiteral("cvv"), QStringLiteral("123")}}),
+            "the imported card's fields");
+
+    texts = importJson(window, path, passkey);
+    require(texts[0].contains(QStringLiteral("Logins: 1.")) && texts[0].contains(QStringLiteral("Passkeys, left out: 1"))
+                && texts[1].contains(QStringLiteral("Passkeys, left out: 1")) && texts[2].isEmpty()
+                && Access::record(window, QStringLiteral("Forge")).isAccount,
+            "a skipped passkey keeps the file, and the login is imported");
+    texts = importJson(window, path, cardJson);
+    require(texts[0].contains(QStringLiteral("May already be saved: 1"))
+                && texts[1].contains(QStringLiteral("Already saved or repeated, skipped: 1")) && texts[2].isEmpty(),
+            "a skipped duplicate keeps the file");
+    texts = importJson(window, path, passkey + R"(, {"type": 4, "name": "Me", "identity": {}})");
+    require(texts[1].contains(QStringLiteral("Not supported yet")) && texts[2].isEmpty(), "so does an identity");
 }
 
 // The form on its own: what it shows, refuses and warns about.
@@ -1129,6 +1217,7 @@ int main(int argc, char** argv)
     QTimer::singleShot(600000, [] { qFatal("Payment window test timed out"); });
     testPaymentCategory();
     testCardExpiryAudit();
+    testCardImport();
     testPaymentForm();
     testPaymentStorage();
     testOwnPassword();

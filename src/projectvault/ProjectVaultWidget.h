@@ -159,8 +159,8 @@ private:
     void importPasswords();
     // After an import the exported file still holds every password in plain text.
     // Deletion is offered only when everything in the file was imported.
-    void offerToDeleteImportFile(const QString& path, const QByteArray& digest, int skipped, int unsupported,
-                                 int dropped);
+    // Only when `reasons` is empty: each line names something in the file that was not imported.
+    void offerToDeleteImportFile(const QString& path, const QByteArray& digest, const QStringList& reasons);
     void deleteCredential();
     void backupSettings();
     void cloudBackupSettings();

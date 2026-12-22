@@ -5,6 +5,7 @@
 #include "ImportService.h"
 #include "ItemTypes.h"
 #include "PayloadStore.h"
+#include "PaymentData.h"
 #include "keys/CompositeKey.h"
 
 #include <QCoreApplication>
@@ -76,6 +77,11 @@ bool samePlace(const ImportItem& item, const CatalogRecord& record)
     if (item.secureNote) {
         return record.type == TypeName::SecureNote && !record.isAccount && record.name == item.name.left(MaxName);
     }
+    if (item.card) {
+        return !record.isAccount && record.type == TypeName::PaymentCard && record.name == item.name.left(MaxName)
+               && record.expires == item.expires
+               && record.lastFour == paymentLastFour(TypeName::PaymentCard, {{QStringLiteral("number"), item.cardNumber}});
+    }
     const auto site = siteOf(item.url);
     return record.isAccount && siteOf(record.consoleUrl) == site
            && record.username.toCaseFolded() == item.username.left(MaxUsername).toCaseFolded()
@@ -86,7 +92,9 @@ bool samePlace(const ImportItem& item, const CatalogRecord& record)
 QByteArray contentKey(const ImportItem& item)
 {
     const auto site = item.secureNote ? QString() : siteOf(item.url);
-    const QString parts[] = {item.secureNote ? QStringLiteral("note") : QStringLiteral("login"),
+    const QString parts[] = {item.secureNote ? QStringLiteral("note")
+                             : item.card     ? QStringLiteral("card")
+                                             : QStringLiteral("login"),
                              site,
                              item.username.toCaseFolded(),
                              // The name only ever keeps entries apart.
@@ -94,7 +102,11 @@ QByteArray contentKey(const ImportItem& item)
                              item.password,
                              item.totp,
                              item.secret,
-                             item.notes};
+                             item.notes,
+                             item.cardholder,
+                             item.cardNumber,
+                             item.cardCode,
+                             item.expires};
     QCryptographicHash hash(QCryptographicHash::Sha256);
     for (const auto& part : parts) {
         auto bytes = part.toUtf8();
@@ -103,6 +115,32 @@ QByteArray contentKey(const ImportItem& item)
         bytes.fill(0);
     }
     return hash.result();
+}
+
+// The card fields by payment field id, sharing the item's text.
+PaymentChange cardFields(const ImportItem& item)
+{
+    PaymentChange change;
+    change.values = {{QStringLiteral("cardholder"), item.cardholder},
+                     {QStringLiteral("number"), item.cardNumber},
+                     {QStringLiteral("cvv"), item.cardCode}};
+    return change;
+}
+
+// Whether a stored card already has every field the item carries. More, such as a PIN added since, is no difference.
+bool cardHolds(const QString& stored, const ImportItem& item)
+{
+    PaymentData data;
+    if (readPayment(TypeName::PaymentCard, stored, data) != PaymentRead::Ok) {
+        return false;
+    }
+    const auto fields = cardFields(item);
+    for (auto it = fields.values.cbegin(); it != fields.values.cend(); ++it) {
+        if (!it.value().isEmpty() && data.values.value(it.key()) != it.value()) {
+            return false;
+        }
+    }
+    return true;
 }
 } // namespace
 
@@ -159,12 +197,16 @@ std::optional<QSet<int>> importSavedDuplicates(const CatalogStore& store,
         values = std::move(*read);
     }
     // Only a value that can be read here counts: anything else is imported rather than assumed to be the same.
-    const auto holds = [&values](const CatalogRecord& record, const QString& value) {
+    const auto stored = [&values](const CatalogRecord& record) -> const QString* {
+        const auto found = values.constFind(payloadForRecord(record).entryId);
+        return record.hasPayload && record.payloadShared && found != values.constEnd() ? &*found : nullptr;
+    };
+    const auto holds = [&stored](const CatalogRecord& record, const QString& value) {
         if (!record.hasPayload) {
             return value.isEmpty();
         }
-        const auto found = values.constFind(payloadForRecord(record).entryId);
-        return record.payloadShared && found != values.constEnd() && *found == value;
+        const auto* found = stored(record);
+        return found && *found == value;
     };
     const auto saved = [&records, &holds](const auto& matches, const QString& value) {
         return std::any_of(records.cbegin(), records.cend(), [&](const CatalogRecord& record) {
@@ -192,6 +234,15 @@ std::optional<QSet<int>> importSavedDuplicates(const CatalogStore& store,
             || (!item.secret.isEmpty() && !savedNote(hiddenTitle(item), item.secret))) {
             continue;
         }
+        if (item.card) {
+            if (std::any_of(records.cbegin(), records.cend(), [&](const CatalogRecord& record) {
+                    const auto* value = samePlace(item, record) && record.notes == notes ? stored(record) : nullptr;
+                    return value && cardHolds(*value, item);
+                })) {
+                duplicates.insert(i);
+            }
+            continue;
+        }
         for (const auto& login : records) {
             if (!samePlace(item, login) || login.notes != notes || !holds(login, item.password)) {
                 continue;
@@ -213,12 +264,23 @@ ImportSummary summarizeImport(const QVector<ImportItem>& items)
     for (const auto& item : items) {
         if (item.secureNote) {
             ++summary.notes;
+        } else if (item.card) {
+            ++summary.cards;
         } else {
             ++summary.logins;
             summary.seeds += item.totp.isEmpty() ? 0 : 1;
         }
     }
     return summary;
+}
+
+QString importSummaryText(const ImportSummary& summary)
+{
+    return message("Logins: %1. Payment cards: %2. Secure notes: %3. 2FA seeds: %4.")
+        .arg(summary.logins)
+        .arg(summary.cards)
+        .arg(summary.notes)
+        .arg(summary.seeds);
 }
 
 bool commitImport(CatalogStore& store,
@@ -265,16 +327,33 @@ bool commitImport(CatalogStore& store,
             addNote(item.name, item.secret);
             continue;
         }
+        const auto notes = fullNotes(item);
+        if (notes.size() > MaxNotes) {
+            addNote(notesTitle(item), notes);
+        }
+        if (item.card) {
+            CatalogRecord card;
+            card.name = item.name.left(MaxName);
+            card.type = TypeName::PaymentCard;
+            card.notes = recordNotes(item);
+            card.expires = item.expires;
+            const auto fields = cardFields(item);
+            QString value;
+            if (!mergePayment(card, {}, fields, value, error)) {
+                return false;
+            }
+            add(card, value);
+            if (!item.secret.isEmpty()) {
+                addNote(hiddenTitle(item), item.secret);
+            }
+            continue;
+        }
         CatalogRecord login;
         login.name = item.name;
         login.type = TypeName::Password;
         login.isAccount = true;
         login.consoleUrl = item.url;
         login.username = item.username.left(MaxUsername);
-        const auto notes = fullNotes(item);
-        if (notes.size() > MaxNotes) {
-            addNote(notesTitle(item), notes);
-        }
         login.notes = recordNotes(item);
         const auto accountId = add(login, item.password);
         if (!item.totp.isEmpty()) {

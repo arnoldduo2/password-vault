@@ -39,6 +39,13 @@ struct ImportItem
     // Stored like a value, never as record notes: a secure note's text, or a login's hidden custom fields.
     QString secret;
     bool secureNote = false;
+    // A payment card, always with a number: a card without one becomes a secure note.
+    bool card = false;
+    QString cardholder;
+    QString cardNumber;
+    QString cardCode;
+    // The last valid month as "yyyy-MM", or empty. Catalog metadata, not a secret.
+    QString expires;
 };
 
 // Column numbers of a generic CSV file; -1 means the file has no such column.
@@ -55,10 +62,13 @@ struct ImportMapping
 struct ImportResult
 {
     QVector<ImportItem> items;
-    // Entries of a kind Vaultwerk cannot hold yet (cards, identities).
+    // Entries of a kind Vaultwerk cannot hold yet (identities, SSH keys).
     int unsupported = 0;
     // Entries with nothing to save.
     int dropped = 0;
+    // Left out of logins that are imported themselves: their passkeys and their earlier passwords.
+    int passkeys = 0;
+    int oldPasswords = 0;
     QString error;
 };
 

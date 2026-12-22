@@ -28,10 +28,10 @@ public:
     // The items to save (repeats within the file left out unless asked for). The caller wipes them.
     QVector<ImportItem> takeItems();
     bool includeDuplicates() const;
-    // What takeItems left out as repeats, and what the file held that cannot be imported.
+    // What takeItems left out as repeats.
     int repeated() const;
-    int unsupported() const;
-    int dropped() const;
+    // One line for each kind of content in the file that cannot be imported; empty when there is none.
+    QStringList leftOut() const;
     const QString& sourcePath() const;
     // SHA-256 of the bytes that were read, so only that very file is ever offered for deletion.
     const QByteArray& sourceDigest() const;

@@ -7,7 +7,9 @@
 #include "projectvault/CatalogStore.h"
 #include "projectvault/ImportParsers.h"
 #include "projectvault/ImportService.h"
+#include "projectvault/ItemTypes.h"
 #include "projectvault/PayloadStore.h"
+#include "projectvault/PaymentData.h"
 #include "crypto/Crypto.h"
 #include "keys/CompositeKey.h"
 #include "keys/PasswordKey.h"
@@ -110,7 +112,8 @@ void testBitwardenJson()
     {"type": 4, "name": "Me", "identity": {"firstName": "A"}}
   ]
 })");
-    require(result.error.isEmpty() && result.items.size() == 2 && result.unsupported == 2, "bitwarden items");
+    require(result.error.isEmpty() && result.items.size() == 3 && result.unsupported == 1 && result.passkeys == 0,
+            "bitwarden items");
     const auto& login = result.items[0];
     require(login.url == s("https://forge.example.test/in") && login.password == s("pw-forge")
                 && login.totp == s("JBSWY3DPEHPK3PXP"),
@@ -129,6 +132,67 @@ void testBitwardenJson()
     rejected(ImportFormat::BitwardenJson, R"({"items": "none"})", "items is not a list");
     rejected(ImportFormat::BitwardenJson, QByteArray(100000, '['), "deeply nested JSON");
     rejected(ImportFormat::BitwardenJson, R"({"items": []})", "no items");
+}
+
+void testBitwardenCards()
+{
+    const auto result = parseImport(ImportFormat::BitwardenJson, R"({"items": [
+    {"type": 3, "name": "Everyday", "notes": "for travel",
+     "fields": [{"name": "limit", "value": "low", "type": 0}, {"name": "pin", "value": "0042", "type": 1}],
+     "card": {"cardholderName": " Test Person ", "brand": "Visa", "number": "4111 1111 1111 1111",
+              "expMonth": "9", "expYear": "2027", "code": "123"}},
+    {"type": 3, "name": "Numbers", "card": {"number": "5555555555554444", "expMonth": 12, "expYear": 2030, "code": 456}},
+    {"type": 3, "name": "Bad month", "card": {"number": "4111111111111111", "expMonth": "13", "expYear": "2027"}},
+    {"type": 3, "name": "Only a year", "card": {"number": "4111111111111111", "expMonth": null, "expYear": "2027"}},
+    {"type": 3, "name": "Odd month", "card": {"number": "4111111111111111", "expMonth": "code 987", "expYear": "1"}},
+    {"type": 3, "name": "No number", "notes": "blue one",
+     "card": {"cardholderName": "Test Person", "brand": "Visa", "expMonth": "1", "expYear": "2028", "code": "321"}},
+    {"type": 3, "name": "Nothing", "card": {"cardholderName": null, "number": null}},
+    {"type": 3, "name": "Not an object", "card": 7},
+    {"type": 3, "name": "", "card": {"number": "4111111111111111"}},
+    {"type": 5, "name": "SSH", "sshKey": {}}
+  ]})");
+    require(result.error.isEmpty() && result.items.size() == 7 && result.dropped == 2 && result.unsupported == 1,
+            "partial cards never stop the import");
+    const auto& card = result.items[0];
+    require(card.card && !card.secureNote && card.cardNumber == s("4111111111111111")
+                && card.cardholder == s("Test Person") && card.cardCode == s("123") && card.expires == s("2027-09"),
+            "card fields");
+    require(card.notes == s("for travel\nlimit: low\nBrand: Visa") && card.secret == s("pin: 0042"),
+            "notes, visible and hidden fields as for a login; the brand is not taken for a bank");
+    require(result.items[1].expires == s("2030-12") && result.items[1].cardCode == s("456"), "numbers instead of text");
+    require(result.items[2].card && result.items[2].expires.isEmpty()
+                && result.items[2].notes == s("Expiry in the export: 13/2027"),
+            "an impossible month is kept as text");
+    require(result.items[3].expires.isEmpty() && result.items[3].notes == s("Expiry in the export: /2027"), "no month");
+    require(result.items[4].notes.isEmpty() && result.items[4].secret == s("Expiry in the export: code 987/1"),
+            "text that is no date is not put in the notes");
+    const auto& note = result.items[5];
+    require(note.secureNote && !note.card && note.notes.isEmpty() && note.cardCode.isEmpty()
+                && note.secret
+                       == s("blue one\nBrand: Visa\nCardholder: Test Person\nSecurity code (CVV): 321\nExpires: 01/2028"),
+            "a card without a number becomes a secure note with everything in it");
+    require(result.items[6].card && result.items[6].name == s("Imported item"), "a card without a name");
+    for (const auto& item : result.items) {
+        for (const auto* secret : {"4111", "5555", "Test Person", "123", "456", "321"}) {
+            require(!item.notes.contains(s(secret)) && !item.name.contains(s(secret)) && !item.expires.contains(s(secret)),
+                    "no encrypted field in the catalog text");
+        }
+    }
+}
+
+void testBitwardenSkipped()
+{
+    const auto result = parseImport(ImportFormat::BitwardenJson, R"({"items": [
+    {"type": 1, "name": "Forge", "passwordHistory": [{"password": "old-one"}, {"password": "old-two"}],
+     "login": {"username": "ada", "password": "pw-forge",
+               "fido2Credentials": [{"keyValue": "made-up-passkey"}, {"keyValue": "made-up-second"}]}},
+    {"type": 1, "name": "Plain", "login": {"username": "bob", "password": "pw", "fido2Credentials": []}}
+  ]})");
+    require(result.items.size() == 2 && result.passkeys == 2 && result.oldPasswords == 2, "passkeys and old passwords counted");
+    require(result.items[0].username == s("ada") && result.items[0].password == s("pw-forge")
+                && !result.items[0].notes.contains(s("made-up")) && !result.items[0].notes.contains(s("old-")),
+            "the login itself is imported");
 }
 
 void testOtherCsv()
@@ -299,6 +363,89 @@ void testSavedDuplicates()
     require(!importSavedDuplicates(store, store.payloadDirectory(), keyFor(s("other")), saved), "wrong key");
 }
 
+ImportItem card(const char* name, const char* number, const char* expires)
+{
+    ImportItem item;
+    item.card = true;
+    item.name = s(name);
+    item.cardNumber = s(number);
+    item.cardholder = s("Test Person");
+    item.cardCode = s("123");
+    item.expires = s(expires);
+    return item;
+}
+
+void testCards()
+{
+    QTemporaryDir directory;
+    require(directory.isValid(), "temporary directory");
+    const auto password = s("made-up master password");
+    const auto key = keyFor(password);
+    CatalogStore store(directory.filePath(s("catalog.kdbx")));
+    QString error;
+    require(store.open(password, true, error), "create");
+
+    auto everyday = card("Everyday", "4111111111111111", "2027-09");
+    everyday.notes = s("Brand: Visa");
+    everyday.secret = s("pin: 0042");
+    const auto bare = card("Everyday", "5555555555554444", "");
+    auto otherCode = everyday;
+    otherCode.cardCode = s("999");
+    require(importDuplicates({everyday, bare, everyday, otherCode}) == QSet<int>({2}), "only an identical card repeats");
+    const auto summary = summarizeImport({everyday, bare});
+    require(summary.cards == 2 && summary.logins == 0 && summary.notes == 0, "cards are counted");
+
+    require(importSavedDuplicates(store, store.payloadDirectory(), key, {everyday}) == QSet<int>(), "empty vault");
+    require(commitImport(store, store.payloadDirectory(), key, {everyday, bare}, error), "import");
+    const auto records = store.records();
+    require(records.size() == 3, "two cards and the hidden fields");
+    const auto& saved = records[0];
+    require(isPayment(saved) && saved.type == TypeName::PaymentCard && !saved.isAccount && saved.name == s("Everyday")
+                && saved.lastFour == s("1111") && saved.expires == s("2027-09") && saved.service.isEmpty()
+                && saved.notes == s("Brand: Visa") && saved.protection == s("Standard") && saved.payloadShared,
+            "card details in the catalog");
+    const auto value = [&](const CatalogRecord& record) {
+        return readSharedPassword(store.payloadDirectory(), store.sharedVault(), payloadForRecord(record).entryId, key)
+            .value_or(QString());
+    };
+    PaymentData data;
+    require(readPayment(saved.type, value(saved), data) == PaymentRead::Ok
+                && data.values
+                       == QMap<QString, QString>({{s("number"), s("4111111111111111")},
+                                                  {s("cardholder"), s("Test Person")},
+                                                  {s("cvv"), s("123")}}),
+            "card fields in the encrypted value");
+    require(records[1].name == s("Everyday hidden fields") && value(records[1]) == s("pin: 0042"), "hidden fields");
+    require(records[2].lastFour == s("4444") && records[2].expires.isEmpty(), "second card");
+
+    // Name, last four and expiry find a card that may be saved; it is skipped only when all it carries is stored.
+    auto otherName = everyday;
+    otherName.name = s("Travel");
+    auto otherExpiry = everyday;
+    otherExpiry.expires = s("2029-09");
+    auto otherNumber = everyday;
+    otherNumber.cardNumber = s("4242424242424242");
+    auto sameTail = everyday;
+    sameTail.cardNumber = s("5105105105101111");
+    auto otherNotes = everyday;
+    otherNotes.notes = s("Brand: Visa\nnew");
+    const QVector<ImportItem> items{everyday, otherName, otherExpiry, otherNumber, otherCode, sameTail, otherNotes};
+    require(importPossibleDuplicates(items, records) == QSet<int>({0, 4, 5, 6}), "name, last four and expiry");
+    require(importSavedDuplicates(store, store.payloadDirectory(), key, items) == QSet<int>({0}),
+            "different content is imported");
+    auto less = everyday;
+    less.cardCode.clear();
+    require(importSavedDuplicates(store, store.payloadDirectory(), key, {less}) == QSet<int>({0}),
+            "a card with fewer details than the saved one holds nothing new");
+
+    // All or nothing: a refused item leaves the vault as it was.
+    auto broken = card("Broken", "", "");
+    const auto generation = store.sharedVault().generation;
+    require(!commitImport(store, store.payloadDirectory(), key, {otherName, broken}, error) && !error.isEmpty()
+                && store.records().size() == 3 && store.sharedVault().generation == generation,
+            "one refused card refuses the import");
+}
+
 void testBatchSave()
 {
     QTemporaryDir directory;
@@ -405,9 +552,12 @@ int main(int argc, char** argv)
     require(Crypto::init(), "crypto");
     testBrowserCsv();
     testBitwardenJson();
+    testBitwardenCards();
+    testBitwardenSkipped();
     testOtherCsv();
     testDuplicates();
     testSavedDuplicates();
+    testCards();
     testBatchSave();
     return 0;
 }

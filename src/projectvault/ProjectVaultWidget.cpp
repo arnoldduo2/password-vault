@@ -2794,30 +2794,25 @@ void ProjectVaultWidget::importPasswords()
         clearReuse();
         refreshSidebar();
         navigate(m_selection);
-        m_toast->showMessage(tr("Imported. Logins: %1. Secure notes: %2. 2FA seeds: %3.")
-                                 .arg(summary.logins)
-                                 .arg(summary.notes)
-                                 .arg(summary.seeds));
+        m_toast->showMessage(tr("Imported. %1").arg(importSummaryText(summary)));
     }
-    offerToDeleteImportFile(dialog.sourcePath(), dialog.sourceDigest(), skipped, dialog.unsupported(),
-                            dialog.dropped());
+    auto reasons = dialog.leftOut();
+    if (skipped > 0) {
+        reasons.prepend(tr("Already saved or repeated, skipped: %1.").arg(skipped));
+    }
+    offerToDeleteImportFile(dialog.sourcePath(), dialog.sourceDigest(), reasons);
 }
 
 void ProjectVaultWidget::offerToDeleteImportFile(const QString& path,
                                                  const QByteArray& digest,
-                                                 int skipped,
-                                                 int unsupported,
-                                                 int dropped)
+                                                 const QStringList& reasons)
 {
-    if (skipped > 0 || unsupported > 0 || dropped > 0) {
+    if (!reasons.isEmpty()) {
         QMessageBox box(QMessageBox::Information, tr("Exported file kept"),
-                        tr("%1 was not offered for deletion, because not everything in it was imported.\n"
-                           "Already saved or repeated: %2. Not supported: %3. Empty rows: %4.\n"
+                        tr("%1 was not offered for deletion, because not everything in it was imported.\n\n"
+                           "%2\n\n"
                            "It still holds your passwords in plain text: delete it yourself once you no longer need it.")
-                            .arg(QFileInfo(path).fileName())
-                            .arg(skipped)
-                            .arg(unsupported)
-                            .arg(dropped),
+                            .arg(QFileInfo(path).fileName(), reasons.join(QLatin1Char('\n'))),
                         QMessageBox::Ok, this);
         box.setTextFormat(Qt::PlainText);
         box.exec();

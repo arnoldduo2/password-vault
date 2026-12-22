@@ -209,11 +209,7 @@ void ImportDialog::preview()
     const auto saved = importPossibleDuplicates(chosen, m_records).size();
     QString text = m_result.error;
     if (text.isEmpty() && !m_path.isEmpty()) {
-        const auto summary = summarizeImport(chosen);
-        text = tr("Logins: %1. Secure notes: %2. 2FA seeds: %3.")
-                   .arg(summary.logins)
-                   .arg(summary.notes)
-                   .arg(summary.seeds);
+        text = importSummaryText(summarizeImport(chosen));
         if (!repeats.isEmpty()) {
             text += QLatin1Char('\n')
                     + (all ? tr("Repeated in the file, included: %1.") : tr("Repeated in the file, skipped: %1."))
@@ -226,12 +222,8 @@ void ImportDialog::preview()
                                 "password; changed ones are imported."))
                           .arg(saved);
         }
-        if (m_result.unsupported > 0) {
-            text += QLatin1Char('\n')
-                    + tr("Not supported yet (cards, identities), left out: %1.").arg(m_result.unsupported);
-        }
-        if (m_result.dropped > 0) {
-            text += QLatin1Char('\n') + tr("Rows with nothing to save, left out: %1.").arg(m_result.dropped);
+        for (const auto& line : leftOut()) {
+            text += QLatin1Char('\n') + line;
         }
     }
     m_preview->setText(text);
@@ -266,14 +258,19 @@ int ImportDialog::repeated() const
     return m_repeated;
 }
 
-int ImportDialog::unsupported() const
+QStringList ImportDialog::leftOut() const
 {
-    return m_result.unsupported;
-}
-
-int ImportDialog::dropped() const
-{
-    return m_result.dropped;
+    QStringList lines;
+    const auto add = [&lines](const QString& text, int count) {
+        if (count > 0) {
+            lines.append(text.arg(count));
+        }
+    };
+    add(tr("Passkeys, left out: %1. Their logins are imported."), m_result.passkeys);
+    add(tr("Earlier passwords of logins, left out: %1."), m_result.oldPasswords);
+    add(tr("Not supported yet (such as identities), left out: %1."), m_result.unsupported);
+    add(tr("Entries with nothing to save, left out: %1."), m_result.dropped);
+    return lines;
 }
 
 const QString& ImportDialog::sourcePath() const

@@ -4,6 +4,7 @@
 
 #include "ImportParsers.h"
 #include "CatalogStore.h"
+#include "PaymentData.h"
 #include "format/CsvParser.h"
 
 #include <QBuffer>
@@ -158,13 +159,13 @@ void addItem(ImportResult& result, ImportItem item, const QStringList& links, bo
     item.totp = item.totp.trimmed();
     const bool signIn = !item.username.isEmpty() || !item.password.isEmpty() || !item.totp.isEmpty();
     const bool text = !item.notes.isEmpty() || !item.secret.isEmpty();
-    item.secureNote = secureNote || (!signIn && !linked && text);
+    item.secureNote = secureNote || (!item.card && !signIn && !linked && text);
     if (item.secureNote) {
         QString body = item.notes;
         appendLine(body, item.secret);
         item.secret = body;
         item.notes.clear();
-    } else if (!signIn && !linked && !text) {
+    } else if (!item.card && !signIn && !linked && !text) {
         ++result.dropped;
         return;
     }
@@ -266,6 +267,49 @@ ImportResult parseCsv(ImportFormat format, const QByteArray& data, const ImportM
     return result;
 }
 
+// Bitwarden writes card details as text; a number is accepted as well.
+QString jsonText(const QJsonValue& value)
+{
+    return value.isDouble() ? QString::number(value.toInteger()) : value.toString();
+}
+
+// Nothing the card holds is lost: a brand has no field of its own and is no bank, so it goes to the notes, and a card
+// without a number, which a payment item needs, becomes a secure note.
+void readCard(ImportItem& item, const QJsonObject& card)
+{
+    if (const auto brand = jsonText(card.value(QStringLiteral("brand"))).trimmed(); !brand.isEmpty()) {
+        appendLine(item.notes, message("Brand: %1").arg(brand));
+    }
+    const auto month = jsonText(card.value(QStringLiteral("expMonth"))).trimmed();
+    const auto year = jsonText(card.value(QStringLiteral("expYear"))).trimmed();
+    const auto expiry = month + QLatin1Char('/') + year;
+    item.expires = parseExpiry(expiry);
+    if (item.expires.isEmpty() && !(month.isEmpty() && year.isEmpty())) {
+        // Longer than a month can be: it may be anything, so it is stored as a value.
+        appendLine(expiry.size() > 7 ? item.secret : item.notes, message("Expiry in the export: %1").arg(expiry));
+    }
+    item.cardholder = jsonText(card.value(QStringLiteral("cardholderName"))).trimmed();
+    item.cardNumber = cleanPaymentValue(PaymentFormat::CardNumber, jsonText(card.value(QStringLiteral("number"))));
+    item.cardCode = jsonText(card.value(QStringLiteral("code"))).trimmed();
+    item.card = !item.cardNumber.isEmpty();
+    if (item.card) {
+        return;
+    }
+    if (!item.cardholder.isEmpty()) {
+        appendLine(item.secret, message("Cardholder: %1").arg(item.cardholder));
+    }
+    if (!item.cardCode.isEmpty()) {
+        appendLine(item.secret, message("Security code (CVV): %1").arg(item.cardCode));
+    }
+    if (!item.expires.isEmpty()) {
+        appendLine(item.secret, message("Expires: %1").arg(displayExpiry(item.expires)));
+    }
+    for (auto* text : {&item.cardholder, &item.cardCode, &item.expires}) {
+        text->fill(QChar());
+        text->clear();
+    }
+}
+
 // Read here rather than through the core BitwardenReader, which opens a path itself (no size limit on what it
 // reads) and drops the item type.
 ImportResult parseBitwardenJson(const QByteArray& data)
@@ -296,7 +340,7 @@ ImportResult parseBitwardenJson(const QByteArray& data)
         }
         const auto object = value.toObject();
         const int type = object.value(QStringLiteral("type")).toInt();
-        if (type != 1 && type != 2) {
+        if (type != 1 && type != 2 && type != 3) {
             ++result.unsupported;
             continue;
         }
@@ -320,10 +364,14 @@ ImportResult parseBitwardenJson(const QByteArray& data)
             for (const auto& uri : login.value(QStringLiteral("uris")).toArray()) {
                 links.append(uri.toObject().value(QStringLiteral("uri")).toString());
             }
-            if (!login.value(QStringLiteral("fido2Credentials")).toArray().isEmpty()) {
+            if (const auto passkeys = login.value(QStringLiteral("fido2Credentials")).toArray().size(); passkeys > 0) {
+                result.passkeys += static_cast<int>(passkeys);
                 appendLine(item.notes, message("The passkey of this login was not imported."));
             }
+        } else if (type == 3) {
+            readCard(item, object.value(QStringLiteral("card")).toObject());
         }
+        result.oldPasswords += static_cast<int>(object.value(QStringLiteral("passwordHistory")).toArray().size());
         addItem(result, std::move(item), links, type == 2);
     }
     return result;
@@ -348,7 +396,8 @@ QStringList importCsvHeaders(const QByteArray& data, QString& error)
 void wipeImport(QVector<ImportItem>& items)
 {
     for (auto& item : items) {
-        for (auto* text : {&item.username, &item.password, &item.totp, &item.notes, &item.secret}) {
+        for (auto* text : {&item.username, &item.password, &item.totp, &item.notes, &item.secret, &item.cardholder,
+                           &item.cardNumber, &item.cardCode}) {
             text->fill(QChar());
         }
     }
