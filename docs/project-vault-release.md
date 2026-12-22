@@ -27,19 +27,30 @@ The commands below are run from the repository root in PowerShell, with **$build
 2. Write the release notes as a plain text file (at most 16 KB).
 3. Package and sign (the script builds both targets first, checks that **vaultwerk.exe** reports this version and key, and asks for the passphrase):
 
-   **.\utils\projectvault\Package-Vaultwerk.ps1 -BuildDirectory $build -QtRoot $qt -OutputDirectory release-1.1.0 -Version 1.1.0 -CrtDirectory $crt -InnoCompiler $iscc -NotesFile notes.txt**
+   **.\utils\projectvault\Package-Vaultwerk.ps1 -BuildDirectory $build -QtRoot $qt -OutputDirectory release-1.2.0 -Version 1.2.0 -CrtDirectory $crt -InnoCompiler $iscc -NotesFile notes.txt**
 
    This produces the setup, the ZIP, **vaultwerk-update.json** and **vaultwerk-update.json.sig**. To sign an existing setup again, use **Sign-VaultwerkRelease.ps1**.
 4. Publish on **this** repository, never upstream KeePassXC. The tag must be **vaultwerk-v** followed by the same version, and the release must not be a draft or pre-release. Push the commit first, then:
 
-   **gh release create vaultwerk-v1.1.0 --repo arnoldduo2/password-vault --target <commit> --title "Vaultwerk 1.1.0" --notes-file notes.txt release-1.1.0\Vaultwerk-1.1.0-setup.exe release-1.1.0\Vaultwerk-1.1.0-win64.zip release-1.1.0\vaultwerk-update.json release-1.1.0\vaultwerk-update.json.sig**
+   **gh release create vaultwerk-v1.2.0 --repo arnoldduo2/password-vault --target <commit> --title "Vaultwerk 1.2.0" --notes-file notes.txt release-1.2.0\Vaultwerk-1.2.0-setup.exe release-1.2.0\Vaultwerk-1.2.0-win64.zip release-1.2.0\vaultwerk-update.json release-1.2.0\vaultwerk-update.json.sig**
 5. Check it from an installed older build before telling anyone. The updater is the one part a later release cannot fix if it is broken.
 
 **Limit: manifests do not expire.** A signed manifest stays valid for good. Downgrades are refused, but someone who can change what GitHub serves could keep offering a genuine, older release that is still newer than the installed one, or hide newer releases, and the app cannot tell. Accepted for now.
 
 **Pulling a bad release:** installed copies never downgrade, so publish a fixed release with a higher version. Deleting the bad release stops copies that have not updated yet from being offered it.
 
-## What's new in this release
+## What's new in 1.2.0
+
+- **Catalog schema 4.** This build reads schemas 1 to 4 and always writes schema 4. The first save upgrades an existing catalog, and 1.1.0 refuses it afterwards rather than dropping the payment details. Back up before upgrading. Old backups still restore.
+- **Payment items.** Payment card, bank account, mobile or online wallet, and crypto wallet, under **Payments** in the sidebar. They need no project or app tag. All fields of an item are one encrypted value in the shared vault, or in the item's own vault. The catalog holds only the name, notes, bank or provider, network, last four digits and card expiry month, which show without a password prompt.
+- **One approval for 60 seconds.** Approving a reveal or copy opens that one payment item for 60 seconds, which use does not extend. The decrypted fields are overwritten when the time is up, when another item or page is opened, or when the vault locks. Switching to another window hides them.
+- **CVV and PIN are optional.** Stored beside the card number, they give anyone who can open the item everything needed to spend. Crypto wallets start as Standard, so they open with the catalog password unless an own password is chosen before saving.
+- **Audit.** "Card expired" and "Card expires soon" (60 days or less to the last day of the expiry month). Payment items take no part in the reused-password check.
+- **Bitwarden JSON import** includes cards. Duplicates are matched on name, last four digits and expiry, and skipped only when their content is already stored. Passkeys, earlier passwords, identities and SSH keys are counted as left out; the export file is offered for deletion only when nothing was.
+
+The full notes are in [releases/vaultwerk-v1.2.0.md](releases/vaultwerk-v1.2.0.md).
+
+## What was new in 1.0.0
 
 - **Catalog schema 2.** This build reads schema 1 and schema 2 catalogs and always writes schema 2. The first save upgrades an existing catalog; every record stays listed. Older Vaultwerk builds refuse a schema 2 catalog rather than silently dropping its new fields, so do not open an upgraded vault with an older build. Old backups still restore.
 - **Three-pane layout.** Sidebar (240 px), item list (360 px) and inspector. The sidebar lists **Overview**; the **Vaults** types (All items, Logins, API keys, SSH & certs, Env bundles, Recovery codes, Secure notes); **Projects** and **Apps & Tools**, one entry per tag with its own count; and **Security** (Security audit, Key generator). Ctrl+K searches, Ctrl+L locks the vault.
