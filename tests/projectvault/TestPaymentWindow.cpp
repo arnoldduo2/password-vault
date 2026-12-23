@@ -25,6 +25,7 @@
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
+#include <QFileDialog>
 #include <QFrame>
 #include <QInputDialog>
 #include <QJsonDocument>
@@ -111,6 +112,14 @@ public:
     {
         if (!widget.writeSharedValue(record, text, {}, widget.m_store->keyFor(password))) {
             qFatal("Test overwrite failed");
+        }
+    }
+    // Puts a file in a Standard record, as importing it does.
+    static void overwriteWithFile(ProjectVaultWidget& widget, CatalogRecord record, const QString& path, const QString& password)
+    {
+        QString none;
+        if (!widget.writeSharedValue(record, none, path, widget.m_store->keyFor(password))) {
+            qFatal("Test file import failed");
         }
     }
     // Adds "Filler 0", "Filler 1" and so on: API keys without a value.
@@ -1425,6 +1434,67 @@ void testInterruptedRead()
             "an undisturbed read still opens the item");
 }
 
+// An export that is interrupted while the vault is being read writes no file.
+void testInterruptedExport()
+{
+    QTemporaryDir directory;
+    ProjectVaultWidget window(directory.filePath(QStringLiteral("catalog.kdbx")));
+    createVault(window);
+    Access::fill(window, 2);
+    const auto text = QStringLiteral("Filler 0");
+    const auto stored = QStringLiteral("Filler 1");
+    const QByteArray contents("MADE_UP=1\n");
+    const auto source = directory.filePath(QStringLiteral("made-up.env"));
+    QFile input(source);
+    require(input.open(QIODevice::WriteOnly) && input.write(contents) == contents.size(), "write the file to import");
+    input.close();
+    Access::overwriteWithFile(window, Access::record(window, stored), source, Password);
+    Access::overwrite(window, Access::record(window, text), QString::fromUtf8(contents), Password);
+    // A text value can be exported when it came from a file.
+    auto named = Access::record(window, text);
+    named.originalName = QStringLiteral("made-up.env");
+    QString error;
+    require(Access::store(window).saveRecord(named, error), "name the text value's file");
+    button(window, QStringLiteral("Lock vault"))->click();
+    unlock(window);
+    window.activateWindow();
+    QApplication::processEvents();
+
+    const auto target = directory.filePath(QStringLiteral("exported.env"));
+    const auto exportItem = [&](const QString& item, const std::function<void()>& interrupt) {
+        select(window, item);
+        const auto ran = std::make_shared<bool>(false);
+        whenShown([]() -> QWidget* { return qobject_cast<QFileDialog*>(QApplication::activeModalWidget()); },
+                  [&target](QWidget* shown) {
+                      static_cast<QFileDialog*>(shown)->selectFile(target);
+                      static_cast<QDialog*>(shown)->accept();
+                  });
+        whenShown([]() -> QWidget* { return qobject_cast<QInputDialog*>(QApplication::activeModalWidget()); },
+                  [&interrupt, ran](QWidget* prompt) {
+                      if (interrupt) {
+                          duringRead(ran, interrupt);
+                      }
+                      static_cast<QInputDialog*>(prompt)->setTextValue(Password);
+                      static_cast<QInputDialog*>(prompt)->accept();
+                  });
+        button(window, QStringLiteral("Export file"))->click();
+        require(*ran == static_cast<bool>(interrupt), "the export is interrupted while it reads");
+    };
+    for (const auto& item : {text, stored}) {
+        exportItem(item, [] { emit qApp->applicationStateChanged(Qt::ApplicationInactive); });
+        require(!QFile::exists(target), "leaving the app stops the export");
+        require(showsText(window, QStringLiteral("The action was interrupted. Try again.")), "a stopped export is explained");
+        exportItem(item, [&window] { button(window, QStringLiteral("Lock vault"))->click(); });
+        require(!QFile::exists(target), "locking stops the export");
+        unlock(window);
+        exportItem(item, {});
+        QFile exported(target);
+        require(exported.open(QIODevice::ReadOnly) && exported.readAll() == contents, "an undisturbed export still works");
+        exported.close();
+        require(exported.remove(), "remove the exported file");
+    }
+}
+
 // The Settings factors for revealing and copying open the item; the password alone does not.
 void testApprovalFactors()
 {
@@ -1594,6 +1664,7 @@ int main(int argc, char** argv)
     testItemPage();
     testApprovalWindow();
     testInterruptedRead();
+    testInterruptedExport();
     testApprovalFactors();
     testVaultChanges();
     return 0;

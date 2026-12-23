@@ -2734,6 +2734,7 @@ void ProjectVaultWidget::exportPayload()
         return;
     }
     const auto key = approvePayload(record, SecretAction::Export, tr("Approve file export"));
+    const auto masks = m_maskCount;
     if (!key) {
         return;
     }
@@ -2747,6 +2748,13 @@ void ProjectVaultWidget::exportPayload()
     } else if (auto text = readTextValue(approved, key)) {
         bytes = text->toUtf8();
         text->fill(QChar());
+    }
+    if (!stillApproved(masks, record.id)) {
+        if (bytes) {
+            bytes->fill(0);
+        }
+        reportInterrupted(record.id);
+        return;
     }
     if (!bytes) {
         m_inspector->setStatus(tr("Could not unlock the credential file."));
