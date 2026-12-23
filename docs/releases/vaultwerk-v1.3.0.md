@@ -83,7 +83,8 @@ The portable build has no uninstaller. Before you delete its folder, choose **Tu
 - Vaultwerk does not recognise every login form. If the mark does not appear, copy the password from Vaultwerk.
 - If the browser can't open the offer to save by itself, a number appears on the Vaultwerk icon. Click the icon.
 - An offer to save that you don't answer is dropped after 5 minutes, with a message that the password was not saved. Closing the browser drops it too, without a message.
-- If a website takes longer than about a minute to answer a sign-in or sign-up, Vaultwerk may not offer to save the password you typed. Add it in Vaultwerk by hand then.
+- If a website takes longer than about a minute to answer a sign-in, Vaultwerk may not offer to save the password you typed. Add it in Vaultwerk by hand then.
+- After a sign-up or a password change, Vaultwerk can't always tell whether the website accepted the password. Then only a number appears on the Vaultwerk icon. Click it, and save the password only if the website accepted it.
 - On some laptops, Windows does not tell programs that the PC goes to sleep. Vaultwerk then locks when the PC wakes, before it answers the browser. A sleep of less than a minute is not noticed.
 - The browser connection works only with your usual vault, not when Vaultwerk is started with **--data-directory**.
 - With Windows Hello protection on, keep the recovery key somewhere safe: you need it after replacing the PC, resetting Hello, or restoring on another machine.

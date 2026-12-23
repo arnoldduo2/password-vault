@@ -76,10 +76,10 @@ If the vault is locked, the list shows "Unlock Vaultwerk". An item with its own 
  +--------------------------------------+
 ```
 
-- It appears after a login or sign-up form is submitted, once the page moves on or the form goes away. A form that stays is watched for up to 60 seconds, as some sites take their time. A login is not offered if a password is asked for again.
-- **Sign-up or changed password:** always offered, also when the site then shows its login page. Only the same kind of form coming again counts as failed.
-- **More than one:** a second password takes the place of one that still waits only for the same user name or for none. Otherwise both wait, and the badge on the icon shows how many.
-- **Nobody answers:** after 5 minutes the password is dropped and a message says it was not saved.
+- It appears after a login or sign-up form is submitted, once the page moves on or the form goes away. A form that stays is watched for up to 60 seconds, as some sites take their time. A login is not offered if a password is asked for again, or if the user closes the form or opens "Forgot password" instead.
+- **Sign-up or changed password:** always offered, also when the site then shows its login page. If the same form is still there or comes again, nobody can tell whether the site accepted the password: some sites show it again after a success. Then only the badge on the icon says that it waits, and the prompt adds "Save it only if the website accepted it." Sending the form again replaces it.
+- **More than one:** a second password takes the place of one that still waits only for the same user name or for none. Otherwise both wait, and the badge on the icon shows how many. At most 3 wait for one site in a tab, and 10 in all; a message says so for any other. One click or key counts for one submission only, so a page can't fill the list by itself.
+- **Nobody answers:** after 5 minutes the password is dropped and a message says it was not saved. The message goes after another 5 minutes, or earlier if the browser stops the extension.
 - **Unknown login:** Save creates a personal account in the Standard tier.
 - **Known login, different password:** the prompt says "Update password" and asks for the PIN in Vaultwerk.
 - **Saved for another host of the same domain, different password:** the prompt has two buttons, "Save as a new login" (one click) and "Update the saved one" (PIN). It does not open by itself then: only the badge on the icon says that it waits, so that one host can't bring up what is saved for another.

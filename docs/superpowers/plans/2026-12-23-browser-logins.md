@@ -323,7 +323,7 @@ class BrowserBroker : public QObject { public:
   - `choose` without `canAdd` shows the logins by name and only "Update the saved one";
   - closing the prompt without a choice sends no `save`; when `save` itself answers `choose`, the choice is shown and the password is kept; `expired` gets new handles with a `save` without a choice and shows the choice again;
   - `ownVault` shows "Store this password in Vaultwerk itself." and drops the password;
-  - a login form that still shows its password field, also a locked one, is watched for up to 60 seconds and not offered if it stays; a sign-up or change counts as failed only if the same kind of form is still there, so one that ends on a login page is offered;
+  - a login form that still shows its password field, also a locked one, is watched for up to 60 seconds and not offered if it stays; a login form that goes away within a second of the user closing it is not offered either; a sign-up or change that ends on a login page is offered, and one whose form is still there or comes again waits on the badge with "Save it only if the website accepted it.";
   - a second password replaces a waiting one only for the same or an empty user name; a generated password waits from the moment it is filled; any offer without an answer ends with "The password for %1 was not saved.";
   - with only logins of another host of the domain, the badge appears and the popup does not open by itself;
   - a user name entered on the previous step is offered with the password, for the same tab and site, for 5 minutes;
