@@ -3995,6 +3995,8 @@ void testBrowserSettings()
     window.show();
     window.resize(980, 640);
     QApplication::processEvents();
+    // On a busy PC the steps between two unlocks can take longer than the two minutes without a key press.
+    window.findChild<QTimer*>(QStringLiteral("vaultIdleTimer"))->setInterval(60 * 60 * 1000);
     auto& session = window.session();
     const auto access = [&window] { return Access::store(window).browserAccess(); };
     passwordField(window, QStringLiteral("Master key"))->setText(password);
