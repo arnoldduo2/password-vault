@@ -58,6 +58,9 @@ public:
     quint64 epoch() const;
     // Also locks the window.
     void lockAll();
+    // Ends the browser's use when the PC slept or the time is over. It runs every `tickMs`, and is for calling before a
+    // decision too: after a sleep a request can come in before the timer does.
+    void checkTime();
     // For an open window whose time is over: the right master password starts it again. Wipes `password`.
     bool renew(QString& password);
 
@@ -66,8 +69,13 @@ public:
 
     // Whether the window shows a dialog or is in the middle of a change, so that nothing else may write.
     std::function<bool()> windowBusy;
-    // Tests shorten it.
+    // Tests shorten these.
     int limitMs = 4 * 60 * 60 * 1000;
+    int tickMs = 10 * 1000;
+    // Longer without a tick than this means that the PC slept.
+    int maxGapMs = 60 * 1000;
+    // Milliseconds that go on while the PC sleeps, and that setting the clock does not change. Tests replace it.
+    std::function<qint64()> clock;
 
 signals:
     void enabledChanged(bool on);
@@ -82,11 +90,20 @@ signals:
 
 private:
     void startTime();
+    void stopTime();
+    // The time is over: closes a kept catalog, and leaves an open window alone.
+    void endTime();
+    // Whether the PC slept since the last tick.
+    bool slept() const;
     void closeHeld();
     // Counts the epoch, and reports the state when it is another one.
     void changed();
 
+    // Active while the time runs. It can stand still while the PC sleeps, so checkTime() looks at m_end as well.
     QTimer* m_limit;
+    QTimer* m_tick;
+    qint64 m_end = 0;
+    qint64 m_lastTick = 0;
     CatalogStore* m_window = nullptr;
     std::unique_ptr<CatalogStore> m_held;
     std::vector<std::unique_ptr<CatalogStore>> m_retired;

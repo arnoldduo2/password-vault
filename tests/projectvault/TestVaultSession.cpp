@@ -89,6 +89,8 @@ private slots:
     void closesWhenOff();
     void turningOffClosesAKeptVault();
     void endsAfterTheLimit();
+    void endsAfterASleep();
+    void countsTheTimeAsleep();
     void renewsWithTheMasterPassword();
     void lockAllClosesEverything();
     void closesDuringARead();
@@ -249,6 +251,93 @@ void TestVaultSession::endsAfterTheLimit()
     QVERIFY(held);
     QTRY_VERIFY(!session.held());
     QVERIFY(!held->isOpen());
+}
+
+// A PC with Modern Standby can sleep without telling a desktop program (docs/project-vault-browser-design.md).
+void TestVaultSession::endsAfterASleep()
+{
+    QTemporaryDir directory;
+    VaultSession session;
+    QVERIFY(session.clock && session.clock() > 0);
+    qint64 now = 1000;
+    session.clock = [&now] { return now; };
+    session.tickMs = 20;
+    session.setEnabled(true);
+    Window window(session, openVault(directory));
+    const auto reopen = [&] {
+        QString error;
+        if (!window.store->open(Password, false, error)) {
+            qFatal("Reopening failed: %s", qPrintable(error));
+        }
+        session.windowUnlocked(window.store.get());
+    };
+
+    // Late ticks alone are no sleep, however many there are.
+    for (int i = 0; i < 5; ++i) {
+        now += 30 * 1000;
+        QTest::qWait(50);
+        QVERIFY(session.store());
+    }
+    now += 2 * 60 * 1000;
+    QTRY_VERIFY(!session.store());
+    QVERIFY(!session.windowOpen() && !session.held() && !window.store->isOpen());
+
+    // A kept vault too.
+    reopen();
+    window.lock();
+    auto* held = session.held();
+    QVERIFY(held);
+    now += 2 * 60 * 1000;
+    QTRY_VERIFY(!session.held());
+    QVERIFY(!held->isOpen());
+
+    // At once when it is asked for, without waiting for the timer. The window locking is no reason to keep the vault.
+    session.tickMs = 60 * 60 * 1000;
+    reopen();
+    now += 2 * 60 * 1000;
+    QVERIFY(!session.keeps());
+    session.checkTime();
+    QVERIFY(!session.store() && !window.store->isOpen());
+
+    // With the browser connection off this is not the session's business.
+    session.tickMs = 20;
+    session.setEnabled(false);
+    reopen();
+    now += 2 * 60 * 1000;
+    QTest::qWait(100);
+    QVERIFY(session.windowOpen());
+    session.setEnabled(true);
+    QVERIFY(session.store());
+}
+
+void TestVaultSession::countsTheTimeAsleep()
+{
+    QTemporaryDir directory;
+    VaultSession session;
+    qint64 now = 1000;
+    session.clock = [&now] { return now; };
+    session.tickMs = 20;
+    session.setEnabled(true);
+    Window window(session, openVault(directory));
+    // Naps that are too short to notice add up, although the timer of 4 hours has hardly started.
+    const auto end = now + session.limitMs;
+    while (now + 50 * 1000 < end) {
+        now += 50 * 1000;
+        session.checkTime();
+        QVERIFY(session.store());
+    }
+    now = end;
+    session.checkTime();
+    QVERIFY(!session.store());
+    // As after 4 hours of use: the window stays open.
+    QVERIFY(session.windowOpen());
+    now += 60 * 60 * 1000;
+    QTest::qWait(50);
+    QVERIFY(session.windowOpen());
+    auto password = Password;
+    QVERIFY(session.renew(password));
+    QTest::qWait(50);
+    QVERIFY(session.store());
 }
 
 void TestVaultSession::renewsWithTheMasterPassword()

@@ -9,17 +9,23 @@
 #include <QScopedValueRollback>
 #include <QTimer>
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
 namespace ProjectVault
 {
 VaultSession::VaultSession(QObject* parent)
     : QObject(parent)
+    // Includes the time asleep, unlike the clocks for time spent working ("Interrupt Time", Microsoft Learn).
+    , clock([] { return static_cast<qint64>(GetTickCount64()); })
     , m_limit(new QTimer(this))
+    , m_tick(new QTimer(this))
 {
     m_limit->setSingleShot(true);
-    connect(m_limit, &QTimer::timeout, this, [this] {
-        closeHeld();
-        changed();
-    });
+    connect(m_limit, &QTimer::timeout, this, &VaultSession::endTime);
+    connect(m_tick, &QTimer::timeout, this, &VaultSession::checkTime);
 }
 
 VaultSession::~VaultSession() = default;
@@ -68,7 +74,7 @@ void VaultSession::windowLocked(std::unique_ptr<CatalogStore> store)
 
 bool VaultSession::keeps() const
 {
-    return m_enabled && !m_locking && m_limit->isActive();
+    return m_enabled && !m_locking && m_limit->isActive() && !slept() && clock() < m_end;
 }
 
 CatalogStore* VaultSession::held() const
@@ -124,9 +130,29 @@ void VaultSession::lockAll()
         const QScopedValueRollback<bool> locking(m_locking, true);
         emit lockRequested();
     }
-    m_limit->stop();
+    stopTime();
     closeHeld();
     changed();
+}
+
+void VaultSession::checkTime()
+{
+    if (!m_limit->isActive()) {
+        return;
+    }
+    const bool afterSleep = slept();
+    m_lastTick = clock();
+    if (m_enabled && afterSleep) {
+        // As when Windows tells of the sleep: ScreenLockListener.
+        lockAll();
+    } else if (m_lastTick >= m_end) {
+        endTime();
+    }
+}
+
+bool VaultSession::slept() const
+{
+    return clock() - m_lastTick > maxGapMs;
 }
 
 bool VaultSession::renew(QString& password)
@@ -148,8 +174,24 @@ void VaultSession::notifyRecordsChanged()
 
 void VaultSession::startTime()
 {
+    m_lastTick = clock();
+    m_end = m_lastTick + limitMs;
     m_limit->start(limitMs);
+    m_tick->start(tickMs);
     emit unlocked();
+}
+
+void VaultSession::stopTime()
+{
+    m_limit->stop();
+    m_tick->stop();
+}
+
+void VaultSession::endTime()
+{
+    stopTime();
+    closeHeld();
+    changed();
 }
 
 void VaultSession::closeHeld()
