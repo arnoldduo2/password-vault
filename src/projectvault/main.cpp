@@ -96,6 +96,9 @@ int main(int argc, char* argv[])
         ProjectVault::ProjectVaultWidget window(catalogPath, directory);
         QObject::connect(&running, &ProjectVault::RunningInstance::showRequested, &window,
                          &ProjectVault::ProjectVaultWidget::bringForward);
+        if (!parser.isSet(dataDirectory)) {
+            window.keepBrowserRegistration();
+        }
         window.show();
         window.startUpdates();
 

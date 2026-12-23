@@ -139,6 +139,7 @@ private slots:
     void helperRefusesAnotherServer();
     void helperRelaysToItsOwnVaultwerk();
     void registersABrowser();
+    void repairsTheRegistration();
     void allowsOnlyOurExtension();
 };
 
@@ -543,6 +544,45 @@ void TestBridge::registersABrowser()
     unregisterBrowser(Browser::Brave, root);
     // The last browser takes the manifest with it.
     QVERIFY(!QFile::exists(manifest));
+    QSettings(QStringLiteral("HKEY_CURRENT_USER\\Software"), QSettings::NativeFormat).remove(root.section(QLatin1Char('\\'), 1));
+}
+
+void TestBridge::repairsTheRegistration()
+{
+    const auto root = QStringLiteral("Software\\VaultwerkTest-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const auto manifest = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)
+                          + QStringLiteral("/Vaultwerk/browser/com.vaultwerk.bridge.json");
+    const auto content = [&manifest] {
+        QFile file(manifest);
+        return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+    };
+    const auto old = QStringLiteral("C:/Old place/vaultwerk-bridge.exe");
+    // Any file does as the helper of the new place.
+    const auto here = QCoreApplication::applicationFilePath();
+    QString error;
+    // Left by a run that was cut off.
+    QFile::remove(manifest);
+
+    // Nobody turned it on: nothing is written.
+    repairRegistration(here, root);
+    QVERIFY(!QFile::exists(manifest));
+    QVERIFY(!isRegistered(Browser::Chrome, root));
+
+    QVERIFY2(registerBrowser(Browser::Chrome, old, error, root), qPrintable(error));
+    QVERIFY(isRegistered(Browser::Chrome, root));
+    repairRegistration(QStringLiteral("C:/No such place/vaultwerk-bridge.exe"), root);
+    QCOMPARE(content(), hostManifest(old));
+    repairRegistration(here, root);
+    QCOMPARE(content(), hostManifest(here));
+    QVERIFY(isRegistered(Browser::Chrome, root));
+    QVERIFY(!isRegistered(Browser::Edge, root) && !isRegistered(Browser::Brave, root));
+    // The file can be lost too.
+    QVERIFY(QFile::remove(manifest));
+    repairRegistration(here, root);
+    QCOMPARE(content(), hostManifest(here));
+
+    unregisterBrowser(Browser::Chrome, root);
+    QVERIFY(!isRegistered(Browser::Chrome, root));
     QSettings(QStringLiteral("HKEY_CURRENT_USER\\Software"), QSettings::NativeFormat).remove(root.section(QLatin1Char('\\'), 1));
 }
 

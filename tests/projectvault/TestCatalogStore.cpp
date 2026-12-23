@@ -203,6 +203,19 @@ void testBrowserAccess()
     const auto allowed = withNever(access, QStringLiteral("example.com"), false);
     require(!isNever(allowed, QStringLiteral("example.com")) && knowsToken(allowed, token), "a site is allowed again");
 
+    const auto paired = pairedBrowsers(access);
+    require(paired.size() == 2 && paired.first().id == first && paired.first().name == QStringLiteral("Chrome")
+                && paired.first().added == QDate::currentDate() && paired.last().name == QStringLiteral("Edge"),
+            "the paired browsers are listed");
+    require(neverSites(withNever(access, QStringLiteral("a.example.com"), true))
+                == QStringList({QStringLiteral("a.example.com"), QStringLiteral("example.com")}),
+            "the excluded sites are listed by name");
+    const auto off = withoutConnection(access);
+    require(!hasPin(off) && !pinMatches(off, pin) && !knowsToken(off, token) && pairedBrowsers(off).isEmpty()
+                && isNever(off, QStringLiteral("example.com"))
+                && off.value(QStringLiteral("later")).toString() == QStringLiteral("kept"),
+            "turning off forgets the PIN and the browsers, not the sites");
+
     const auto damaged = directory.filePath(QStringLiteral("damaged.kdbx"));
     writeFixture(damaged, password, {}, QStringLiteral("5"), {{QStringLiteral("Vaultwerk.Browser"), QStringLiteral("[1]")}});
     CatalogStore broken(damaged);

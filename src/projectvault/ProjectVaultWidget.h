@@ -8,6 +8,7 @@
 #include "AccessController.h"
 #include "AuditEngine.h"
 #include "Authenticator.h"
+#include "BrowserRegistration.h"
 #include "CatalogStore.h"
 #include "HelloProtection.h"
 #include "Navigation.h"
@@ -70,6 +71,9 @@ public:
     VaultSession& session();
     // Shows the window in front, also from the tray.
     void bringForward();
+    // Called by main() for the vault in the usual place only: once it is unlocked with the browser connection on, the
+    // registered browsers are pointed at this program. A copy with another data directory leaves them alone.
+    void keepBrowserRegistration();
 
 private:
     friend class ProjectVaultWidgetTestAccess; // tests replace m_publishOverride; production never sets it
@@ -103,6 +107,18 @@ private:
     HelloProvider& hello();
     // Runs `work`, which may show a Windows Hello prompt, with the current page disabled.
     void duringHelloPrompt(const std::function<void()>& work);
+    void refreshBrowserSettings();
+    void toggleBrowser();
+    void turnBrowserOn();
+    void turnBrowserOff();
+    void changeBrowserPin();
+    // Asks for a new Vaultwerk PIN, typed twice, and with `browsers` also for at least one browser. Empty when cancelled.
+    QString askNewPin(const QString& title, const QString& accept, QVector<Browser>* browsers = nullptr);
+    // Saves a change of the browser data and tells both sides, or says why it failed.
+    bool saveBrowserAccess(const QString& title, const QJsonObject& access);
+    QString bridgePath() const;
+    // The guide for leaving Google Password Manager.
+    void showLeavingGuide();
     void refreshSignInSettings();
     void saveRequirements(const QJsonObject& policy);
     void toggleHello();
@@ -279,6 +295,11 @@ private:
     // Tests have no tray, and no application to end.
     std::function<bool()> m_trayAvailable;
     std::function<void()> m_exit;
+    // Where the browsers are registered, and where the helper and the extension are. Tests replace both.
+    QString m_registryRoot;
+    QDir m_programFolder;
+    std::function<void(const QUrl&)> m_openFolder;
+    bool m_keepsRegistration = false;
     bool m_quitting = false;
     // Made on first use; tests put a fake here so Windows is never asked.
     std::unique_ptr<HelloProvider> m_hello;

@@ -391,6 +391,7 @@ private slots:
     void generatesAPassword();
     void unlocksThroughTheWindow();
     void approvesOneRequestAtATime();
+    void endsTheRequestOfARemovedBrowser();
     void checksAPassword();
     void limitsGuessing();
     void remembersNever();
@@ -1110,6 +1111,80 @@ void TestBrowserBroker::approvesOneRequestAtATime()
     QCOMPARE(errorOf(f.fill(handle)), QStringLiteral("cancelled"));
     f.prompt.answers = {Pin};
     QCOMPARE(errorOf(f.fill(f.handleFor(Example))), QStringLiteral("no error"));
+}
+
+void TestBrowserBroker::endsTheRequestOfARemovedBrowser()
+{
+    Fixture f;
+    f.add(Example, Origin, QStringLiteral("user"), Value);
+    QString error;
+    const auto access = f.store->browserAccess();
+    const auto change = [&](const QJsonObject& next) {
+        QVERIFY2(f.store->saveBrowserAccess(next, error), qPrintable(error));
+        f.session.notifyAccessChanged();
+    };
+    const auto remove = [&] { change(withoutBrowser(access, pairedBrowsers(access).first().id)); };
+
+    // During the prompt, which closes, and during Windows Hello, which can't be closed.
+    f.prompt.answers = {Pin};
+    f.prompt.onAsk = remove;
+    QCOMPARE(errorOf(f.fill(f.handleFor(Example))), QStringLiteral("notPaired"));
+    QCOMPARE(f.prompt.dismissals, 1);
+    change(access);
+    f.prompt.answers = {Pin};
+    f.onHello = remove;
+    auto reply = f.fill(f.handleFor(Example));
+    QCOMPARE(errorOf(reply), QStringLiteral("notPaired"));
+    QVERIFY(!reply.contains(QStringLiteral("password")));
+    // A save that waits for its approval writes nothing, and neither does one that is being written.
+    change(access);
+    f.prompt.answers = {Pin};
+    f.prompt.onAsk = remove;
+    QCOMPARE(errorOf(f.send(saveOf(QStringLiteral("user"), QStringLiteral("dummy new value")))), QStringLiteral("notPaired"));
+    change(access);
+    const auto before = f.store->records().size();
+    QTimer::singleShot(0, &f.context, remove);
+    QCOMPARE(errorOf(f.send(saveOf(QStringLiteral("someone"), QStringLiteral("dummy new value"), QStringLiteral("https://new.test")))),
+             QStringLiteral("notPaired"));
+    QCOMPARE(f.store->records().size(), before);
+    // The same for an item with its own password, whose new file goes away again.
+    change(access);
+    const auto own = f.add(QStringLiteral("Own"), QStringLiteral("https://own.test"), QStringLiteral("own"), Value, true);
+    const auto files = [&f] { return f.store->payloadDirectory().entryList({QStringLiteral("*.kdbx")}, QDir::Files).size(); };
+    const auto filesBefore = files();
+    QTimer timer;
+    QObject::connect(&timer, &QTimer::timeout, &f.context, [&] {
+        if (files() > filesBefore) {
+            timer.stop();
+            remove();
+        }
+    });
+    f.prompt.answers = {Pin, OwnPassword};
+    f.prompt.onAsk = [&timer] { timer.start(0); };
+    QCOMPARE(errorOf(f.send(saveOf(QStringLiteral("own"), QStringLiteral("dummy new value"), QStringLiteral("https://own.test")))),
+             QStringLiteral("notPaired"));
+    QVERIFY(!timer.isActive());
+    QCOMPARE(f.storedOwn(own), Value);
+    QCOMPARE(files(), filesBefore);
+
+    // Another change leaves a request alone.
+    change(access);
+    f.prompt.answers = {Pin};
+    f.prompt.dismissals = 0;
+    f.prompt.onAsk = [&] { change(withNever(access, QStringLiteral("other.test"), true)); };
+    QCOMPARE(errorOf(f.fill(f.handleFor(Example))), QStringLiteral("no error"));
+    QCOMPARE(f.prompt.dismissals, 0);
+
+    // The Settings page is told what a browser changes.
+    int told = 0;
+    QObject::connect(&f.session, &VaultSession::accessChanged, &f.context, [&told] { ++told; });
+    QCOMPARE(errorOf(f.send(Fixture::request(QStringLiteral("never"), {{QStringLiteral("origin"), Origin}}))),
+             QStringLiteral("no error"));
+    QCOMPARE(told, 1);
+    f.prompt.answers = {Password};
+    QCOMPARE(errorOf(f.send({{QStringLiteral("type"), QStringLiteral("pair")},
+                             {QStringLiteral("browser"), QStringLiteral("Edge")}})), QStringLiteral("no error"));
+    QCOMPARE(told, 2);
 }
 
 void TestBrowserBroker::checksAPassword()

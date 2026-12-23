@@ -103,7 +103,9 @@ private:
     Outcome saveNew(const QJsonObject& request);
     Outcome update(const CatalogRecord& known, const QJsonObject& request);
     Outcome never(const QJsonObject& request);
-    bool isPaired(const QJsonObject& request) const;
+    bool isPaired(const QString& token) const;
+    // Whether the browser of the running request was removed in Settings since it asked.
+    bool activeRemoved() const;
     // Those of the same host, or else those of other hosts of the domain.
     Known knownLogins(const QJsonObject& request) const;
     // Whether there is nothing to choose: one login of this very host.
@@ -135,6 +137,8 @@ private:
     QHash<QUuid, Guesses> m_guesses;
     // The client whose request is being approved: one at a time.
     std::optional<quint64> m_active;
+    // Empty for `pair`.
+    QString m_activeToken;
     bool m_activeLeft = false;
     quint64 m_epoch = 0;
     int m_wrongPins = 0;

@@ -5,13 +5,17 @@
 #ifndef PROJECTVAULT_SETTINGSPAGE_H
 #define PROJECTVAULT_SETTINGSPAGE_H
 
+#include "BrowserAccess.h"
 #include "SignInPolicy.h"
 
 #include <QJsonObject>
 #include <QWidget>
 
+#include <functional>
+
 class QCheckBox;
 class QLabel;
+class QLineEdit;
 class QPushButton;
 class QVBoxLayout;
 
@@ -33,6 +37,17 @@ public:
     void setHello(bool vaultOpen, bool enabled, const QString& unavailable);
     // Fills the sign-in grid. A factor that is not set up cannot be ticked.
     void setRequirements(bool vaultOpen, const QJsonObject& policy, bool helloOn, bool authenticatorEnrolled);
+    struct BrowserConnection
+    {
+        bool vaultOpen = false;
+        bool on = false;
+        QStringList registered;
+        QVector<PairedBrowser> paired;
+        QStringList neverSites;
+        // Empty when the extension is not there.
+        QString extensionFolder;
+    };
+    void setBrowserConnection(const BrowserConnection& connection);
     // `status` is what the updater has to say; `available` offers the found update.
     void setUpdates(bool enabled, bool busy, bool automatic, bool available, const QString& status);
 
@@ -46,6 +61,13 @@ signals:
     void helloToggleRequested();
     // The stored policy with the ticks of the grid applied.
     void requirementsSaveRequested(const QJsonObject& policy);
+    void browserToggleRequested();
+    void browserPinRequested();
+    void browserLockRequested();
+    void browserRemoveRequested(const QUuid& id);
+    void neverSiteRemoveRequested(const QString& host);
+    void extensionFolderRequested();
+    void leaveGoogleRequested();
     void themeToggleRequested();
     void updateCheckRequested();
     void automaticUpdatesToggled(bool on);
@@ -56,8 +78,26 @@ private:
     QVBoxLayout* addSection(const QString& title, const QString& description);
     QPushButton* addButton(QVBoxLayout* section, const QString& text);
     void addRequirementsSection();
+    void addBrowserSection();
+    // One line of the Browser card with its Remove button, which `remove` is connected to.
+    void addBrowserRow(QVBoxLayout* rows,
+                       const QString& name,
+                       const QString& detail,
+                       const QString& accessible,
+                       const std::function<void()>& remove);
 
     QVBoxLayout* m_sections = nullptr;
+    QVBoxLayout* m_browser = nullptr;
+    QLabel* m_browserStatus = nullptr;
+    QPushButton* m_browserToggle = nullptr;
+    // Shown only while the connection is on.
+    QWidget* m_browserDetails = nullptr;
+    // Made anew for every change.
+    QWidget* m_browserRows = nullptr;
+    QLabel* m_extensionSteps = nullptr;
+    QLineEdit* m_extensionFolder = nullptr;
+    QPushButton* m_openExtension = nullptr;
+    QPushButton* m_leaveGoogle = nullptr;
     QPushButton* m_saveBackup = nullptr;
     QPushButton* m_import = nullptr;
     QPushButton* m_theme = nullptr;

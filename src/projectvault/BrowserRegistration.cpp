@@ -29,7 +29,6 @@ namespace
 const auto HostName = QStringLiteral("com.vaultwerk.bridge");
 // Follows from "key" in extension/manifest.json.
 const auto ExtensionId = QStringLiteral("agnnphjoeifpghfioeffabcnmheopjng");
-constexpr Browser AllBrowsers[] = {Browser::Chrome, Browser::Edge, Browser::Brave};
 
 std::wstring registryKey(Browser browser, const QString& root)
 {
@@ -45,13 +44,37 @@ QString manifestPath()
         .filePath(QStringLiteral("Vaultwerk/browser/%1.json").arg(HostName));
 }
 
+} // namespace
+
 bool isRegistered(Browser browser, const QString& root)
 {
     return RegGetValueW(HKEY_CURRENT_USER, registryKey(browser, root).c_str(), nullptr, RRF_RT_REG_SZ, nullptr, nullptr,
                         nullptr)
            == ERROR_SUCCESS;
 }
-} // namespace
+
+QString browserName(Browser browser)
+{
+    return browser == Browser::Chrome ? QStringLiteral("Chrome")
+           : browser == Browser::Edge ? QStringLiteral("Edge")
+                                      : QStringLiteral("Brave");
+}
+
+void repairRegistration(const QString& bridgePath, const QString& root)
+{
+    QFile file(manifestPath());
+    if (!QFile::exists(bridgePath) || (file.open(QIODevice::ReadOnly) && file.readAll() == hostManifest(bridgePath))) {
+        return;
+    }
+    file.close();
+    for (const auto browser : AllBrowsers) {
+        if (isRegistered(browser, root)) {
+            // Tried again at the next unlock when it fails.
+            QString ignored;
+            registerBrowser(browser, bridgePath, ignored, root);
+        }
+    }
+}
 
 QByteArray hostManifest(const QString& bridgePath)
 {

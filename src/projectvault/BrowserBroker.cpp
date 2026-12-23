@@ -200,6 +200,11 @@ BrowserBroker::BrowserBroker(VaultSession& session, HelloProvider& hello, Browse
             m_prompt.dismiss();
         }
     });
+    connect(&m_session, &VaultSession::accessChanged, this, [this] {
+        if (m_active && activeRemoved()) {
+            m_prompt.dismiss();
+        }
+    });
 }
 
 void BrowserBroker::handle(quint64 client, const QJsonObject& request, std::function<void(QJsonObject)> reply)
@@ -240,7 +245,8 @@ BrowserBroker::Outcome BrowserBroker::answer(quint64 client, const QString& type
     }
     const bool pairing = type == QStringLiteral("pair");
     if (!pairing) {
-        if (text(request, TokenField).isEmpty() || (m_session.catalog() && !isPaired(request))) {
+        const auto token = text(request, TokenField);
+        if (token.isEmpty() || (m_session.catalog() && !isPaired(token))) {
             return {{}, NotPaired};
         }
     }
@@ -259,9 +265,13 @@ BrowserBroker::Outcome BrowserBroker::answer(quint64 client, const QString& type
         return {{}, Busy};
     }
     m_active = client;
+    m_activeToken = pairing ? QString() : text(request, TokenField);
     m_activeLeft = false;
     m_epoch = m_session.epoch();
-    const auto done = qScopeGuard([this] { m_active.reset(); });
+    const auto done = qScopeGuard([this] {
+        m_active.reset();
+        m_activeToken.clear();
+    });
     if (unlocking) {
         return unlock();
     }
@@ -288,16 +298,20 @@ BrowserBroker::Outcome BrowserBroker::status(const QJsonObject& request) const
                           m_session.store() ? QStringLiteral("unlocked") : QStringLiteral("locked"));
     // Not known while everything is locked: the paired browsers are in the catalog.
     if (m_session.catalog()) {
-        outcome.fields.insert(QStringLiteral("paired"), isPaired(request));
+        outcome.fields.insert(QStringLiteral("paired"), isPaired(text(request, TokenField)));
     }
     return outcome;
 }
 
-bool BrowserBroker::isPaired(const QJsonObject& request) const
+bool BrowserBroker::isPaired(const QString& token) const
 {
     const auto* catalog = m_session.catalog();
-    return catalog
-           && knowsToken(catalog->browserAccess(), QByteArray::fromBase64(text(request, TokenField).toLatin1()));
+    return catalog && knowsToken(catalog->browserAccess(), QByteArray::fromBase64(token.toLatin1()));
+}
+
+bool BrowserBroker::activeRemoved() const
+{
+    return !m_activeToken.isEmpty() && m_session.catalog() && !isPaired(m_activeToken);
 }
 
 BrowserBroker::Outcome BrowserBroker::unlock()
@@ -344,6 +358,7 @@ BrowserBroker::Outcome BrowserBroker::pair(const QJsonObject& request)
     if (!store->saveBrowserAccess(withBrowser(store->browserAccess(), name, token), error)) {
         return {{}, Failed};
     }
+    m_session.notifyAccessChanged();
     Outcome outcome;
     outcome.fields.insert(TokenField, QString::fromLatin1(token.toBase64()));
     token.fill(0);
@@ -622,7 +637,11 @@ BrowserBroker::Outcome BrowserBroker::never(const QJsonObject& request)
     auto* store = m_session.store();
     QString error;
     const auto host = parseSite(text(request, OriginField))->host;
-    return {{}, store->saveBrowserAccess(withNever(store->browserAccess(), host, true), error) ? QString() : Failed};
+    if (!store->saveBrowserAccess(withNever(store->browserAccess(), host, true), error)) {
+        return {{}, Failed};
+    }
+    m_session.notifyAccessChanged();
+    return {};
 }
 
 BrowserBroker::Outcome BrowserBroker::save(quint64 client, const QJsonObject& request)
@@ -705,12 +724,12 @@ QString BrowserBroker::storeShared(const std::optional<QUuid>& known, CatalogRec
     const auto vault = m_session.store()->sharedVault();
     const auto staged = stageSharedPassword(directory, vault, payloadForRecord(record).entryId,
                                             KeyAccess(*m_session.store()).key(), value, record.hasPayload, true);
-    // A browser that leaves now does not take the save back.
-    if (m_session.epoch() != m_epoch) {
+    // A browser that leaves now does not take the save back; one that was removed in Settings has no more say.
+    if (m_session.epoch() != m_epoch || activeRemoved()) {
         if (staged) {
             discardSharedVault(directory, staged->generation);
         }
-        return Locked;
+        return m_session.epoch() != m_epoch ? Locked : NotPaired;
     }
     if (!staged) {
         return Failed;
@@ -777,6 +796,9 @@ QString BrowserBroker::storeOwn(const CatalogRecord& known, const ApprovalReques
     };
     if (m_session.epoch() != m_epoch) {
         return discard(Locked);
+    }
+    if (activeRemoved()) {
+        return discard(NotPaired);
     }
     if (changedMeanwhile()) {
         return discard(Busy);
@@ -921,6 +943,9 @@ QString BrowserBroker::interrupted() const
 {
     // The PC can have slept during it.
     m_session.checkTime();
-    return m_session.epoch() != m_epoch ? Locked : m_activeLeft ? Cancelled : QString();
+    return m_session.epoch() != m_epoch ? Locked
+           : m_activeLeft               ? Cancelled
+           : activeRemoved()            ? NotPaired
+                                        : QString();
 }
 } // namespace ProjectVault

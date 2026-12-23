@@ -40,6 +40,37 @@ for (const id of BUTTONS) {
   element(id).addEventListener("click", () => port.postMessage({ do: id }));
 }
 
+// --- The browser's own offer to save passwords ---
+
+const saving = chrome.privacy.services.passwordSavingEnabled;
+
+async function showSaving() {
+  const { value, levelOfControl } = await saving.get({});
+  const ours = ["controllable_by_this_extension", "controlled_by_this_extension"].includes(levelOfControl);
+  element("saving").checked = !value;
+  element("saving").disabled = !ours;
+  let note = "";
+  if (!ours && !value) {
+    note = "The browser does not offer to save passwords. Vaultwerk can't change this.";
+  } else if (levelOfControl === "controlled_by_other_extensions") {
+    note = "Another extension decides this, so Vaultwerk can't change it.";
+  } else if (!ours) {
+    note = "The browser's settings don't let Vaultwerk change this. Turn it off there yourself.";
+  }
+  element("saving-note").textContent = note;
+}
+
+element("saving").addEventListener("change", async ({ target }) => {
+  try {
+    // Given back, not turned on: the browser then does what the user had chosen there.
+    await (target.checked ? saving.set({ value: false }) : saving.clear({}));
+  } finally {
+    // Shows what the browser made of it.
+    await showSaving();
+  }
+});
+await showSaving();
+
 // The user can change or remove the keys in the browser's settings.
 const { shortcut } = (await chrome.commands.getAll()).find(({ name }) => name === "show-logins") ?? {};
 if (shortcut) {

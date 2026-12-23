@@ -172,6 +172,11 @@ void VaultSession::notifyRecordsChanged()
     emit recordsChanged();
 }
 
+void VaultSession::notifyAccessChanged()
+{
+    emit accessChanged();
+}
+
 void VaultSession::startTime()
 {
     m_lastTick = clock();

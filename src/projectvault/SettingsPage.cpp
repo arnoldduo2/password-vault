@@ -3,12 +3,16 @@
  */
 
 #include "SettingsPage.h"
+#include "ElidedLabel.h"
 
 #include <QCheckBox>
+#include <QDir>
 #include <QFrame>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QLineEdit>
+#include <QLocale>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QVBoxLayout>
@@ -82,6 +86,7 @@ SettingsPage::SettingsPage(QWidget* parent)
     connect(m_hello, &QPushButton::clicked, this, &SettingsPage::helloToggleRequested);
 
     addRequirementsSection();
+    addBrowserSection();
 
     auto* appearance = addSection(tr("Appearance"), tr("Ctrl+Shift+T switches between the light and dark theme."));
     m_theme = addButton(appearance, tr("Switch to dark mode"));
@@ -169,6 +174,129 @@ void SettingsPage::addRequirementsSection()
         }
         emit requirementsSaveRequested(policy);
     });
+}
+
+void SettingsPage::addBrowserSection()
+{
+    m_browser = addSection(
+        tr("Browser"),
+        tr("While Vaultwerk is unlocked for the browser, its key stays in memory for up to 4 hours. Don't use your "
+           "Windows PIN as the Vaultwerk PIN. Filling asks for the Vaultwerk PIN and Windows Hello, not for the "
+           "Authenticator code."));
+    m_browserStatus = plainLabel({}, QStringLiteral("browserStatus"));
+    m_browser->addWidget(m_browserStatus);
+    m_browserToggle = addButton(m_browser, tr("Turn on the browser connection"));
+    connect(m_browserToggle, &QPushButton::clicked, this, &SettingsPage::browserToggleRequested);
+
+    m_browserDetails = new QWidget();
+    auto* details = new QVBoxLayout(m_browserDetails);
+    details->setContentsMargins(0, 0, 0, 0);
+    details->setSpacing(8);
+    connect(addButton(details, tr("Change PIN")), &QPushButton::clicked, this, &SettingsPage::browserPinRequested);
+    connect(addButton(details, tr("Lock now")), &QPushButton::clicked, this, &SettingsPage::browserLockRequested);
+    m_browserRows = new QWidget();
+    details->addWidget(m_browserRows);
+    m_extensionSteps = plainLabel({}, QStringLiteral("muted"));
+    details->addWidget(m_extensionSteps);
+    m_extensionFolder = new QLineEdit();
+    m_extensionFolder->setObjectName(QStringLiteral("extensionFolder"));
+    m_extensionFolder->setAccessibleName(tr("Folder of the extension"));
+    m_extensionFolder->setReadOnly(true);
+    details->addWidget(m_extensionFolder);
+    m_openExtension = addButton(details, tr("Open folder"));
+    connect(m_openExtension, &QPushButton::clicked, this, &SettingsPage::extensionFolderRequested);
+    m_browser->addWidget(m_browserDetails);
+
+    m_leaveGoogle = addButton(m_browser, tr("Leave Google Password Manager"));
+    connect(m_leaveGoogle, &QPushButton::clicked, this, &SettingsPage::leaveGoogleRequested);
+    setBrowserConnection({});
+}
+
+void SettingsPage::addBrowserRow(QVBoxLayout* rows,
+                                 const QString& name,
+                                 const QString& detail,
+                                 const QString& accessible,
+                                 const std::function<void()>& remove)
+{
+    auto* row = new QHBoxLayout();
+    row->setSpacing(12);
+    auto* shown = new ElidedLabel(QStringLiteral("browserRow"));
+    shown->setFullText(name);
+    row->addWidget(shown, 1);
+    if (!detail.isEmpty()) {
+        auto* more = plainLabel(detail, QStringLiteral("muted"));
+        more->setWordWrap(false);
+        row->addWidget(more);
+    }
+    auto* button = new QPushButton(tr("Remove"));
+    button->setCursor(Qt::PointingHandCursor);
+    button->setAccessibleName(accessible);
+    connect(button, &QPushButton::clicked, this, remove);
+    row->addWidget(button);
+    rows->addLayout(row);
+}
+
+void SettingsPage::setBrowserConnection(const BrowserConnection& connection)
+{
+    const bool on = connection.vaultOpen && connection.on;
+    m_browserStatus->setText(!connection.vaultOpen              ? tr("Unlock your vault to change this.")
+                             : !on                              ? tr("Off.")
+                             : connection.registered.isEmpty() ? tr("On, but no browser is registered. Turn it off and "
+                                                                    "on again to choose your browsers.")
+                                                                : tr("On. Registered for: %1.")
+                                                                      .arg(connection.registered.join(QStringLiteral(", "))));
+    m_browserToggle->setText(on ? tr("Turn off the browser connection") : tr("Turn on the browser connection"));
+    m_browserToggle->setEnabled(connection.vaultOpen);
+    m_leaveGoogle->setEnabled(connection.vaultOpen);
+
+    auto* before = m_browserRows;
+    const auto* focused = window()->focusWidget();
+    const bool hadFocus = focused && before->isAncestorOf(focused);
+    m_browserRows = new QWidget();
+    auto* rows = new QVBoxLayout(m_browserRows);
+    rows->setContentsMargins(0, 0, 0, 0);
+    rows->setSpacing(8);
+    if (on) {
+        rows->addWidget(plainLabel(connection.paired.isEmpty() ? tr("No browser is connected yet.") : tr("Connected browsers"),
+                                   QStringLiteral("muted")));
+        for (const auto& browser : connection.paired) {
+            addBrowserRow(rows, browser.name,
+                          tr("Since %1").arg(QLocale().toString(browser.added, QLocale::ShortFormat)),
+                          tr("Remove the browser %1").arg(browser.name),
+                          [this, id = browser.id] { emit browserRemoveRequested(id); });
+        }
+        if (!connection.neverSites.isEmpty()) {
+            rows->addWidget(plainLabel(tr("Passwords are never saved for these sites"), QStringLiteral("muted")));
+            for (const auto& host : connection.neverSites) {
+                addBrowserRow(rows, host, {}, tr("Remove the site %1").arg(host),
+                              [this, host] { emit neverSiteRemoveRequested(host); });
+            }
+        }
+    }
+    delete m_browserDetails->layout()->replaceWidget(before, m_browserRows);
+    // Not at once: this can run from the click on one of its buttons.
+    before->hide();
+    before->deleteLater();
+    m_browserRows->show();
+    m_browserDetails->setVisible(on);
+    if (hadFocus) {
+        auto* next = m_browserRows->findChild<QPushButton*>();
+        (next && on ? next : m_browserToggle)->setFocus();
+    }
+
+    const bool found = !connection.extensionFolder.isEmpty();
+    m_extensionSteps->setText(
+        found ? tr("To install the extension:\n"
+                   "1. In the browser, open chrome://extensions, edge://extensions or brave://extensions.\n"
+                   "2. Turn on Developer mode.\n"
+                   "3. Choose Load unpacked and pick this folder. The browser goes on using it, so leave it there.\n"
+                   "4. Open Vaultwerk from the browser's toolbar and choose Connect this browser.")
+              : tr("The extension is missing. It belongs in the folder \"extension\" next to Vaultwerk; install "
+                   "Vaultwerk again to get it."));
+    m_extensionFolder->setText(QDir::toNativeSeparators(connection.extensionFolder));
+    m_extensionFolder->setCursorPosition(0);
+    m_extensionFolder->setVisible(found);
+    m_openExtension->setVisible(found);
 }
 
 void SettingsPage::setRequirements(bool vaultOpen,

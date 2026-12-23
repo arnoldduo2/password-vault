@@ -362,3 +362,4 @@ class BrowserBroker : public QObject { public:
 - The app registers the browsers when the connection is turned on, not the setup, because it is off by default. Uninstalling removes them.
 - The save prompt is the extension's toolbar popup, not a box in the page, which a website could cover. It needs Chrome 127 or newer.
 - A fill does not ask for the Authenticator code, even where Reveal does, because the design asks for PIN and Hello.
+- The browsers' entries are put right at an unlock, not at the start: whether the connection is on is in the locked vault. Only a Vaultwerk started without `--data-directory` does it, and only for browsers that are registered already.

@@ -77,6 +77,61 @@ test("says when the browser connection is not set up", async ({ browserApp }) =>
   await expect(popup.getByRole("button")).toHaveText(["Try again"]);
 });
 
+const SWITCH = "Stop the browser offering to save passwords";
+const saving = (app) => app.fake(() => chrome.privacy.services.passwordSavingEnabled.get({}));
+
+test("the switch stops the browser offering to save passwords, and gives it back", async ({ browserApp }) => {
+  await browserApp.start();
+  let popup = await browserApp.openPopup();
+  const toggle = () => popup.getByRole("checkbox", { name: SWITCH });
+  await expect(toggle()).toBeEnabled();
+  await expect(toggle()).not.toBeChecked();
+  // Nothing changes before the user's click.
+  expect(await saving(browserApp)).toMatchObject({ value: true, levelOfControl: "controllable_by_this_extension" });
+  await toggle().click();
+  await expect(toggle()).toBeChecked();
+  await expect.poll(() => saving(browserApp)).toMatchObject({
+    value: false, levelOfControl: "controlled_by_this_extension",
+  });
+  // Card saving is not Vaultwerk's business yet.
+  expect(await browserApp.fake(() => chrome.privacy.services.autofillCreditCardEnabled.get({}))).toMatchObject({
+    value: true, levelOfControl: "controllable_by_this_extension",
+  });
+
+  await popup.close();
+  popup = await browserApp.openPopup();
+  await expect(toggle()).toBeChecked();
+  await toggle().click();
+  await expect(toggle()).not.toBeChecked();
+  await expect.poll(() => saving(browserApp)).toMatchObject({
+    value: true, levelOfControl: "controllable_by_this_extension",
+  });
+});
+
+for (const [levelOfControl, value, text] of [
+  ["not_controllable", true, "The browser's settings don't let Vaultwerk change this. Turn it off there yourself."],
+  ["controlled_by_other_extensions", true, "Another extension decides this, so Vaultwerk can't change it."],
+  ["not_controllable", false, "The browser does not offer to save passwords. Vaultwerk can't change this."],
+]) {
+  test(`the switch is locked and says why: ${levelOfControl}, ${value}`, async ({ browserApp }) => {
+    await browserApp.start();
+    const popup = await browserApp.context.newPage();
+    // Only a policy or another extension could cause this for real.
+    await popup.addInitScript((details) => {
+      window.changes = 0;
+      const setting = chrome.privacy.services.passwordSavingEnabled;
+      setting.get = async () => details;
+      setting.set = setting.clear = async () => ++window.changes;
+    }, { levelOfControl, value });
+    await popup.goto(`chrome-extension://${EXTENSION_ID}/popup.html`);
+    const toggle = popup.getByRole("checkbox", { name: SWITCH });
+    await expect(toggle).toBeDisabled();
+    await expect(toggle).toBeChecked({ checked: !value });
+    await expect(toggle).toHaveAccessibleDescription(text);
+    expect(await popup.evaluate(() => window.changes)).toBe(0);
+  });
+}
+
 test("a status that does not come shows an error after 5 seconds", async ({ browserApp }) => {
   await browserApp.start({ clock: true, silent: ["status"] });
   const popup = await browserApp.openPopup();

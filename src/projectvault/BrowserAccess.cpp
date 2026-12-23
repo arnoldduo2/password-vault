@@ -23,6 +23,8 @@ const auto SaltKey = QStringLiteral("salt");
 const auto HashKey = QStringLiteral("hash");
 const auto BrowsersKey = QStringLiteral("browsers");
 const auto IdKey = QStringLiteral("id");
+const auto NameKey = QStringLiteral("name");
+const auto AddedKey = QStringLiteral("added");
 const auto TokenKey = QStringLiteral("token");
 const auto NeverKey = QStringLiteral("never");
 constexpr int MinPinDigits = 6;
@@ -116,8 +118,8 @@ QJsonObject withBrowser(QJsonObject access, const QString& name, const QByteArra
 {
     auto browsers = access.value(BrowsersKey).toArray();
     browsers.append(QJsonObject{{IdKey, QUuid::createUuid().toString(QUuid::WithoutBraces)},
-                                {QStringLiteral("name"), name},
-                                {QStringLiteral("added"), QDate::currentDate().toString(Qt::ISODate)},
+                                {NameKey, name},
+                                {AddedKey, QDate::currentDate().toString(Qt::ISODate)},
                                 {TokenKey, tokenHash(token)}});
     access.insert(BrowsersKey, browsers);
     return access;
@@ -169,5 +171,35 @@ QJsonObject withNever(QJsonObject access, const QString& host, bool never)
 bool isNever(const QJsonObject& access, const QString& host)
 {
     return access.value(NeverKey).toArray().contains(host.toLower());
+}
+
+QVector<PairedBrowser> pairedBrowsers(const QJsonObject& access)
+{
+    QVector<PairedBrowser> paired;
+    const auto browsers = access.value(BrowsersKey).toArray();
+    for (const auto& item : browsers) {
+        const auto browser = item.toObject();
+        paired.append({QUuid(browser.value(IdKey).toString()), browser.value(NameKey).toString(),
+                       QDate::fromString(browser.value(AddedKey).toString(), Qt::ISODate)});
+    }
+    return paired;
+}
+
+QStringList neverSites(const QJsonObject& access)
+{
+    QStringList sites;
+    const auto stored = access.value(NeverKey).toArray();
+    for (const auto& site : stored) {
+        sites.append(site.toString());
+    }
+    sites.sort();
+    return sites;
+}
+
+QJsonObject withoutConnection(QJsonObject access)
+{
+    access.remove(PinKey);
+    access.remove(BrowsersKey);
+    return access;
 }
 } // namespace ProjectVault
