@@ -8,6 +8,7 @@
 
 import { launch, unlock } from "./connection.js";
 import { isOwnPage, isSamePage, isWholeSite, pageOf } from "./pages.js";
+import { rememberUsername } from "./save.js";
 import { onState } from "./transport.js";
 import { ask } from "./vault.js";
 
@@ -109,6 +110,10 @@ export async function takeLogin(sender, name) {
   const { login } = list;
   lists.delete(name);
   list.login = null;
+  if (login) {
+    // For a page that later asks for the password, or a new one, without saying whose it is.
+    rememberUsername(page, login.username);
+  }
   return login;
 }
 

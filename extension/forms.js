@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-// Finds login forms in a page. A content script, loaded before content.js, which uses what this declares.
+// Finds login forms in a page. A content script, loaded before content.js and notice.js, which use what this declares.
+
+// Only a page that is https all the way up, of one origin and not sandboxed.
+const isAllowedPage =
+  self.origin === location.origin &&
+  location.protocol === "https:" &&
+  [...location.ancestorOrigins].every((origin) => origin === location.origin);
 
 const { findForms, fillField, isShown } = (() => {
   const TEXT_TYPES = new Set(["text", "email", "tel", "url", ""]);

@@ -9,6 +9,7 @@ const TEXTS = {
   disconnected: "The connection to Vaultwerk was lost.",
   expired: "That took too long. Try again.",
   hostMissing: "Vaultwerk is not set up for this browser. Turn on the browser connection in Vaultwerk's settings.",
+  limit: "Vaultwerk no longer compares passwords for this login until the next unlock.",
   locked: "Vaultwerk is locked.",
   notPaired: "This browser is not connected to your vault yet.",
   notRunning: "Vaultwerk is not running.",

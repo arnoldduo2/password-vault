@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8"><title>One page application</title></head>
+  <body>
+    <div id="view"></div>
+    <script>
+      // ?then=gone (signed in), fail (the form stays), second (only the second try works) or swap (a second step in the
+      // same page); no page load at all.
+      const then = new URLSearchParams(location.search).get("then");
+      let tried = false;
+      const view = document.getElementById("view");
+      function askPassword(withUser) {
+        view.innerHTML = `
+          ${withUser ? `<div><input id="user" name="username"></div>` : ""}
+          <div><input id="pass" type="password"></div>
+          <div><button id="show" type="button">Show</button><button id="go" type="button">Continue</button></div>`;
+        document.getElementById("show").onclick = () => (document.getElementById("pass").type = "text");
+        document.getElementById("go").onclick = () => {
+          if (then === "fail" || (then === "second" && !tried)) {
+            tried = true;
+            view.append("Wrong password.");
+          } else {
+            setTimeout(() => (view.textContent = "Signed in."), 300);
+          }
+        };
+      }
+      if (then === "swap") {
+        view.innerHTML = `<form><input id="user" name="username" autocomplete="username"><button>Next</button></form>`;
+        view.firstChild.onsubmit = (event) => {
+          event.preventDefault();
+          askPassword(false);
+        };
+      } else {
+        askPassword(true);
+      }
+    </script>
+  </body>
+</html>

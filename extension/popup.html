@@ -16,6 +16,17 @@
       <button id="refresh" type="button" hidden>Try again</button>
       <p id="shortcut" class="quiet" hidden></p>
     </main>
+    <main id="prompt" aria-labelledby="title" hidden>
+      <h1 id="title"></h1>
+      <p id="site" class="quiet"></p>
+      <p id="note" role="status"></p>
+      <p id="name"><label for="username">Username</label><input id="username" type="text" maxlength="1024" autocomplete="off" spellcheck="false"></p>
+      <fieldset id="choices"><legend id="question"></legend></fieldset>
+      <button id="main" type="button" class="main"></button>
+      <button id="second" type="button"></button>
+      <button id="later" type="button">Not now</button>
+      <button id="never" type="button">Never here</button>
+    </main>
     <script type="module" src="popup.js"></script>
   </body>
 </html>

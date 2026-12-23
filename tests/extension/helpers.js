@@ -70,6 +70,18 @@ class Browser {
     return popup;
   }
 
+  async closeToolbarPopup() {
+    const session = await this.context.newCDPSession(this.context.pages()[0]);
+    const { targetInfos } = await session.send("Target.getTargets");
+    for (const { url, attached, targetId } of targetInfos) {
+      if (url.endsWith("/popup.html") && !attached) {
+        await session.send("Target.closeTarget", { targetId });
+      }
+    }
+    await session.detach();
+    await expect.poll(() => this.toolbarPopup()).toBeNull();
+  }
+
   // What the real toolbar popup shows, or null while it is not open.
   async toolbarPopup() {
     const session = await this.context.newCDPSession(this.context.pages()[0]);

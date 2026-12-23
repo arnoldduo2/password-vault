@@ -90,6 +90,39 @@ button:disabled {
   margin-bottom: 8px;
 }
 
+#site {
+  margin-bottom: 4px;
+}
+
+#choices {
+  margin: 0 0 12px;
+  padding: 0;
+  border: 0;
+}
+
+#choices label {
+  display: flex;
+  gap: 8px;
+  padding: 6px 0;
+}
+
+#choices label > span {
+  min-width: 0;
+}
+
+#choices label > span > span {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.name {
+  font-weight: 600;
+}
+
+.host {
+  font-size: 13px;
+}
+
 /* Fills its frame in the page: its size must not tell the page how much is in it. */
 .list {
   display: flex;
@@ -128,12 +161,4 @@ button:disabled {
 .list button span {
   display: block;
   overflow-wrap: anywhere;
-}
-
-.list .name {
-  font-weight: 600;
-}
-
-.list .host {
-  font-size: 13px;
 }

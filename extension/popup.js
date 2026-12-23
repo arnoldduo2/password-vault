@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+import { showPrompt } from "./prompt.js";
 import { errorText } from "./texts.js";
 
 const element = (id) => document.getElementById(id);
@@ -29,7 +30,11 @@ function showConnection({ state, note }) {
   element("shortcut").hidden = state !== "connected";
 }
 
-port.onMessage.addListener(({ connection }) => showConnection(connection));
+port.onMessage.addListener(({ connection, prompt }) => {
+  element("connection").hidden = prompt !== null;
+  showConnection(connection);
+  showPrompt(prompt, (message) => port.postMessage(message));
+});
 
 for (const id of BUTTONS) {
   element(id).addEventListener("click", () => port.postMessage({ do: id }));

@@ -10,12 +10,6 @@
   const SCAN_MS = 250;
   const POINTER_EVENTS = ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "dblclick"];
 
-  // Only a page that is https all the way up, on one site and not sandboxed.
-  const isAllowed =
-    self.origin === location.origin &&
-    location.protocol === "https:" &&
-    [...location.ancestorOrigins].every((origin) => origin === location.origin);
-
   let forms = [];
   // By input: { host }.
   const marks = new Map();
@@ -298,7 +292,7 @@
     if (message.type === "introduce") {
       // The worker reads the address of the whole page from the sender of this.
       send({ type: "top" });
-    } else if (!isAllowed) {
+    } else if (!isAllowedPage) {
       return;
     } else if (message.type === "ready") {
       fill(message.list);
@@ -310,7 +304,7 @@
     }
   });
 
-  if (!isAllowed) {
+  if (!isAllowedPage) {
     return;
   }
   for (const type of POINTER_EVENTS) {

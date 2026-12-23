@@ -10,7 +10,7 @@
   "content_scripts": [
     {
       "matches": ["https://*/*"],
-      "js": ["forms.js", "content.js"],
+      "js": ["forms.js", "content.js", "notice.js"],
       "all_frames": true,
       "run_at": "document_start"
     }
