@@ -14,6 +14,8 @@ const fake = {
   state: "unlocked",
   // The four hours are over while the window is still open: locked, but the catalog can be asked.
   windowOpen: false,
+  // The open vault has a Vaultwerk PIN. Without one, as after a restore, nobody is connected.
+  hasPin: true,
   paired: true,
   records: [],
   never: [],
@@ -37,6 +39,8 @@ const fake = {
   ports: new Set(),
   handles: new Map(),
   guesses: new Map(),
+  // What was last filled for a login with its own password (`own` in a record).
+  filled: new Map(),
   active: null,
 
   // --- What a test does ---
@@ -44,6 +48,7 @@ const fake = {
     this.state = state;
     if (state === "locked") {
       this.handles.clear();
+      this.filled.clear();
       this.active?.settle("locked");
     } else {
       this.guesses.clear();
@@ -188,8 +193,9 @@ function isValid(request) {
     case "launch":
     case "unlock":
     case "never":
-    case "generate":
       return true;
+    case "generate":
+      return request.maxLength === undefined || isWhole(request.maxLength);
     case "pair":
       return isText(request.browser) && request.browser.trim() !== "" && request.browser.length <= 100;
     case "find":
@@ -239,11 +245,14 @@ async function answer(port, request) {
 
 async function outcomeOf(port, request) {
   const { type } = request;
-  const unlocked = fake.state === "unlocked";
-  const catalog = unlocked || fake.windowOpen;
-  const paired = fake.paired && request.token === TOKEN;
+  const unlocked = fake.state === "unlocked" && fake.hasPin;
+  const catalog = unlocked || fake.windowOpen || !fake.hasPin;
+  const paired = fake.paired && fake.hasPin && request.token === TOKEN;
   if (type === "status") {
-    return { state: fake.state, ...(catalog && { paired }) };
+    return { state: unlocked ? "unlocked" : "locked", ...(catalog && { paired }) };
+  }
+  if (!fake.hasPin) {
+    return { error: "notPaired" };
   }
   if (type !== "pair" && (!request.token || (catalog && !paired))) {
     return { error: "notPaired" };
@@ -255,7 +264,11 @@ async function outcomeOf(port, request) {
     return find(port, request);
   }
   if (type === "generate") {
-    fake.generated.push(`made-up-${crypto.randomUUID().slice(0, 12)}`);
+    const length = Math.min(20, request.maxLength ?? 20);
+    if (length < 12) {
+      return { error: "tooShort" };
+    }
+    fake.generated.push(`made-up-${crypto.randomUUID()}`.slice(0, length));
     return { password: fake.generated.at(-1) };
   }
   if (fake.active) {
@@ -359,6 +372,9 @@ async function fill(client, request) {
     return { error };
   }
   const { tab, origin, record } = handle;
+  if (record.own) {
+    fake.filled.set(record, record.password);
+  }
   const approved = Date.now() + fake.codeMs;
   return {
     username: record.username,
@@ -386,14 +402,20 @@ async function code(client, request) {
 }
 
 function knownLogins({ origin, username }) {
+  // A page without a user name: any login of exactly this host can be meant.
+  const unnamed = username.trim() === "";
   const same = fake.records.filter(
-    (record) => record.username.trim().toLowerCase() === username.trim().toLowerCase(),
+    (record) => unnamed || record.username.trim().toLowerCase() === username.trim().toLowerCase(),
   );
   const sameHost = same.filter((record) => match(record.address, origin) === "host");
-  return sameHost.length
-    ? { records: sameHost, sameHost: true }
-    : { records: same.filter((record) => match(record.address, origin) === "domain"), sameHost: false };
+  if (unnamed || sameHost.length) {
+    return { records: sameHost, sameHost: sameHost.length > 0, unnamed };
+  }
+  return { records: same.filter((record) => match(record.address, origin) === "domain"), sameHost: false, unnamed };
 }
+
+const isOne = (known) => known.sameHost && !known.unnamed && known.records.length === 1;
+const canAdd = (known) => !known.sameHost || known.unnamed;
 
 function choose(client, { origin }, known) {
   return {
@@ -401,7 +423,7 @@ function choose(client, { origin }, known) {
     accounts: known.records.map((record) =>
       accountOf(record, newHandle({ client, origin, record }), known.sameHost),
     ),
-    canAdd: !known.sameHost,
+    canAdd: canAdd(known),
   };
 }
 
@@ -413,7 +435,9 @@ function check(client, request) {
   if (!known.records.length) {
     return { result: "new" };
   }
-  const readable = known.records.filter((record) => record.password && !record.own);
+  const readable = known.records.filter(
+    (record) => record.password && (!record.own || fake.filled.get(record) === record.password),
+  );
   if (readable.some((record) => (fake.guesses.get(record) ?? 0) >= MAX_WRONG_GUESSES)) {
     return { error: "limit" };
   }
@@ -423,7 +447,7 @@ function check(client, request) {
   for (const record of readable) {
     fake.guesses.set(record, (fake.guesses.get(record) ?? 0) + 1);
   }
-  return known.sameHost && known.records.length === 1 ? { result: "changed" } : choose(client, request, known);
+  return isOne(known) ? { result: "changed" } : choose(client, request, known);
 }
 
 async function save(client, request) {
@@ -443,7 +467,7 @@ async function save(client, request) {
     }
     return update(client, handle.record, request);
   }
-  if (!known.records.length || (request.asNew && !known.sameHost)) {
+  if (!known.records.length || (request.asNew && canAdd(known))) {
     if (fake.failWrites) {
       return { error: "failed" };
     }
@@ -451,7 +475,7 @@ async function save(client, request) {
     fake.records.push({ name: host, username: request.username.trim(), address: request.origin, password: request.password });
     return { result: "saved" };
   }
-  return known.sameHost && known.records.length === 1 && !request.asNew
+  return isOne(known) && !request.asNew
     ? update(client, known.records[0], request)
     : choose(client, request, known);
 }

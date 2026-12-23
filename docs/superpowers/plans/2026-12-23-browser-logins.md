@@ -65,11 +65,15 @@ Frames are a 4-byte little-endian length and UTF-8 JSON, the same on stdio and t
 | `check` | `origin`, `username`, `password` | `result`: `new`, `changed`, `same`, `never`, `choose` |
 | `save` | `origin`, `username`, `password`, and at most one of `handle` and `asNew: true` | `result`: `saved`, `updated`, `choose` |
 | `never` | `origin` | `ok` |
-| `generate` | none | `password` |
+| `generate` | `maxLength` if the field has one: a whole number from 0 | `password`: 20 characters, or `maxLength` when that is less |
 
-Error codes: `badRequest`, `notPaired`, `notRunning`, `locked`, `busy`, `expired`, `cancelled`, `limit`, `ownVault`, `failed`. `ownVault`: the login is meant to have its own password but has no value yet, so the browser can't save it. Show "Store this password in Vaultwerk itself."
+Error codes: `badRequest`, `notPaired`, `notRunning`, `locked`, `busy`, `expired`, `cancelled`, `limit`, `ownVault`, `tooShort`, `failed`. `tooShort`: `maxLength` is below 12, and Vaultwerk makes no password that short. `ownVault`: the login is meant to have its own password but has no value yet, so the browser can't save it. Show "Store this password in Vaultwerk itself."
 
-**`check` and `save` with a known user name.** Logins count as known when their user name is the same (without case) and they are of this host, or, if there are none, of other hosts of the domain.
+**When the connection is off.** `paired` is missing from `status` only while nothing is known, before the vault is open. With an open vault that has no Vaultwerk PIN (turned off, or restored without one) `status` answers `state: "locked"`, `paired: false`, and everything else but `launch` answers `notPaired`, also `unlock` and `pair`: an unlock would change nothing, so don't offer one. Such an unlock sends the event `state: "locked"`, so that a waiting extension asks for the status again. Turning the connection off, and changing the browsers, closes every connection. A browser that is no longer registered then can't start the helper; the others connect again by themselves.
+
+**Wrong PINs.** Nothing changes for the extension. The first PIN window after wrong tries says "2 wrong PINs were entered since the last right one.", whichever browser they came from.
+
+**`check` and `save` with a known user name.** Logins count as known when their user name is the same (without case) and they are of this host, or, if there are none, of other hosts of the domain. With an empty or blank `username` all logins of exactly this host count, whatever their user name, and none of other hosts.
 
 | Known logins | `check`, password differs | `save` without a choice |
 |---|---|---|
@@ -77,8 +81,9 @@ Error codes: `badRequest`, `notPaired`, `notRunning`, `locked`, `busy`, `expired
 | one, of this host | `changed` | asks for the PIN, `updated` |
 | several of this host | `choose`, `canAdd: false` | changes nothing, `choose` |
 | any number, of other hosts of the domain | `choose`, `canAdd: true` | changes nothing, `choose` |
+| empty `username`: one or more of this host | `choose`, `canAdd: true` | changes nothing, `choose` |
 
-`check` answers `same` when any of these logins holds the password. A `choose` reply also has `accounts: [{handle, name, username, host, sameHost}]` and `canAdd`. The extension repeats `save` with what the user chose: `handle` updates that login (PIN, the old password is kept), and `asNew: true` saves a new login for this host (no PIN; only where `canAdd` is true, otherwise the answer is `choose` again). Such a handle works once, for 2 minutes, for the same browser, host and user name, and does not fill; a handle from `find` does not save. After `expired`, send `save` without a choice to get new handles.
+`check` answers `same` when any of these logins holds the password. A login with its own password can't be opened for that; it counts as `same` when the password is the one Vaultwerk last filled for it, until a lock, a change of the login, or the removal of the browser that filled it. A `choose` reply also has `accounts: [{handle, name, username, host, sameHost}]` and `canAdd`. The extension repeats `save` with what the user chose: `handle` updates that login (PIN, the old password is kept), and `asNew: true` saves a new login for this host (no PIN; only where `canAdd` is true, otherwise the answer is `choose` again). Such a handle works once, for 2 minutes, for the same browser, host and user name, and does not fill; a handle from `find` does not save. After `expired`, send `save` without a choice to get new handles.
 
 **`code`** takes the `codeHandle` of a fill, or a handle from `find` whose account `hasCode`. Both work once, for 2 minutes, for the same browser, tab and site. Within 60 seconds of the fill a `codeHandle` needs no approval; after that, and for a handle from `find`, the user approves with PIN and Hello. A 2FA item with its own password always asks for that password too. A `codeHandle` does not fill the login again.
 
@@ -342,7 +347,7 @@ class BrowserBroker : public QObject { public:
 
 - [ ] **Step 1: Write failing tests:** turning the connection on asks for the master password and a new PIN typed twice, and registers the chosen browsers; turning it off unregisters, forgets paired browsers and ends the session; changing the PIN needs the master password; a browser and a "never here" site can be removed; the popup switch turns off `passwordSavingEnabled` only when the browser says the extension may control it.
 - [ ] **Step 2: Run.** Expected: FAIL.
-- [ ] **Step 3: Implement** a "Browser" card with this text: "While Vaultwerk is unlocked for the browser, its key stays in memory for up to 4 hours. Don't use your Windows PIN as the Vaultwerk PIN. Filling asks for the Vaultwerk PIN and Windows Hello, not for the Authenticator code."
+- [ ] **Step 3: Implement** a "Browser" card with this text: "While Vaultwerk is unlocked for the browser, its key stays in memory for up to 4 hours. Filling a password asks for the Vaultwerk PIN and Windows Hello, not for the Authenticator code. Filling only a user name, or a 2FA code within 60 seconds after its password, does not ask." Below it, and in the guide before the last step, the warning about a shared Windows account from the design.
 - [ ] **Step 4: The guide.** The four steps from the spec, a list of logins without a usable address (accounts with an empty `consoleUrl`), and the warning: "Cards are not moved. Keep them in the browser, or add them to Vaultwerk by hand first."
 - [ ] **Step 5: Run.** Expected: PASS. **Step 6: Commit** "Add the Browser settings and the guide for leaving Google".
 

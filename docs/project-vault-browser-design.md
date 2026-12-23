@@ -1,6 +1,6 @@
 # Vaultwerk in the browser: design
 
-Status: approved on 2026-12-23. Nothing is built. The plan, with three small differences listed at its end, is `docs/superpowers/plans/2026-12-23-browser-logins.md`.
+Status: approved on 2026-12-23. Built up to the security review; not released. The plan, with small differences listed at its end, is `docs/superpowers/plans/2026-12-23-browser-logins.md`.
 
 ## Why
 
@@ -10,7 +10,7 @@ Passwords and cards saved in Chrome open with the Windows PIN, which other peopl
 
 - Fill logins and 2FA codes on websites from the vault.
 - Notice a login or sign-up with an unknown or changed password and offer to save it to the vault.
-- Knowing the Windows PIN is not enough to fill or see a password.
+- Someone who knows the Windows PIN, but not the Vaultwerk PIN or the master password, can't have Vaultwerk fill or show a password. The Windows PIN answers Windows Hello, so against them the Vaultwerk PIN is the only barrier while the browser access is unlocked. They can still tamper with the extension (see Security) and see user names.
 - Release A covers logins. Release B covers payment cards.
 
 ## Not included
@@ -34,10 +34,12 @@ It would be a failure if a password reached the browser without approval, or was
 | Replace a stored password | Vaultwerk PIN; the old password is kept |
 | Same username saved for another host of the domain, different password (decided 2026-12-23) | Let the user choose: save a new login, or update the saved one. Nothing is replaced without that choice |
 | Vault locked when saving | Offer to unlock; the password waits in memory for up to 5 minutes |
+| Other people use the same Windows account (decided 2026-12-23) | They keep sharing it. Settings and the guide for leaving Google warn clearly what that means |
+| User names while the browser access is unlocked (decided 2026-12-23) | Listed for a site without a PIN; passwords still need the PIN and Windows Hello |
 
 ## Approaches considered
 
-**Connection.** Native messaging (chosen): the browser starts a small helper that talks to Vaultwerk, no network port is opened, and the browser only accepts our extension's ID. A local web server was rejected because other programs and web pages can try to reach it. Auto-type was rejected because it cannot reliably check the site.
+**Connection.** Native messaging (chosen): the browser starts a small helper that talks to Vaultwerk, no network port is opened, and the browser starts it only for our extension's ID. That keeps other extensions and web pages out, but does not prove that the extension is ours: the ID follows from the public key in the manifest, so any unpacked folder with that key has it. A local web server was rejected because other programs and web pages can try to reach it. Auto-type was rejected because it cannot reliably check the site.
 
 **Extension.** Our own (chosen) shows names first and receives one password after approval. A fork of KeePassXC's is proven on more sites, but is built around receiving the matching logins with their passwords. Its form detection may be reused where the licence allows.
 
@@ -77,6 +79,8 @@ If the vault is locked, the list shows "Unlock Vaultwerk". An item with its own 
 - **Known login, different password:** the prompt says "Update password" and asks for the PIN in Vaultwerk.
 - **Saved for another host of the same domain, different password:** the prompt has two buttons, "Save as a new login" (one click) and "Update the saved one" (PIN).
 - **Several saved logins with this username on the site:** the user picks which one to update.
+- **A page without a user name,** such as one that only confirms or changes a password: any saved login of exactly this host can be meant. Nothing is shown if one of them has the password; otherwise the user picks the login to update, or saves a new one.
+- **An item with its own password:** Vaultwerk can't open it to compare. It remembers, in memory only, a salted hash of what it last filled, so that signing in with that is not offered as a change. This is forgotten on a lock, when the item changes, and when the browser that filled it is removed.
 - **An item meant to have its own password, but without one yet:** the prompt says to store the password in Vaultwerk itself, so that it does not end up in the Standard tier.
 - **Same password as stored:** nothing is shown. Vaultwerk does the comparison and answers only new, changed, same, or that a choice is needed.
 - **Vault locked:** the prompt says "Unlock and save". After 5 minutes the password is dropped and a message says it was not saved.
@@ -104,7 +108,9 @@ The prompt is drawn in an extension page, not in the website's own content, so t
 - The helper follows `src/proxy` and the broker follows the pattern in `src/browser`, with Vaultwerk's own names, so an installed KeePassXC is not affected. `BrowserService` is not used: it works on KeePass databases and tabs, not on the vault's catalog.
 - Pairing: connecting a browser for the first time asks for the master password in Vaultwerk. Settings lists paired browsers and can remove them.
 - The pipe is limited to the current Windows user. Messages have a version, a size limit and a one-use request number; anything unexpected is refused.
-- The setup registers the helper for each browser and removes it on uninstall.
+- Turning the connection on registers the helper for the browsers the user chose, and uninstalling removes it. "Change browsers" in Settings chooses others later and keeps the PIN, the paired browsers and the "never here" sites.
+- The pipe exists only while a browser is registered for this Windows user, so from turning the connection on until turning it off. Turning it off, or changing the browsers, disconnects every browser at once. Before the first unlock of a run Vaultwerk only tells that it is locked, and shows its unlock page when asked: without that, "Start Vaultwerk" and "Unlock" in the browser would not work.
+- A Vaultwerk started with `--data-directory` has no browser connection at all. Otherwise someone else at the PC could connect the browser to a vault of their own, and get what the owner saves from then on.
 
 ### Messages
 
@@ -119,12 +125,14 @@ The prompt is drawn in an extension page, not in the website's own content, so t
 
 ## Security
 
-- **Longer unlock.** Today the vault closes after 2 minutes without use. For the browser, Vaultwerk holds the vault key in memory while unlocked, protected with the operating system's in-memory encryption when not in use. This is the main cost of the feature, so the browser connection is off until it is turned on in Settings.
+- **Longer unlock.** Today the vault closes after 2 minutes without use. For the browser, Vaultwerk holds the vault key in memory while unlocked, protected with the operating system's in-memory encryption when not in use. This is the main cost of the feature, so the browser connection is off until it is turned on in Settings with the master password: until then no browser is registered, there is no pipe, and nothing is kept. A restored vault without a PIN has it off too; browsers that are still registered are then told that they are not connected.
 - **The window still locks after 2 minutes.** Opening it again asks for the master password, even while the browser connection is unlocked. Closing the window leaves Vaultwerk in the tray; the tray menu has "Lock now" and "Quit".
-- **Vaultwerk PIN.** At least 6 digits, and Vaultwerk warns against reusing the Windows PIN. Only a salted Argon2 hash is stored, inside the encrypted catalog. Three wrong tries lock everything and the master password is needed again. The PIN never opens the vault by itself.
+- **Vaultwerk PIN.** At least 6 digits, and Vaultwerk warns against the Windows PIN and birthdays. Only a salted Argon2 hash is stored, inside the encrypted catalog. Three wrong tries in a row, counted over all requests and browsers until a right one, lock everything and the master password is needed again. After that there are three new tries, so the next PIN window says how many wrong ones were entered since the last right one; this count is kept while Vaultwerk runs. The PIN never opens the vault by itself.
 - **Sleep.** Windows tells Vaultwerk when it locks, when the lid closes, and when a PC with classic sleep (S3) goes to sleep. With Modern Standby, desktop programs are suspended, and only those that registered for it are told ([Desktop Activity Moderator](https://learn.microsoft.com/windows/win32/w8cookbook/desktop-activity-moderator)). So Vaultwerk also looks at a clock that goes on during sleep: a gap of more than a minute locks everything before any request is answered, and the 4 hours include time asleep. In that case the protected key stays in memory until the PC wakes, and a sleep under a minute is not noticed.
 - **Windows Hello.** If Hello is not available or fails, filling asks for the master password instead of dropping to the PIN alone. Cancelling Hello cancels the fill.
-- **Usernames** are shown for the matching site while the vault is unlocked, without approval.
+- **Usernames** are shown for the matching site while the vault is unlocked for the browser, without approval, to anyone at the unlocked PC. The owner accepted this. New logins are saved without approval too.
+- **A shared Windows account.** Someone who uses it can change the extension's files, or load a false one, and collect passwords filled or typed afterwards. They can't open the vault with that. No code closes this gap; the only full protection is a separate Windows account for them, without administrator rights.
+- **The helper** protects its process as Vaultwerk does: other programs of the user that are not elevated can't read its memory, and it loads no DLL from the folder it is started in.
 - **`check` cannot be used to guess passwords:** it only runs after a form was submitted, and after 5 different answers for one login within an hour it stops until the next unlock. Several logins with the same username give no more tries than one.
 - **In Vaultwerk and the helper:** after use, the password read from the vault, the password and token in a message, and the message bytes are overwritten. This is not a guarantee: the buffers of Windows and Qt (pipe, JSON, input field) can keep copies that can't be reached until that memory is used again.
 - **In the extension:** passwords are held in memory only, never in its storage or logs, and are dropped after filling or saving. JavaScript cannot guarantee that memory is wiped.
