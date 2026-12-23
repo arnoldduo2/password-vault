@@ -68,6 +68,43 @@ test("a browser that is not connected is not offered an unlock it can't ask for"
   await expect(popup.getByRole("button")).toHaveCount(0);
 });
 
+const OFF = "This browser must be connected in Vaultwerk's Settings. Turn on the browser connection there.";
+
+test("with the connection off there is no unlock to ask for", async ({ browserApp }) => {
+  await browserApp.start({ hasPin: false });
+  const popup = await browserApp.openPopup();
+  await expect(popup.getByRole("status")).toHaveText(OFF);
+  await expect(popup.getByRole("button")).toHaveText(["Try again"]);
+  expect(await browserApp.fake(() => fake.connections)).toBe(1);
+
+  // Turned on, and this browser is still known.
+  await browserApp.fake(() => (fake.hasPin = true));
+  await popup.getByRole("button", { name: "Try again" }).click();
+  await expect(popup.getByRole("status")).toHaveText("Connected. Vaultwerk is unlocked.");
+});
+
+test("an unlock that opens a vault without a connection says so", async ({ browserApp }) => {
+  await browserApp.start({ state: "locked" });
+  const popup = await browserApp.openPopup();
+  await popup.getByRole("button", { name: "Unlock Vaultwerk" }).click();
+  await expect.poll(() => browserApp.sent("unlock")).toHaveLength(1);
+  await browserApp.fake(() => {
+    fake.hasPin = false;
+    fake.emit("locked");
+  });
+  await expect(popup.getByRole("status")).toHaveText(OFF);
+  await expect(popup.getByRole("button", { name: "Unlock Vaultwerk" })).toHaveCount(0);
+});
+
+test("turned off between the look and the click, it says so instead of an error", async ({ browserApp }) => {
+  await browserApp.start({ state: "locked" });
+  const popup = await browserApp.openPopup();
+  await expect(popup.getByRole("status")).toHaveText("Vaultwerk is locked.");
+  await browserApp.fake(() => (fake.hasPin = false));
+  await popup.getByRole("button", { name: "Unlock Vaultwerk" }).click();
+  await expect(popup.getByRole("status")).toHaveText(OFF);
+});
+
 test("says when the browser connection is not set up", async ({ browserApp }) => {
   await browserApp.start({ hostMissing: true });
   const popup = await browserApp.openPopup();

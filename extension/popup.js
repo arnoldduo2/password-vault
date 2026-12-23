@@ -15,6 +15,10 @@ const STATES = {
   lockedUnpaired: {
     text: "Vaultwerk is locked. Unlock it in its own window, then connect this browser here.",
   },
+  off: {
+    text: "This browser must be connected in Vaultwerk's Settings. Turn on the browser connection there.",
+    button: "refresh",
+  },
   notRunning: { text: errorText("notRunning"), button: "launch" },
 };
 const BUTTONS = ["launch", "pair", "unlock", "refresh"];

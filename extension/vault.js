@@ -37,7 +37,9 @@ export async function pair() {
   return { ok: true };
 }
 
-// "connected", "connect" (not paired yet), "locked", "lockedUnpaired", or the error that kept Vaultwerk from answering.
+// "connected", "connect" (not paired yet), "locked", "lockedUnpaired", "off", or the error that kept Vaultwerk from
+// answering. "off": Vaultwerk knows that this browser is not connected although it says "locked". Its connection is
+// turned off, and neither an unlock nor a pairing would do anything.
 export async function readConnection() {
   const token = await readToken();
   const reply = await request("status", { token });
@@ -47,6 +49,9 @@ export async function readConnection() {
   const paired = reply.paired ?? token !== "";
   if (reply.state === "unlocked") {
     return paired ? "connected" : "connect";
+  }
+  if (reply.paired === false) {
+    return "off";
   }
   return paired ? "locked" : "lockedUnpaired";
 }

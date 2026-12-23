@@ -67,17 +67,19 @@ export async function launch() {
   return view.state;
 }
 
+// The state itself says best what "notPaired" means now.
+const noteOf = ({ ok, error }) => (ok || error === "notPaired" ? "" : error);
+
 export async function connectBrowser() {
   show({ state: "approving" });
-  const reply = await pair();
-  await refresh(reply.ok ? "" : reply.error);
+  await refresh(noteOf(await pair()));
 }
 
 // Vaultwerk shows its unlock page; what comes of it is told by an "unlocked" event.
 export async function unlock() {
   const reply = await ask("unlock");
   if (!reply.ok) {
-    await refresh(reply.error);
+    await refresh(noteOf(reply));
   }
   return reply;
 }
