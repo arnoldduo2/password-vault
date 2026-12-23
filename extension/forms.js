@@ -15,6 +15,8 @@ const { findForms, fillField, isShown } = (() => {
   const LOGIN_CONTEXT = /log.?in|log.?on|sign.?in|auth|session/i;
   const SIGNUP_CONTEXT = /sign.?up|regist|create|enrol|join/i;
   const OLD_PASSWORD = /old|current|existing/i;
+  const SIX_DIGITS = /^\^?(\\d|\[0-9\])\{6\}\$?$/;
+  const OTHER_NUMBER = /zip|post|captcha|coupon|promo|birth|date|amount|price/i;
 
   // Fields that were password fields once: a "show password" button makes them text fields.
   const seenPasswords = new WeakSet();
@@ -33,6 +35,24 @@ const { findForms, fillField, isShown } = (() => {
         hints(input).some((hint) => hint === "current-password" || hint === "new-password") ||
         (PASSWORD_NAME.test(names(input)) && !hints(input).includes("username")))
     );
+  }
+
+  function takesSixDigits(input) {
+    const numeric = input.inputMode === "numeric" || input.type === "tel" || input.type === "number";
+    return (
+      (TEXT_TYPES.has(input.type) || input.type === "number") &&
+      (SIX_DIGITS.test(input.pattern) || (numeric && input.getAttribute("maxlength") === "6"))
+    );
+  }
+
+  // Those that ask for a one-time code: they say so, or the page has just one field for 6 digits.
+  function codesIn(shown) {
+    const said = shown.filter((input) => hints(input).includes("one-time-code"));
+    const digits = shown.filter(takesSixDigits);
+    const [only] = digits;
+    return said.length === 0 && digits.length === 1 && !isPassword(only) && !OTHER_NUMBER.test(names(only))
+      ? [only]
+      : said;
   }
 
   // Whether the user can see and use it. Decoys against robots are hidden in one of these ways.
@@ -101,13 +121,14 @@ const { findForms, fillField, isShown } = (() => {
     return { kind: "login", password: passwords[0], newPassword: null, repeated: null };
   }
 
-  // [{ kind: "login" | "username" | "signup" | "change", username, password, newPassword, repeated, code, account }].
-  // `account` is a user name the page itself states in a field that is not shown.
+  // [{ kind: "login" | "username" | "signup" | "change" | "code", username, password, newPassword, repeated, code,
+  // account }]. `account` is a user name the page itself states in a field that is not shown. A "code" form has nothing
+  // but the field for a one-time code.
   function findForms(root, roots) {
     const inputs = inputsIn(root, roots);
     const shown = inputs.filter(isShown);
     const passwords = shown.filter(isPassword);
-    const codes = shown.filter((input) => hints(input).includes("one-time-code"));
+    const codes = codesIn(shown);
     const texts = shown.filter(
       (input) => TEXT_TYPES.has(input.type) && !passwords.includes(input) && !codes.includes(input),
     );
@@ -155,6 +176,11 @@ const { findForms, fillField, isShown } = (() => {
           kind: "username", username, password: null, newPassword: null, repeated: null, code: null, account: "",
         });
       }
+    }
+    if (codes.length > 0 && !forms.some(({ code }) => code)) {
+      forms.push({
+        kind: "code", username: null, password: null, newPassword: null, repeated: null, code: codes[0], account: "",
+      });
     }
     return forms;
   }

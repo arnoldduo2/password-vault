@@ -3,6 +3,7 @@
  */
 
 #include "BrowserBroker.h"
+#include "Authenticator.h"
 #include "BridgeProtocol.h"
 #include "BrowserAccess.h"
 #include "BrowserPrompt.h"
@@ -12,11 +13,13 @@
 #include "RecordDialog.h"
 #include "SiteMatch.h"
 #include "VaultSession.h"
+#include "core/PasswordGenerator.h"
 #include "crypto/Random.h"
 #include "keys/CompositeKey.h"
 #include "keys/PasswordKey.h"
 
 #include <QDate>
+#include <QDateTime>
 #include <QFile>
 #include <QJsonArray>
 #include <QScopeGuard>
@@ -60,6 +63,7 @@ constexpr int MaxBrowserName = 100;
 constexpr int TokenSize = 32;
 constexpr int HandleSize = 18;
 constexpr int ChallengeSize = 32;
+constexpr int GeneratedLength = 20;
 
 bool isWhole(const QJsonValue& value)
 {
@@ -97,7 +101,8 @@ bool validChoice(const QJsonObject& request)
 
 bool validRequest(const QString& type, const QJsonObject& request)
 {
-    if (type == QStringLiteral("status") || type == QStringLiteral("launch") || type == QStringLiteral("unlock")) {
+    if (type == QStringLiteral("status") || type == QStringLiteral("launch") || type == QStringLiteral("unlock")
+        || type == QStringLiteral("generate")) {
         return true;
     }
     if (type == QStringLiteral("pair")) {
@@ -116,7 +121,10 @@ bool validRequest(const QString& type, const QJsonObject& request)
                && text(request, UsernameField).size() <= MaxUsername && length > 0 && length <= MaxPassword
                && (type == QStringLiteral("check") || validChoice(request));
     }
-    return type == QStringLiteral("fill") && !text(request, HandleField).isEmpty();
+    if (type == QStringLiteral("code") && !(parseSite(text(request, OriginField)) && isWhole(request.value(TabField)))) {
+        return false;
+    }
+    return (type == QStringLiteral("fill") || type == QStringLiteral("code")) && !text(request, HandleField).isEmpty();
 }
 
 // The host as it is compared, with a port that is not the usual one.
@@ -132,6 +140,11 @@ QString siteName(const QString& address)
 bool isFillable(const CatalogRecord& record)
 {
     return record.isAccount && record.hasPayload && !record.payloadFile;
+}
+
+bool isSeed(const CatalogRecord& record)
+{
+    return record.type == TypeName::OtpSeed && record.hasPayload && !record.payloadFile && !record.linkedId.isNull();
 }
 
 std::optional<CatalogRecord> recordWithId(const CatalogStore& store, const QUuid& id)
@@ -239,6 +252,9 @@ BrowserBroker::Outcome BrowserBroker::answer(quint64 client, const QString& type
     if (type == QStringLiteral("find")) {
         return find(client, request);
     }
+    if (type == QStringLiteral("generate")) {
+        return generate();
+    }
     if (m_active) {
         return {{}, Busy};
     }
@@ -251,6 +267,9 @@ BrowserBroker::Outcome BrowserBroker::answer(quint64 client, const QString& type
     }
     if (type == QStringLiteral("fill")) {
         return fill(client, request);
+    }
+    if (type == QStringLiteral("code")) {
+        return code(client, request);
     }
     if (type == QStringLiteral("check")) {
         return check(client, request);
@@ -348,7 +367,7 @@ BrowserBroker::Outcome BrowserBroker::find(quint64 client, const QJsonObject& re
     QSet<QUuid> withSeed;
     const auto& records = m_session.store()->records();
     for (const auto& record : records) {
-        if (record.type == TypeName::OtpSeed && record.hasPayload) {
+        if (isSeed(record)) {
             withSeed.insert(record.linkedId);
         }
         const auto match = isFillable(record) ? matchSite(record.consoleUrl, origin) : SiteMatch::None;
@@ -387,7 +406,7 @@ BrowserBroker::Outcome BrowserBroker::fill(quint64 client, const QJsonObject& re
     if (offered == m_handles.constEnd() || offered->client != client) {
         return {{}, Expired};
     }
-    if (!offered->tab) {
+    if (!offered->tab || offered->codeOnly) {
         return {{}, Expired};
     }
     const auto handle = *offered;
@@ -411,29 +430,102 @@ BrowserBroker::Outcome BrowserBroker::fill(quint64 client, const QJsonObject& re
 
     std::optional<QString> value;
     const auto wipeValue = qScopeGuard([&value] { wipe(value); });
-    // Copies: a vault read runs a nested event loop, in which the catalog can close.
-    const auto directory = m_session.store()->payloadDirectory();
-    const auto reference = payloadForRecord(*record);
-    if (record->payloadShared) {
-        const auto vault = m_session.store()->sharedVault();
-        value = readSharedPassword(directory, vault, reference.entryId, KeyAccess(*m_session.store()).key());
-    } else {
-        error = approveOwn(approval, [&](const QSharedPointer<const CompositeKey>& key) {
-            value = readPayloadPassword(directory, reference, key, record->payloadDigest);
-            return value.has_value();
-        });
-        if (!error.isEmpty()) {
-            return {{}, error};
-        }
-    }
-    error = interrupted();
-    if (error.isEmpty() && !value) {
-        error = Failed;
-    }
+    error = readValue(*record, approval, value);
     if (!error.isEmpty()) {
         return {{}, error};
     }
-    return {{{QStringLiteral("username"), record->username}, {QStringLiteral("password"), *value}}, {}};
+    Outcome outcome{{{QStringLiteral("username"), record->username}, {QStringLiteral("password"), *value}}, {}};
+    if (seedOf(record->id)) {
+        outcome.fields.insert(QStringLiteral("codeHandle"),
+                              newHandle({client, handle.tab, handle.origin, record->id, QDeadlineTimer(handleMs), true,
+                                         QDeadlineTimer(codeMs)}));
+    }
+    return outcome;
+}
+
+BrowserBroker::Outcome BrowserBroker::code(quint64 client, const QJsonObject& request)
+{
+    const auto offered = m_handles.constFind(text(request, HandleField));
+    if (offered == m_handles.constEnd() || offered->client != client || !offered->tab) {
+        return {{}, Expired};
+    }
+    const auto handle = *offered;
+    // One use, whatever comes of it.
+    m_handles.erase(offered);
+    const auto login = recordWithId(*m_session.store(), handle.record);
+    const auto seed = seedOf(handle.record);
+    // Only where it was offered. Matched again: the login and its 2FA item may have changed since.
+    if (handle.until.hasExpired() || !login || !isFillable(*login) || !seed
+        || handle.tab != request.value(TabField).toInt()
+        || siteName(handle.origin) != siteName(text(request, OriginField))
+        || matchSite(login->consoleUrl, handle.origin) == SiteMatch::None) {
+        return {{}, Expired};
+    }
+    const ApprovalRequest approval{.site = siteName(handle.origin),
+                                   .storedSite = siteName(login->consoleUrl),
+                                   .name = login->name,
+                                   .account = login->username,
+                                   .seed = seed->name,
+                                   .needsOwnPassword = !seed->payloadShared};
+    if (handle.approved.hasExpired()) {
+        const auto refused = approveFill(approval);
+        if (!refused.isEmpty()) {
+            return {{}, refused};
+        }
+    }
+    std::optional<QString> value;
+    const auto wipeValue = qScopeGuard([&value] { wipe(value); });
+    const auto error = readValue(*seed, approval, value);
+    if (!error.isEmpty()) {
+        return {{}, error};
+    }
+    const auto codes = Authenticator::websiteCodes(*value, QDateTime::currentSecsSinceEpoch());
+    if (codes.isEmpty()) {
+        return {{}, Failed};
+    }
+    return {{{QStringLiteral("code"), codes.first().code}, {QStringLiteral("validUntil"), codes.first().validUntil}}, {}};
+}
+
+BrowserBroker::Outcome BrowserBroker::generate()
+{
+    PasswordGenerator generator;
+    generator.setLength(GeneratedLength);
+    generator.setCharClasses(PasswordGenerator::DefaultCharset | PasswordGenerator::SpecialCharacters);
+    generator.setFlags(PasswordGenerator::DefaultFlags);
+    return {{{PasswordField, generator.generatePassword()}}, {}};
+}
+
+std::optional<CatalogRecord> BrowserBroker::seedOf(const QUuid& login) const
+{
+    for (const auto& record : m_session.store()->records()) {
+        if (isSeed(record) && record.linkedId == login) {
+            return record;
+        }
+    }
+    return std::nullopt;
+}
+
+QString BrowserBroker::readValue(const CatalogRecord& record,
+                                 const ApprovalRequest& request,
+                                 std::optional<QString>& value)
+{
+    // Copies: a vault read runs a nested event loop, in which the catalog can close.
+    const auto directory = m_session.store()->payloadDirectory();
+    const auto reference = payloadForRecord(record);
+    if (record.payloadShared) {
+        const auto vault = m_session.store()->sharedVault();
+        value = readSharedPassword(directory, vault, reference.entryId, KeyAccess(*m_session.store()).key());
+    } else {
+        const auto refused = approveOwn(request, [&](const QSharedPointer<const CompositeKey>& key) {
+            value = readPayloadPassword(directory, reference, key, record.payloadDigest);
+            return value.has_value();
+        });
+        if (!refused.isEmpty()) {
+            return refused;
+        }
+    }
+    const auto ended = interrupted();
+    return ended.isEmpty() && !value ? Failed : ended;
 }
 
 BrowserBroker::Known BrowserBroker::knownLogins(const QJsonObject& request) const
@@ -737,7 +829,8 @@ QString BrowserBroker::approveOwn(const ApprovalRequest& request,
 QString BrowserBroker::approveFill(const ApprovalRequest& request)
 {
     const auto withMaster = [this, &request](const QString& why) {
-        QStringList lines{tr("Fill the login %1 at %2.").arg(request.name, request.site)};
+        QStringList lines{(request.seed.isEmpty() ? tr("Fill the login %1 at %2.") : tr("Fill the 2FA code of %1 at %2."))
+                              .arg(request.name, request.site)};
         if (!request.account.isEmpty()) {
             lines.append(tr("Account: %1").arg(request.account));
         }

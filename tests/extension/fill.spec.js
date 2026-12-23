@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-const { test, expect, EXTENSION_ID } = require("./helpers.js");
+const { test, expect, EXTENSION_ID, marks, listFrame, openList, noList, inContentScript } = require("./helpers.js");
 
 const SITE = "https://www.example.test";
 const RECORDS = [
@@ -10,51 +10,6 @@ const RECORDS = [
   { name: "Elsewhere", username: "nobody", address: "https://other.test", password: "made-up-other-4" },
 ];
 
-const marks = (page) => page.locator("vaultwerk-mark");
-
-// Clicks the mark in a field with the mouse: it is in a closed shadow root, out of reach for selectors.
-async function clickMark(page, field) {
-  const input = page.locator(field);
-  await expect
-    .poll(async () => {
-      const box = await input.boundingBox();
-      for (const mark of await marks(page).all()) {
-        const at = await mark.boundingBox();
-        if (at && at.x > box.x && at.x < box.x + box.width && at.y >= box.y - 4 && at.y < box.y + box.height) {
-          await page.mouse.click(at.x + at.width / 2, at.y + at.height / 2);
-          return true;
-        }
-      }
-      return false;
-    })
-    .toBe(true);
-}
-
-async function listFrame(page) {
-  await expect.poll(() => page.frames().some((frame) => frame.url().includes("/list.html"))).toBe(true);
-  return page.frames().find((frame) => frame.url().includes("/list.html"));
-}
-
-async function openList(page, field = "#pass") {
-  await clickMark(page, field);
-  return listFrame(page);
-}
-
-const noList = (page) => expect.poll(() => page.locator("vaultwerk-list").count()).toBe(0);
-
-// Runs code where the content script runs, as an attacker would who has taken over the page's process.
-async function inContentScript(app, page, expression) {
-  const session = await app.context.newCDPSession(page);
-  const found = [];
-  session.on("Runtime.executionContextCreated", ({ context }) => found.push(context));
-  await session.send("Runtime.enable");
-  const context = found.find(({ origin }) => origin === `chrome-extension://${EXTENSION_ID}`);
-  const { result } = await session.send("Runtime.evaluate", {
-    expression, contextId: context.id, awaitPromise: true, returnByValue: true,
-  });
-  await session.detach();
-  return result.value;
-}
 
 test("the mark is on the fields of a login, and nothing is asked before it is clicked", async ({ browserApp }) => {
   await browserApp.start({ records: RECORDS });
@@ -80,14 +35,12 @@ test("a step with only a user name has the mark, a newsletter and a search do no
   expect(await browserApp.sent("fill")).toHaveLength(0);
 });
 
-for (const name of ["signup", "change"]) {
-  test(`no mark on the page ${name}.html`, async ({ browserApp }) => {
-    await browserApp.start({ records: RECORDS });
-    const page = await browserApp.page(`${SITE}/${name}.html`);
-    await page.waitForTimeout(1000);
-    await expect(marks(page)).toHaveCount(0);
-  });
-}
+test("no mark on a form that changes a password", async ({ browserApp }) => {
+  await browserApp.start({ records: RECORDS });
+  const page = await browserApp.page(`${SITE}/change.html`);
+  await page.waitForTimeout(1000);
+  await expect(marks(page)).toHaveCount(0);
+});
 
 test("the list shows names, and the full host of a login of another host", async ({ browserApp }) => {
   await browserApp.start({ records: RECORDS });

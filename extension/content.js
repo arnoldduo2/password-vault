@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-// Puts the Vaultwerk mark in the login fields of a page, shows the list and fills what the user chose.
+// Puts the Vaultwerk mark in the login fields of a page, in the field for a 2FA code and in that for a new password of a
+// sign-up, shows the list and fills what the user chose.
 // The page is not trusted: it sees that the mark is there, but not what the list shows, and only the user's own click
 // opens it. What this script says about itself is not trusted either; the worker goes by what the browser says.
 
@@ -10,8 +11,16 @@
   const SCAN_MS = 250;
   const POINTER_EVENTS = ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "dblclick"];
 
+  // What a mark is for, by what its list is asked for.
+  const LABELS = {
+    login: "Vaultwerk: show logins for this field",
+    username: "Vaultwerk: show logins for this field",
+    code: "Vaultwerk: fill a 2FA code",
+    password: "Vaultwerk: suggest a password",
+  };
+
   let forms = [];
-  // By input: { host }.
+  // By input: { host, wants }.
   const marks = new Map();
   // The open list: { host, id, form, input }.
   let list = null;
@@ -63,14 +72,14 @@
     }
   }
 
-  function makeMark() {
+  function makeMark(wants) {
     const host = makeHost("vaultwerk-mark", MARK, MARK);
     const root = host.attachShadow({ mode: "closed" });
     const button = document.createElement("button");
     button.type = "button";
     // Not a stop for Tab, which would come between the fields of the page. The keyboard has a shortcut.
     button.tabIndex = -1;
-    button.setAttribute("aria-label", "Vaultwerk: show logins for this field");
+    button.setAttribute("aria-label", LABELS[wants]);
     button.title = "Vaultwerk";
     button.textContent = "V";
     const style = new CSSStyleSheet();
@@ -145,26 +154,32 @@
     }
   }
 
+  // The fields of a form that get a mark, with what each list is asked for.
+  function markedFields({ kind, username, password, newPassword, code }) {
+    const fields = [[code, "code"]];
+    if (kind === "login" || kind === "username") {
+      fields.push([username, kind], [password, kind]);
+    } else if (kind === "signup") {
+      fields.push([newPassword, "password"]);
+    }
+    return fields.filter(([input]) => input);
+  }
+
   function scan() {
     const roots = [];
     forms = findForms(document, roots);
     roots.forEach(observe);
-    const wanted = new Set(
-      forms
-        .filter(({ kind }) => kind === "login" || kind === "username")
-        .flatMap(({ username, password }) => [username, password])
-        .filter(Boolean),
-    );
-    for (const [input, { host }] of marks) {
-      if (!wanted.has(input) || !host.isConnected) {
+    const wanted = new Map(forms.flatMap(markedFields));
+    for (const [input, { host, wants }] of marks) {
+      if (wanted.get(input) !== wants || !host.isConnected) {
         host.remove();
         marks.delete(input);
       }
     }
-    for (const input of wanted) {
+    for (const [input, wants] of wanted) {
       if (!marks.has(input)) {
-        const host = makeMark();
-        marks.set(input, { host });
+        const host = makeMark(wants);
+        marks.set(input, { host, wants });
         layerFor(input).append(host);
       }
     }
@@ -201,12 +216,13 @@
 
   async function openList(input) {
     closeList();
-    const form = forms.find(({ username, password }) => username === input || password === input);
+    const wantsOf = (form) => new Map(markedFields(form)).get(input);
+    const form = forms.find(wantsOf);
     if (!form) {
       return;
     }
     const turn = ++opening;
-    const reply = await send({ type: "open", wants: form.kind });
+    const reply = await send({ type: "open", wants: wantsOf(form) });
     if (turn !== opening || !reply?.list || !input.isConnected) {
       return;
     }
@@ -228,7 +244,7 @@
 
   // The form as it is now: a page that draws itself again has new fields for the same form.
   function currentForm(form) {
-    const fields = [form.username, form.password].filter(Boolean);
+    const fields = [form.username, form.password, form.newPassword, form.repeated, form.code].filter(Boolean);
     if (fields.every(isShown)) {
       return form;
     }
@@ -242,21 +258,19 @@
       return;
     }
     const { form } = list;
-    const login = await send({ type: "take", list: id });
-    if (!login || list?.id !== id) {
+    const values = await send({ type: "take", list: id });
+    if (!values || list?.id !== id) {
       return;
     }
     closeList();
-    const { username, password } = login;
-    let now = currentForm(form);
-    if (now?.username && username) {
-      fillField(now.username, username);
-      // Lets the page draw itself again before the next field.
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      now = currentForm(form);
-    }
-    if (now?.password && password) {
-      fillField(now.password, password);
+    const { username, password, newPassword, code } = values;
+    for (const [field, value] of Object.entries({ username, password, newPassword, repeated: newPassword, code })) {
+      const input = value && currentForm(form)?.[field];
+      if (input) {
+        fillField(input, value);
+        // Lets the page draw itself again before the next field.
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
     }
   }
 

@@ -209,8 +209,10 @@ void TestBridge::wipesSecrets()
 {
     const auto password = QStringLiteral("password");
     const auto token = QStringLiteral("token");
+    const auto code = QStringLiteral("code");
     for (const auto& value : {QStringLiteral("dummy value"), QString::fromUtf8("dummy \xc3\xa9 \xe2\x82\xac value")}) {
-        const QJsonObject written{{password, value}, {token, QStringLiteral("dummy token")}, {QStringLiteral("type"), QStringLiteral("save")}};
+        const QJsonObject written{{password, value}, {token, QStringLiteral("dummy token")}, {code, QStringLiteral("012345")},
+                                  {QStringLiteral("type"), QStringLiteral("save")}};
         // Built here, and as it is read from a frame.
         FrameReader reader;
         reader.feed(frame(written));
@@ -220,7 +222,7 @@ void TestBridge::wipesSecrets()
             const auto shared = message;
             QCOMPARE(shared.value(password).toString(), value);
             wipeSecrets(message);
-            for (const auto& field : {password, token}) {
+            for (const auto& field : {password, token, code}) {
                 const auto left = shared.value(field).toString();
                 QVERIFY(!left.isEmpty() && left.count(QChar()) == left.size());
             }

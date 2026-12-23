@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8"><title>Two-step verification</title></head>
+  <body>
+    <div id="place"></div>
+    <script>
+      // ?form=<name>: a field that asks for a one-time code, or one that only looks like it.
+      const FORMS = {
+        hint: `<input id="code" autocomplete="one-time-code">`,
+        six: `<input id="code" name="challenge" inputmode="numeric" maxlength="6">`,
+        pattern: `<input id="code" name="challenge" pattern="[0-9]{6}">`,
+        zip: `<input id="code" name="zipcode" inputmode="numeric" maxlength="6">`,
+        two: `<input id="code" name="from" inputmode="numeric" maxlength="6"><input name="to" inputmode="numeric" maxlength="6">`,
+        // Everything in one form.
+        login: `<input id="user" name="email" type="email" autocomplete="username"><input id="pass" type="password"
+          autocomplete="current-password"><input id="code" autocomplete="one-time-code">`,
+      };
+      const wanted = new URLSearchParams(location.search);
+      window.submits = 0;
+      document.getElementById("place").innerHTML =
+        `<form method="post" action="/post?to=/welcome.html">${FORMS[wanted.get("form") ?? "hint"]}<button>Verify</button></form>`;
+      document.querySelector("form").addEventListener("submit", () => ++window.submits);
+    </script>
+  </body>
+</html>

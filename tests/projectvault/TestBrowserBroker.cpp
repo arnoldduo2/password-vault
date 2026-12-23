@@ -3,6 +3,7 @@
  */
 
 #include "FakeHello.h"
+#include "projectvault/Authenticator.h"
 #include "projectvault/BridgeProtocol.h"
 #include "projectvault/BrowserAccess.h"
 #include "projectvault/BrowserBroker.h"
@@ -17,6 +18,7 @@
 
 #include <QApplication>
 #include <QDate>
+#include <QDateTime>
 #include <QDialog>
 #include <QFile>
 #include <QJsonArray>
@@ -24,6 +26,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTimer>
@@ -38,6 +41,9 @@ const auto Pin = QStringLiteral("402718");
 const auto WrongPin = QStringLiteral("402719");
 const auto Origin = QStringLiteral("https://login.example.com");
 const QByteArray Token("dummy-pairing-token-0123456789ab");
+const auto SeedName = QStringLiteral("Dummy 2FA item");
+// Made up: base32 of nothing in particular.
+const auto Seed = QStringLiteral("DUMMYSEEDDUMMYSEEDDUMMYSEED22222");
 
 // Answers from a list, and notes what was asked in which order.
 class FakePrompt final : public BrowserPrompt
@@ -210,6 +216,31 @@ struct Fixture
     {
         return send(request(QStringLiteral("fill"), {{QStringLiteral("handle"), handle}}), client);
     }
+    QUuid addSeed(const QUuid& login, const QString& seed, bool own = false)
+    {
+        CatalogRecord record;
+        record.id = QUuid::createUuid();
+        record.name = SeedName;
+        record.type = TypeName::OtpSeed;
+        record.linkedId = login;
+        return addValue(record, seed, own);
+    }
+    QJsonObject code(const QString& handle, const QString& origin = Origin, int tab = 7, quint64 client = 1)
+    {
+        return send(request(QStringLiteral("code"), {{QStringLiteral("handle"), handle},
+                                                     {QStringLiteral("origin"), origin},
+                                                     {QStringLiteral("tab"), tab}}),
+                    client);
+    }
+    // Fills the login and returns the handle for its code. Forgets what was asked for it.
+    QString filledCodeHandle(const QString& name)
+    {
+        prompt.answers = {Pin};
+        const auto handle = fill(handleFor(name)).value(QStringLiteral("codeHandle")).toString();
+        prompt.answers.clear();
+        prompt.asked.clear();
+        return handle;
+    }
     CatalogRecord record(const QUuid& id) const
     {
         for (const auto& one : store->records()) {
@@ -352,6 +383,12 @@ private slots:
     void needsHelloOrTheMasterPassword();
     void asksForTheOwnPassword();
     void stopsWhenLocked();
+    void givesACodeAfterAFill();
+    void bindsACodeToItsFill();
+    void approvesACodeOnItsOwn();
+    void asksForTheOwnPasswordOfASeed();
+    void stopsACodeWhenLocked();
+    void generatesAPassword();
     void unlocksThroughTheWindow();
     void approvesOneRequestAtATime();
     void checksAPassword();
@@ -801,6 +838,208 @@ void TestBrowserBroker::stopsWhenLocked()
     QCOMPARE(errorOf(f.fill(handle)), locked);
     f.prompt.answers = {Pin};
     QCOMPARE(errorOf(f.fill(f.handleFor(Example))), QStringLiteral("no error"));
+}
+
+namespace
+{
+// Whether `reply` holds the code of Seed that is valid now, and nothing else of it.
+bool isCurrentCode(const QJsonObject& reply)
+{
+    const auto now = QDateTime::currentSecsSinceEpoch();
+    // The step can end between the reply and this.
+    for (const auto at : {now, now - 5}) {
+        const auto codes = Authenticator::websiteCodes(Seed, at);
+        if (codes.size() == 1 && reply.value(QStringLiteral("code")).toString() == codes.first().code
+            && reply.value(QStringLiteral("validUntil")).toInteger() == codes.first().validUntil) {
+            return reply.size() == 5 && !QJsonDocument(reply).toJson().contains(Seed.toUtf8());
+        }
+    }
+    return false;
+}
+} // namespace
+
+void TestBrowserBroker::givesACodeAfterAFill()
+{
+    Fixture f;
+    const auto id = f.add(Example, Origin, QStringLiteral("user"), Value);
+    f.add(QStringLiteral("Without"), Origin, QStringLiteral("other"), Value);
+    f.addSeed(id, Seed);
+    f.prompt.answers = {Pin};
+    QVERIFY(!f.fill(f.handleFor(QStringLiteral("Without"))).contains(QStringLiteral("codeHandle")));
+
+    f.prompt.answers = {Pin};
+    const auto filled = f.fill(f.handleFor(Example));
+    const auto handle = filled.value(QStringLiteral("codeHandle")).toString();
+    QVERIFY(!handle.isEmpty());
+    QVERIFY(!QJsonDocument(filled).toJson().contains(Seed.toUtf8()));
+    f.prompt.asked.clear();
+    // It is for the code alone.
+    f.prompt.answers = {Pin};
+    QCOMPARE(errorOf(f.fill(handle)), QStringLiteral("expired"));
+    QVERIFY(isCurrentCode(f.code(handle)));
+    QVERIFY(f.prompt.asked.isEmpty());
+    // Once.
+    QCOMPARE(errorOf(f.code(handle)), QStringLiteral("expired"));
+
+    // Behind a locked window too, with the key sealed again after it.
+    const auto second = f.filledCodeHandle(Example);
+    f.lockWindow();
+    QVERIFY(isCurrentCode(f.code(second)));
+    QVERIFY(f.prompt.asked.isEmpty());
+    QVERIFY(f.session.held()->isSealed());
+}
+
+void TestBrowserBroker::bindsACodeToItsFill()
+{
+    Fixture f;
+    const auto id = f.add(Example, Origin, QStringLiteral("user"), Value);
+    const auto seed = f.addSeed(id, Seed);
+    const auto expired = QStringLiteral("expired");
+    auto handle = f.filledCodeHandle(Example);
+    // Another browser can neither use it nor use it up.
+    QCOMPARE(errorOf(f.code(handle, Origin, 7, 2)), expired);
+    QVERIFY(isCurrentCode(f.code(handle)));
+    QCOMPARE(errorOf(f.code(f.filledCodeHandle(Example), Origin, 8)), expired);
+    QCOMPARE(errorOf(f.code(f.filledCodeHandle(Example), QStringLiteral("https://shop.example.com"))), expired);
+    QCOMPARE(errorOf(f.code(f.filledCodeHandle(Example), QStringLiteral("https://login.example.com:8443"))), expired);
+    // The browser closed, or the login was moved to another site.
+    handle = f.filledCodeHandle(Example);
+    f.broker.clientLeft(1);
+    QCOMPARE(errorOf(f.code(handle)), expired);
+    handle = f.filledCodeHandle(Example);
+    QString error;
+    auto record = f.record(id);
+    record.consoleUrl = QStringLiteral("https://example.org");
+    QVERIFY(f.store->saveRecord(record, error));
+    QCOMPARE(errorOf(f.code(handle)), expired);
+    record.consoleUrl = Origin;
+    QVERIFY(f.store->saveRecord(record, error));
+    // The 2FA item was unlinked.
+    handle = f.filledCodeHandle(Example);
+    record = f.record(seed);
+    record.linkedId = {};
+    QVERIFY(f.store->saveRecord(record, error));
+    QCOMPARE(errorOf(f.code(handle)), expired);
+    QVERIFY(f.prompt.asked.isEmpty());
+
+    for (const auto& [field, value] : QList<std::pair<QString, QJsonValue>>{{QStringLiteral("handle"), QString()},
+                                                                         {QStringLiteral("tab"), QStringLiteral("7")},
+                                                                         {QStringLiteral("tab"), QJsonValue::Undefined},
+                                                                         {QStringLiteral("origin"), QJsonValue::Undefined}}) {
+        auto request = Fixture::request(QStringLiteral("code"), {{QStringLiteral("handle"), QStringLiteral("x")},
+                                                                {QStringLiteral("origin"), Origin},
+                                                                {QStringLiteral("tab"), 7}});
+        request.insert(field, value);
+        QCOMPARE(errorOf(f.send(request)), QStringLiteral("badRequest"));
+    }
+}
+
+void TestBrowserBroker::approvesACodeOnItsOwn()
+{
+    Fixture f;
+    const auto id = f.add(Example, Origin, QStringLiteral("user"), Value);
+    f.add(QStringLiteral("Without"), Origin, QStringLiteral("other"), Value);
+    f.addSeed(id, Seed);
+    const QStringList both{QStringLiteral("pin"), QStringLiteral("hello")};
+    // The minute since the fill is over.
+    f.broker.codeMs = 1;
+    auto handle = f.filledCodeHandle(Example);
+    QTest::qWait(20);
+    f.prompt.answers = {WrongPin, Pin};
+    QVERIFY(isCurrentCode(f.code(handle)));
+    QCOMPARE(f.prompt.asked, QStringList{QStringLiteral("pin")} + both);
+    QCOMPARE(f.prompt.last.name, Example);
+    QCOMPARE(f.prompt.last.seed, SeedName);
+    f.broker.codeMs = 60000;
+
+    // Without a fill before, for a site that asks for the code alone.
+    f.prompt.asked.clear();
+    f.prompt.answers = {Pin};
+    QVERIFY(isCurrentCode(f.code(f.handleFor(Example))));
+    QCOMPARE(f.prompt.asked, both);
+    f.prompt.answers.clear();
+    QCOMPARE(errorOf(f.code(f.handleFor(Example))), QStringLiteral("cancelled"));
+    f.prompt.asked.clear();
+    f.prompt.answers = {Pin};
+    QCOMPARE(errorOf(f.code(f.handleFor(QStringLiteral("Without")))), QStringLiteral("expired"));
+    QVERIFY(f.prompt.asked.isEmpty());
+
+    f.hello.reason = QStringLiteral("not set up");
+    f.prompt.answers = {Password};
+    QVERIFY(isCurrentCode(f.code(f.handleFor(Example))));
+    QVERIFY(f.prompt.lastReason.contains(QStringLiteral("2FA")) && f.prompt.lastReason.contains(Example));
+    f.hello.reason.clear();
+
+    // It lives no longer than any other handle.
+    f.broker.handleMs = 1;
+    handle = f.filledCodeHandle(Example);
+    QTest::qWait(20);
+    QCOMPARE(errorOf(f.code(handle)), QStringLiteral("expired"));
+}
+
+void TestBrowserBroker::asksForTheOwnPasswordOfASeed()
+{
+    Fixture f;
+    const auto id = f.add(Example, Origin, QStringLiteral("user"), Value);
+    f.addSeed(id, Seed, true);
+    // The approval of the fill does not open it.
+    auto handle = f.filledCodeHandle(Example);
+    f.prompt.answers = {Password, OwnPassword};
+    QVERIFY(isCurrentCode(f.code(handle)));
+    QCOMPARE(f.prompt.asked, (QStringList{QStringLiteral("own"), QStringLiteral("own")}));
+    QCOMPARE(f.prompt.last.seed, SeedName);
+    QVERIFY(!f.prompt.problems.last().isEmpty());
+    QCOMPARE(errorOf(f.code(f.filledCodeHandle(Example))), QStringLiteral("cancelled"));
+}
+
+void TestBrowserBroker::stopsACodeWhenLocked()
+{
+    Fixture f;
+    const auto id = f.add(Example, Origin, QStringLiteral("user"), Value);
+    f.addSeed(id, Seed);
+    const auto reopen = [&f] {
+        QString error;
+        QVERIFY(f.store->open(Password, false, error));
+        f.session.windowUnlocked(f.store.get());
+    };
+    auto handle = f.filledCodeHandle(Example);
+    f.session.lockAll();
+    QCOMPARE(errorOf(f.code(handle)), QStringLiteral("locked"));
+    reopen();
+    QCOMPARE(errorOf(f.code(handle)), QStringLiteral("expired"));
+
+    // During the read.
+    handle = f.filledCodeHandle(Example);
+    QTimer::singleShot(0, &f.context, [&f] { f.session.lockAll(); });
+    QCOMPARE(errorOf(f.code(handle)), QStringLiteral("locked"));
+    reopen();
+
+    // The other request waits its turn, and keeps its handle.
+    handle = f.filledCodeHandle(Example);
+    const auto other = f.find(Origin, 2).first().toObject().value(QStringLiteral("handle")).toString();
+    QString during;
+    f.prompt.answers = {Pin};
+    f.prompt.onAsk = [&] { during = errorOf(f.code(handle)); };
+    QCOMPARE(errorOf(f.fill(other, 2)), QStringLiteral("no error"));
+    QCOMPARE(during, QStringLiteral("busy"));
+    QVERIFY(isCurrentCode(f.code(handle)));
+}
+
+void TestBrowserBroker::generatesAPassword()
+{
+    Fixture f;
+    const auto generate = Fixture::request(QStringLiteral("generate"));
+    const auto one = f.send(generate).value(QStringLiteral("password")).toString();
+    QCOMPARE(one.size(), 20);
+    for (const auto* kind : {"[a-z]", "[A-Z]", "[0-9]", "[^a-zA-Z0-9]"}) {
+        QVERIFY(one.contains(QRegularExpression(QString::fromLatin1(kind))));
+    }
+    QVERIFY(f.send(generate).value(QStringLiteral("password")).toString() != one);
+    QVERIFY(f.prompt.asked.isEmpty());
+    QCOMPARE(errorOf(f.send(Fixture::request(QStringLiteral("generate"), {{QStringLiteral("token"), QStringLiteral("eHh4")}}))),
+             QStringLiteral("notPaired"));
+    f.session.lockAll();
+    QCOMPARE(errorOf(f.send(generate)), QStringLiteral("locked"));
 }
 
 void TestBrowserBroker::unlocksThroughTheWindow()
@@ -1481,6 +1720,20 @@ void TestBrowserBroker::showsThePrompt()
         QVERIFY(shows(dialog, QStringLiteral("no password yet")));
     });
     QVERIFY(!prompt.pin(request, {}));
+
+    request.update = false;
+    request.seed = QStringLiteral("<i>Seed");
+    during([&](QDialog* dialog) {
+        dialog->reject();
+        QCOMPARE(dialog->windowTitle(), QStringLiteral("Fill a 2FA code"));
+        QVERIFY(shows(dialog, request.seed) && shows(dialog, request.name));
+    });
+    QVERIFY(!prompt.pin(request, {}));
+    during([&](QDialog* dialog) {
+        dialog->reject();
+        QVERIFY(shows(dialog, QStringLiteral("Password of the 2FA item")));
+    });
+    QVERIFY(!prompt.ownPassword(request, {}));
 
     for (int kind = 0; kind < 3; ++kind) {
         QPointer<QDialog> open;

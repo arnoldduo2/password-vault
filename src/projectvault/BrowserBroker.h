@@ -46,6 +46,8 @@ public:
     std::function<void()> showWindow;
     // Tests shorten it.
     int handleMs = 2 * 60 * 1000;
+    // How long after a fill its 2FA code needs no approval of its own.
+    int codeMs = 60 * 1000;
     int guessMs = 60 * 60 * 1000;
 
 private:
@@ -64,6 +66,10 @@ private:
         QString origin;
         QUuid record;
         QDeadlineTimer until;
+        // For the code of a login that was just filled; it does not fill the login again.
+        bool codeOnly = false;
+        // Until then the approval of that fill counts for the code too.
+        QDeadlineTimer approved = {};
     };
     // The logins a user name on a page can belong to.
     struct Known
@@ -86,6 +92,12 @@ private:
     Outcome pair(const QJsonObject& request);
     Outcome find(quint64 client, const QJsonObject& request);
     Outcome fill(quint64 client, const QJsonObject& request);
+    Outcome code(quint64 client, const QJsonObject& request);
+    static Outcome generate();
+    // The 2FA item of a login.
+    std::optional<CatalogRecord> seedOf(const QUuid& login) const;
+    // Reads the value of an item, and asks for its own password when it has one. An error comes without a value.
+    QString readValue(const CatalogRecord& record, const ApprovalRequest& request, std::optional<QString>& value);
     Outcome check(quint64 client, const QJsonObject& request);
     Outcome save(quint64 client, const QJsonObject& request);
     Outcome saveNew(const QJsonObject& request);

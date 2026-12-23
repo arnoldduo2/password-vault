@@ -10,12 +10,22 @@ const SETTLE_MS = 300;
 const STATES = {
   choose: "Choose a login to fill.",
   empty: "No logins are saved for this site.",
+  chooseCode: "Choose a login to fill its 2FA code.",
+  emptyCode: "No 2FA code is saved for this site.",
+  suggest: "Vaultwerk offers to save it after you have sent the form.",
+  making: "Making a password.",
   approving: "Approve it in Vaultwerk.",
   starting: "Vaultwerk is starting.",
   notPaired: "Connect this browser first: click the Vaultwerk icon in the toolbar.",
 };
-const ACTIONS = { locked: ["unlock", "Unlock Vaultwerk"], notRunning: ["launch", "Start Vaultwerk"] };
-const NO_ACTION = ["choose", "empty", "approving", "starting", "notPaired"];
+const ACTIONS = {
+  locked: ["unlock", "Unlock Vaultwerk"],
+  notRunning: ["launch", "Start Vaultwerk"],
+  suggest: ["suggest", "Use a strong password"],
+};
+const NO_ACTION = [
+  "choose", "empty", "chooseCode", "emptyCode", "making", "approving", "starting", "notPaired",
+];
 const COVERED = "The page covers this list, so it can't be used here.";
 
 const status = document.getElementById("status");

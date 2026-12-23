@@ -61,7 +61,7 @@ Frames are a 4-byte little-endian length and UTF-8 JSON, the same on stdio and t
 | `unlock` | none | `ok` once the window is shown |
 | `find` | `origin`, `tab` | `accounts: [{handle, name, username, host, sameHost, hasCode}]` |
 | `fill` | `handle` | `username`, `password`, `codeHandle` if a seed is linked |
-| `code` | `handle` | `code`, `validUntil` |
+| `code` | `handle`, `origin`, `tab` | `code`, `validUntil` (seconds since 1970) |
 | `check` | `origin`, `username`, `password` | `result`: `new`, `changed`, `same`, `never`, `choose` |
 | `save` | `origin`, `username`, `password`, and at most one of `handle` and `asNew: true` | `result`: `saved`, `updated`, `choose` |
 | `never` | `origin` | `ok` |
@@ -79,6 +79,8 @@ Error codes: `badRequest`, `notPaired`, `notRunning`, `locked`, `busy`, `expired
 | any number, of other hosts of the domain | `choose`, `canAdd: true` | changes nothing, `choose` |
 
 `check` answers `same` when any of these logins holds the password. A `choose` reply also has `accounts: [{handle, name, username, host, sameHost}]` and `canAdd`. The extension repeats `save` with what the user chose: `handle` updates that login (PIN, the old password is kept), and `asNew: true` saves a new login for this host (no PIN; only where `canAdd` is true, otherwise the answer is `choose` again). Such a handle works once, for 2 minutes, for the same browser, host and user name, and does not fill; a handle from `find` does not save. After `expired`, send `save` without a choice to get new handles.
+
+**`code`** takes the `codeHandle` of a fill, or a handle from `find` whose account `hasCode`. Both work once, for 2 minutes, for the same browser, tab and site. Within 60 seconds of the fill a `codeHandle` needs no approval; after that, and for a handle from `find`, the user approves with PIN and Hello. A 2FA item with its own password always asks for that password too. A `codeHandle` does not fill the login again.
 
 ---
 

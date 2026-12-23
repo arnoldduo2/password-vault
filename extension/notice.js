@@ -51,7 +51,7 @@
   }
 
   function submittedForm(event) {
-    const forms = findForms(document);
+    const forms = findForms(document).filter(({ kind }) => kind !== "code");
     const [target] = event.composedPath();
     if (event.type === "submit") {
       return forms.find((form) => (typedPassword(form) ?? form.username).form === target);

@@ -26,7 +26,9 @@ QString message(const char* text)
 
 QString titleFor(const ApprovalRequest& request)
 {
-    return request.update ? message("Update a password") : message("Fill a login");
+    return request.update             ? message("Update a password")
+           : request.seed.isEmpty() ? message("Fill a login")
+                                    : message("Fill a 2FA code");
 }
 
 QStringList requestLines(const ApprovalRequest& request)
@@ -34,6 +36,9 @@ QStringList requestLines(const ApprovalRequest& request)
     QStringList lines{message("Site: %1").arg(request.site), message("Login: %1").arg(request.name)};
     if (!request.account.isEmpty()) {
         lines.append(message("Account: %1").arg(request.account));
+    }
+    if (!request.seed.isEmpty()) {
+        lines.append(message("2FA item: %1").arg(request.seed));
     }
     const auto other = otherSiteText(request);
     if (!other.isEmpty()) {
@@ -62,7 +67,8 @@ std::optional<QString> BrowserPromptWindow::pin(const ApprovalRequest& request, 
                          : message("The new password replaces the saved one, which is kept as a previous password."));
     } else {
         lines.append(request.needsOwnPassword
-                         ? message("Windows Hello comes next, then the password of this item.")
+                         ? request.seed.isEmpty() ? message("Windows Hello comes next, then the password of this item.")
+                                                  : message("Windows Hello comes next, then the password of the 2FA item.")
                          : message("Windows Hello comes next."));
     }
     return ask(titleFor(request), lines, message("Vaultwerk PIN"), problem);
@@ -75,7 +81,8 @@ std::optional<QString> BrowserPromptWindow::masterPassword(const QString& reason
 
 std::optional<QString> BrowserPromptWindow::ownPassword(const ApprovalRequest& request, const QString& problem)
 {
-    return ask(titleFor(request), requestLines(request), message("Password of this item"), problem);
+    return ask(titleFor(request), requestLines(request),
+               request.seed.isEmpty() ? message("Password of this item") : message("Password of the 2FA item"), problem);
 }
 
 void BrowserPromptWindow::dismiss()

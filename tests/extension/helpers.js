@@ -153,4 +153,52 @@ const test = base.extend({
   },
 });
 
-module.exports = { test, expect, EXTENSION_ID };
+// --- The mark and the list in a page ---
+
+const marks = (page) => page.locator("vaultwerk-mark");
+
+// Clicks the mark in a field with the mouse: it is in a closed shadow root, out of reach for selectors.
+async function clickMark(page, field) {
+  const input = page.locator(field);
+  await expect
+    .poll(async () => {
+      const box = await input.boundingBox();
+      for (const mark of await marks(page).all()) {
+        const at = await mark.boundingBox();
+        if (at && at.x > box.x && at.x < box.x + box.width && at.y >= box.y - 4 && at.y < box.y + box.height) {
+          await page.mouse.click(at.x + at.width / 2, at.y + at.height / 2);
+          return true;
+        }
+      }
+      return false;
+    })
+    .toBe(true);
+}
+
+async function listFrame(page) {
+  await expect.poll(() => page.frames().some((frame) => frame.url().includes("/list.html"))).toBe(true);
+  return page.frames().find((frame) => frame.url().includes("/list.html"));
+}
+
+async function openList(page, field = "#pass") {
+  await clickMark(page, field);
+  return listFrame(page);
+}
+
+const noList = (page) => expect.poll(() => page.locator("vaultwerk-list").count()).toBe(0);
+
+// Runs code where the content script runs, as an attacker would who has taken over the page's process.
+async function inContentScript(app, page, expression) {
+  const session = await app.context.newCDPSession(page);
+  const found = [];
+  session.on("Runtime.executionContextCreated", ({ context }) => found.push(context));
+  await session.send("Runtime.enable");
+  const context = found.find(({ origin }) => origin === `chrome-extension://${EXTENSION_ID}`);
+  const { result } = await session.send("Runtime.evaluate", {
+    expression, contextId: context.id, awaitPromise: true, returnByValue: true,
+  });
+  await session.detach();
+  return result.value;
+}
+
+module.exports = { test, expect, EXTENSION_ID, marks, listFrame, openList, noList, inContentScript };

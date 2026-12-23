@@ -15,7 +15,7 @@ class QDialog;
 
 namespace ProjectVault
 {
-// What an approval is for: filling a login, or updating its password. The sites are hosts in their ASCII form, so a
+// What an approval is for: filling a login or its 2FA code, or updating its password. The sites are hosts in their ASCII form, so a
 // look-alike name is recognised as one.
 struct ApprovalRequest
 {
@@ -26,6 +26,9 @@ struct ApprovalRequest
     QString name;
     // The user name; can be empty.
     QString account;
+    // The linked 2FA item when it is for its code; else empty.
+    QString seed;
+    // Of the item that is read: the login, or the 2FA item.
     bool needsOwnPassword = false;
     bool update = false;
     // Whether an update replaces a saved password, or gives the item its first one.

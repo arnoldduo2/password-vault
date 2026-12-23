@@ -6,7 +6,7 @@
 const VERSION = 1;
 const MAX_WRONG_GUESSES = 5;
 const TOKEN = "dGVzdC10b2tlbi1ub3QtYS1zZWNyZXQ=";
-const WITH_ORIGIN = ["find", "check", "save", "never"];
+const WITH_ORIGIN = ["find", "code", "check", "save", "never"];
 
 const fake = {
   // What helpers.js passes in: running, state, paired, records, never, clock, hostMissing.
@@ -26,9 +26,13 @@ const fake = {
   // Types that never get an answer.
   silent: [],
   handleMs: 2 * 60 * 1000,
+  codeMs: 60 * 1000,
   ...globalThis.fakeSetup,
 
   requests: [],
+  // How often the user was asked, and what `generate` has made.
+  approvals: 0,
+  generated: [],
   connections: 0,
   ports: new Set(),
   handles: new Map(),
@@ -184,6 +188,7 @@ function isValid(request) {
     case "launch":
     case "unlock":
     case "never":
+    case "generate":
       return true;
     case "pair":
       return isText(request.browser) && request.browser.trim() !== "" && request.browser.length <= 100;
@@ -204,6 +209,8 @@ function isValid(request) {
             !(request.handle !== undefined && asNew)))
       );
     }
+    case "code":
+      return isText(request.handle) && request.handle !== "" && isWhole(request.tab);
     case "fill":
       return isText(request.handle) && request.handle !== "";
     default:
@@ -247,6 +254,10 @@ async function outcomeOf(port, request) {
   if (type === "find") {
     return find(port, request);
   }
+  if (type === "generate") {
+    fake.generated.push(`made-up-${crypto.randomUUID().slice(0, 12)}`);
+    return { password: fake.generated.at(-1) };
+  }
   if (fake.active) {
     return { error: "busy" };
   }
@@ -262,6 +273,9 @@ async function outcomeOf(port, request) {
   }
   if (type === "fill") {
     return fill(port, request);
+  }
+  if (type === "code") {
+    return code(port, request);
   }
   if (type === "check") {
     return check(port, request);
@@ -283,6 +297,7 @@ async function outcomeOf(port, request) {
 
 // The error to reply with, or "" when approved.
 function approve(client) {
+  fake.approvals += 1;
   if (fake.approval !== "wait") {
     return Promise.resolve(fake.approval === "ok" ? "" : fake.approval);
   }
@@ -325,14 +340,14 @@ function find(client, { origin, tab }) {
     .slice(0, 50)
     .map(({ record, how }) => ({
       ...accountOf(record, newHandle({ client, tab, origin, record }), how === "host"),
-      hasCode: Boolean(record.hasCode),
+      hasCode: Boolean(record.code),
     }));
   return { accounts };
 }
 
 async function fill(client, request) {
   const handle = fake.handles.get(request.handle);
-  if (!handle || handle.client !== client || handle.tab === undefined) {
+  if (!handle || handle.client !== client || handle.tab === undefined || handle.codeOnly) {
     return { error: "expired" };
   }
   fake.handles.delete(request.handle);
@@ -340,7 +355,34 @@ async function fill(client, request) {
     return { error: "expired" };
   }
   const error = await approve(client);
-  return error ? { error } : { username: handle.record.username, password: handle.record.password };
+  if (error) {
+    return { error };
+  }
+  const { tab, origin, record } = handle;
+  const approved = Date.now() + fake.codeMs;
+  return {
+    username: record.username,
+    password: record.password,
+    ...(record.code && { codeHandle: newHandle({ client, tab, origin, record, codeOnly: true, approved }) }),
+  };
+}
+
+async function code(client, request) {
+  const handle = fake.handles.get(request.handle);
+  if (!handle || handle.client !== client || handle.tab === undefined) {
+    return { error: "expired" };
+  }
+  fake.handles.delete(request.handle);
+  if (
+    handle.until <= Date.now() ||
+    !handle.record.code ||
+    handle.tab !== request.tab ||
+    siteName(handle.origin) !== siteName(request.origin)
+  ) {
+    return { error: "expired" };
+  }
+  const error = (handle.approved ?? 0) > Date.now() ? "" : await approve(client);
+  return error ? { error } : { code: handle.record.code, validUntil: Math.ceil(Date.now() / 30_000) * 30 };
 }
 
 function knownLogins({ origin, username }) {
