@@ -59,7 +59,9 @@ It would be a failure if a password reached the browser without approval, or was
 1. The user clicks the Vaultwerk mark in the field and picks an account. Opening a page never starts a prompt by itself.
 2. A Vaultwerk window shows the site and account, and asks for the PIN, then Windows Hello.
 3. That one login is filled. The user presses the site's own sign-in button.
-4. If the login has a linked 2FA seed, its code can be filled within 60 seconds in the same tab and on the same site without asking again.
+4. If the login has a linked 2FA seed, its code can be filled within 60 seconds in the same tab and on the same site without asking again. A code is spread over fields that take one digit each.
+
+The list opens without a login selected. An arrow key or Tab goes to the first one, so a page can't get the user to choose one with a key pressed at the wrong moment.
 
 If the vault is locked, the list shows "Unlock Vaultwerk". An item with its own password also asks for that password.
 
@@ -74,10 +76,13 @@ If the vault is locked, the list shows "Unlock Vaultwerk". An item with its own 
  +--------------------------------------+
 ```
 
-- It appears after a login or sign-up form is submitted, once the page moves on or the form goes away. A login that visibly failed is not offered.
+- It appears after a login or sign-up form is submitted, once the page moves on or the form goes away. A form that stays is watched for up to 60 seconds, as some sites take their time. A login is not offered if a password is asked for again.
+- **Sign-up or changed password:** always offered, also when the site then shows its login page. Only the same kind of form coming again counts as failed.
+- **More than one:** a second password takes the place of one that still waits only for the same user name or for none. Otherwise both wait, and the badge on the icon shows how many.
+- **Nobody answers:** after 5 minutes the password is dropped and a message says it was not saved.
 - **Unknown login:** Save creates a personal account in the Standard tier.
 - **Known login, different password:** the prompt says "Update password" and asks for the PIN in Vaultwerk.
-- **Saved for another host of the same domain, different password:** the prompt has two buttons, "Save as a new login" (one click) and "Update the saved one" (PIN).
+- **Saved for another host of the same domain, different password:** the prompt has two buttons, "Save as a new login" (one click) and "Update the saved one" (PIN). It does not open by itself then: only the badge on the icon says that it waits, so that one host can't bring up what is saved for another.
 - **Several saved logins with this username on the site:** the user picks which one to update.
 - **A page without a user name,** such as one that only confirms or changes a password: any saved login of exactly this host can be meant. Nothing is shown if one of them has the password; otherwise the user picks the login to update, or saves a new one.
 - **An item with its own password:** Vaultwerk can't open it to compare. It remembers, in memory only, a salted hash of what it last filled, so that signing in with that is not offered as a change. This is forgotten on a lock, when the item changes, and when the browser that filled it is removed.
@@ -85,7 +90,7 @@ If the vault is locked, the list shows "Unlock Vaultwerk". An item with its own 
 - **Same password as stored:** nothing is shown. Vaultwerk does the comparison and answers only new, changed, same, or that a choice is needed.
 - **Vault locked:** the prompt says "Unlock and save". After 5 minutes the password is dropped and a message says it was not saved.
 - **Never here:** remembered in the vault for that site and can be undone in Settings.
-- Sign-up forms also offer a strong generated password.
+- Sign-up forms also offer a strong generated password, no longer than the field takes. If that is under 12 characters, the list says that the user has to choose one. A generated password waits, with a badge on the icon, from the moment it is filled until it is saved or refused. The 5 minutes begin when its form is gone. It is offered on a "Never here" site too, as the user asked for it.
 
 The prompt is drawn in an extension page, not in the website's own content, so the site cannot read or click it.
 

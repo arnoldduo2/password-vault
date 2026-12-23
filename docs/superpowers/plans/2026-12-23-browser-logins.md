@@ -299,7 +299,7 @@ class BrowserBroker : public QObject { public:
 
 **Files:** Create `extension/{forms.js,content.js,list.html,list.js}`, `tests/extension/{pages/,fill.spec.js}`.
 
-**Produces:** `forms.js`: `findForms(root) -> [{kind: "login"|"username"|"signup"|"change", username, password, newPassword, code}]`, `fillField(input, value)`.
+**Produces:** `forms.js`: `findForms(root) -> [{kind: "login"|"username"|"signup"|"change", username, password, newPassword, codes}]`, `fillField(input, value)`.
 
 - [ ] **Step 1: Write failing tests** on local pages (login; username only; sign-up with confirmation; change password with three fields; password shown as text; form added after loading; form in an open shadow root; form in a frame from another site; hidden decoy password field):
   - the mark appears on login and username fields only, never in the other site's frame or on the decoy;
@@ -323,7 +323,9 @@ class BrowserBroker : public QObject { public:
   - `choose` without `canAdd` shows the logins by name and only "Update the saved one";
   - closing the prompt without a choice sends no `save`; when `save` itself answers `choose`, the choice is shown and the password is kept; `expired` gets new handles with a `save` without a choice and shows the choice again;
   - `ownVault` shows "Store this password in Vaultwerk itself." and drops the password;
-  - a form still showing its password field 3 seconds after submitting is not offered;
+  - a login form that still shows its password field, also a locked one, is watched for up to 60 seconds and not offered if it stays; a sign-up or change counts as failed only if the same kind of form is still there, so one that ends on a login page is offered;
+  - a second password replaces a waiting one only for the same or an empty user name; a generated password waits from the moment it is filled; any offer without an answer ends with "The password for %1 was not saved.";
+  - with only logins of another host of the domain, the badge appears and the popup does not open by itself;
   - a user name entered on the previous step is offered with the password, for the same tab and site, for 5 minutes;
   - `same` and `never` show nothing; "Never here" sends `never`; "Not now" drops the password;
   - locked: "Unlock and save" sends `unlock`, waits for the `unlocked` event and saves; after 5 minutes it shows "The password for %1 was not saved.";
