@@ -44,8 +44,10 @@ add_library(vaultwerk_ui STATIC
     UpdateInstaller.cpp
     UpdateService.cpp
     Sidebar.cpp
+    RunningInstance.cpp
     VaultFonts.cpp
     VaultIcons.cpp
+    VaultSession.cpp
     ../gui/osutils/ScreenLockListener.cpp
     ../gui/osutils/ScreenLockListenerPrivate.cpp
     ../gui/osutils/winutils/ScreenLockListenerWin.cpp)

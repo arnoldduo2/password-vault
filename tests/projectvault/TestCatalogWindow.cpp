@@ -7,6 +7,8 @@
 #include "projectvault/AuditEngine.h"
 #include "projectvault/Authenticator.h"
 #include "projectvault/AuditPage.h"
+#include "projectvault/BackupService.h"
+#include "projectvault/BrowserAccess.h"
 #include "projectvault/GeneratorPage.h"
 #include "projectvault/ImportDialog.h"
 #include "projectvault/InspectorPane.h"
@@ -15,9 +17,11 @@
 #include "projectvault/PayloadStore.h"
 #include "projectvault/ProjectVaultWidget.h"
 #include "projectvault/RecordDialog.h"
+#include "projectvault/RunningInstance.h"
 #include "projectvault/UpdateService.h"
 #include "projectvault/UpdateSigning.h"
 #include "projectvault/VaultFonts.h"
+#include "projectvault/VaultSession.h"
 #include "core/CustomData.h"
 #include "core/Database.h"
 #include "core/Entry.h"
@@ -58,8 +62,12 @@
 #include <QRegularExpression>
 #include <QSettings>
 #include <QFile>
+#include <QEventLoop>
 #include <QFileDialog>
+#include <QMenu>
+#include <QSystemTrayIcon>
 #include <QTemporaryDir>
+#include <QTest>
 #include <QThread>
 #include <QTimer>
 
@@ -101,6 +109,30 @@ public:
     static void restoreFrom(ProjectVaultWidget& widget, const QString& source)
     {
         widget.restoreBackupFrom(source);
+    }
+    // Turns the browser connection on as the Settings page will: by giving the vault a PIN.
+    static void turnBrowserOn(ProjectVaultWidget& widget)
+    {
+        QString error;
+        const auto access = withPin(widget.m_store->browserAccess(), QStringLiteral("402718"));
+        if (!access || !widget.m_store->saveBrowserAccess(*access, error)) {
+            qFatal("Test PIN failed: %s", qPrintable(error));
+        }
+        widget.m_session->setEnabled(true);
+    }
+    // Acts as if Windows had a notification area; `exits` counts how often the application would end.
+    static void useTray(ProjectVaultWidget& widget, int* exits)
+    {
+        widget.m_trayAvailable = [] { return true; };
+        widget.m_exit = [exits] { ++*exits; };
+    }
+    static QSystemTrayIcon* tray(const ProjectVaultWidget& widget)
+    {
+        return widget.m_tray.get();
+    }
+    static CatalogStore& store(ProjectVaultWidget& widget)
+    {
+        return *widget.m_store;
     }
     static bool isProtected(const ProjectVaultWidget& widget)
     {
@@ -3637,6 +3669,236 @@ void testPreviousPasswords()
     }
 }
 
+// With the browser connection on, the window locks as before while the session keeps the vault for the browser.
+void testBrowserSession()
+{
+    using Access = ProjectVault::ProjectVaultWidgetTestAccess;
+    QTemporaryDir directory;
+    if (!directory.isValid()) {
+        qFatal("Test directory creation failed");
+    }
+    const auto check = [](bool condition, const char* context) {
+        if (!condition) {
+            qFatal("Browser session regression: %s", context);
+        }
+    };
+    const auto path = directory.filePath(QStringLiteral("catalog.kdbx"));
+    ProjectVault::ProjectVaultWidget window(path);
+    auto* hello = Access::useFakeHello(window);
+    int exits = 0;
+    Access::useTray(window, &exits);
+    window.resize(1280, 800);
+    window.show();
+    QApplication::processEvents();
+    const auto password = QStringLiteral("dummy-browser-session-password");
+    auto& session = window.session();
+    const auto open = [&window] { return findButton(window, QStringLiteral("Lock vault")) != nullptr; };
+    const auto unlock = [&](const QString& typed) {
+        passwordField(window, QStringLiteral("Master key"))->setText(typed);
+        button(window, QStringLiteral("Unlock vault"))->click();
+        QApplication::processEvents();
+        return open();
+    };
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    passwordField(window, QStringLiteral("Confirm master key"))->setText(password);
+    button(window, QStringLiteral("Create encrypted vault"))->click();
+    QApplication::processEvents();
+
+    // Off: locking closes the vault, and there is no tray icon.
+    check(!session.store() && !Access::tray(window), "a vault without a PIN is not for the browser");
+    lockVault(window);
+    check(!session.held(), "locking keeps nothing while the connection is off");
+    check(unlock(password), "unlock without a kept vault");
+
+    Access::turnBrowserOn(window);
+    check(session.store() == &Access::store(window) && Access::tray(window), "the PIN turns the connection on");
+    ProjectVault::CatalogRecord login;
+    login.name = QStringLiteral("Example");
+    login.type = QStringLiteral("Password");
+    login.isAccount = true;
+    Access::saveRecord(window, login);
+
+    lockVault(window);
+    check(!open() && !Access::store(window).isOpen() && Access::records(window).isEmpty(), "the window is locked");
+    check(session.held() && session.store() == session.held() && session.held()->records().size() == 1,
+          "the browser can still use the vault");
+
+    // The window asks for the master password all the same.
+    auto* held = session.held();
+    check(!unlock(QStringLiteral("dummy-wrong-password")) && session.held() == held && held->isOpen(),
+          "a wrong password leaves the kept vault alone");
+    check(anyLabelContains(window, QStringLiteral("Could not unlock")), "a wrong password is reported");
+    check(unlock(password) && !session.held() && session.store() == &Access::store(window)
+              && Access::records(window).size() == 1,
+          "the right password takes the kept vault back");
+    auto record = Access::records(window).first();
+    record.notes = QStringLiteral("saved after taking it back");
+    Access::saveRecord(window, record);
+
+    // The time starts at the master password; when it is over, the window goes on.
+    session.limitMs = 1;
+    lockVault(window);
+    check(unlock(password), "unlock with a short time");
+    QTest::qWait(50);
+    check(!session.store() && open() && Access::store(window).isOpen(), "the window outlives the browser's time");
+    lockVault(window);
+    check(!session.held(), "nothing is kept after the time");
+    session.limitMs = 60 * 60 * 1000;
+    check(unlock(password) && session.store(), "the next unlock starts the time again");
+
+    // The Unlock factors count as before. A cancelled Hello or a wrong key leaves the kept vault where it is.
+    const auto recovery = turnOnHello(window, password);
+    lockVault(window);
+    check(session.held() && session.held()->isProtected(), "a protected vault is kept too");
+    hello->cancel = true;
+    check(!unlock(password) && session.held(), "a cancelled Windows Hello leaves the kept vault");
+    hello->cancel = false;
+    check(!unlock(QStringLiteral("dummy-wrong-password")) && session.held(), "Hello does not replace the password");
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    answerPrompt(QString(QStringLiteral("AB")).repeated(32));
+    button(window, QStringLiteral("Use recovery key"))->click();
+    QApplication::processEvents();
+    check(!open() && session.held(), "a wrong recovery key leaves the kept vault");
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    answerPrompt(recovery);
+    button(window, QStringLiteral("Use recovery key"))->click();
+    QApplication::processEvents();
+    check(open(), "the recovery key takes the kept vault back");
+    lockVault(window);
+    const auto prompts = hello->prompts;
+    check(unlock(password) && hello->prompts == prompts + 1, "Windows Hello takes the kept vault back");
+
+    // The unlock code: a wrong one gives the vault back to the session, and a lock during the prompt closes it.
+    const auto seed = ProjectVault::Authenticator::newSeed();
+    const auto then = QDateTime::currentSecsSinceEpoch() - 60;
+    const auto recoveryCode = ProjectVault::Authenticator::newRecoveryCode();
+    Access::enrollAuthenticator(window, seed, recoveryCode, currentCode(seed, then), then);
+    QString error;
+    check(Access::store(window).saveSignInPolicy(
+              ProjectVault::withFactor(Access::store(window).signInPolicy(), ProjectVault::GatedAction::Unlock,
+                                       ProjectVault::Factor::Authenticator, true),
+              error),
+          "ask for a code at unlock");
+    lockVault(window);
+    answerPrompt(QStringLiteral("not a code"));
+    check(!unlock(password) && session.held() && session.held()->isSealed() && !Access::store(window).isOpen(),
+          "a wrong unlock code gives the vault back");
+    whenShown(inputPrompt(), [&session](QWidget*) { session.lockAll(); });
+    check(!unlock(password) && !session.held() && !Access::store(window).isOpen(),
+          "locking the computer during the unlock code closes the vault");
+    // Not the six-digit code: a slow run could reach the next one before it is checked.
+    answerPrompt(recoveryCode);
+    check(unlock(password), "unlock with a code");
+    check(session.store(), "unlocking after everything was locked starts the time");
+
+    // Closing the window locks and hides it. The tray menu brings it back, locks everything, or ends the application.
+    check(!window.close() && window.isHidden() && session.held() && exits == 0, "closing leaves Vaultwerk in the tray");
+    const auto trayAction = [&window](const QString& text) {
+        for (auto* action : Access::tray(window)->contextMenu()->actions()) {
+            if (action->text() == text) {
+                action->trigger();
+                return;
+            }
+        }
+        qFatal("Tray action missing: %s", qPrintable(text));
+    };
+    trayAction(QStringLiteral("Open Vaultwerk"));
+    check(window.isVisible() && !open() && session.held(), "the tray opens the locked window");
+    held = session.held();
+    trayAction(QStringLiteral("Lock now"));
+    check(!session.held() && !session.store() && !held->isOpen() && Access::tray(window), "Lock now closes the kept vault");
+    answerPrompt(recoveryCode);
+    check(unlock(password), "unlock after Lock now");
+    trayAction(QStringLiteral("Quit"));
+    check(window.isHidden() && exits == 1 && !session.held() && !Access::store(window).isOpen(), "Quit really ends it");
+}
+
+// The browser's catalog and one that the window restores or closes are never open at the same time.
+void testRestoreWithKeptVault()
+{
+    using Access = ProjectVault::ProjectVaultWidgetTestAccess;
+    QTemporaryDir directory;
+    if (!directory.isValid()) {
+        qFatal("Test directory creation failed");
+    }
+    const auto password = QStringLiteral("dummy-kept-restore-password");
+    const auto recovery = QStringLiteral("dummy-kept-restore-recovery");
+    const auto path = directory.filePath(QStringLiteral("catalog.kdbx"));
+    const auto backup = directory.filePath(QStringLiteral("kept.vwbak"));
+    ProjectVault::ProjectVaultWidget window(path, directory.path());
+    window.show();
+    QApplication::processEvents();
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    passwordField(window, QStringLiteral("Confirm master key"))->setText(password);
+    button(window, QStringLiteral("Create encrypted vault"))->click();
+    Access::turnBrowserOn(window);
+    QString error;
+    if (!ProjectVault::BackupService::save(backup, recovery, Access::store(window),
+                                           Access::store(window).payloadDirectory(), error)) {
+        qFatal("Kept vault backup failed: %s", qPrintable(error));
+    }
+    lockVault(window);
+    auto* held = window.session().held();
+    if (!held) {
+        qFatal("The vault was not kept before the restore");
+    }
+    answerPrompt(recovery, [&password] {
+        answerPrompt(password, [] {
+            answerPrompt({}, [] {
+                whenShown(modal(QStringLiteral("Activate restored vault")), [](QWidget* shown) {
+                    qobject_cast<QMessageBox*>(shown)->button(QMessageBox::Yes)->click();
+                });
+            });
+        });
+    });
+    Access::restoreFrom(window, backup);
+    if (window.session().held() || held->isOpen() || window.session().isEnabled()
+        || Access::store(window).path() == path) {
+        qFatal("Restoring kept the replaced vault open for the browser");
+    }
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    button(window, QStringLiteral("Unlock vault"))->click();
+    QApplication::processEvents();
+    if (!findButton(window, QStringLiteral("Lock vault")) || window.session().store() != &Access::store(window)) {
+        qFatal("The restored vault did not open with its browser connection");
+    }
+}
+
+// Starting Vaultwerk again for the same folder shows the window that is already there.
+void testRunningInstance()
+{
+    using ProjectVault::RunningInstance;
+    QTemporaryDir directory;
+    if (!directory.isValid() || RunningInstance::show(directory.path())) {
+        qFatal("Nothing runs for a new folder");
+    }
+    RunningInstance running(directory.path());
+    int shown = 0;
+    QObject::connect(&running, &RunningInstance::showRequested, [&shown] { ++shown; });
+    if (!running.listen()) {
+        qFatal("The running instance can't be asked");
+    }
+    // The second start waits for the answer, so it needs its own thread here.
+    const auto ask = [](const QString& path) {
+        bool answered = false;
+        auto* second = QThread::create([&answered, path] { answered = RunningInstance::show(path); });
+        QEventLoop loop;
+        QObject::connect(second, &QThread::finished, &loop, &QEventLoop::quit);
+        second->start();
+        loop.exec();
+        second->wait();
+        delete second;
+        return answered;
+    };
+    if (!ask(directory.path()) || shown != 1 || !ask(QDir::toNativeSeparators(directory.path()).toUpper()) || shown != 2) {
+        qFatal("A second start did not reach the running window");
+    }
+    QTemporaryDir other;
+    if (ask(other.path()) || shown != 2) {
+        qFatal("Another folder reached this window");
+    }
+}
+
 // A found update is offered on the unlock page; installing it downloads, verifies, locks and closes.
 void testUpdateInstall()
 {
@@ -3728,6 +3990,9 @@ int main(int argc, char** argv)
         qFatal("Cryptography initialization failed");
     }
     testBundledFonts();
+    testBrowserSession();
+    testRestoreWithKeptVault();
+    testRunningInstance();
     testPreviousPasswords();
     testUpdateInstall();
     testOldVaultBackupOffer();

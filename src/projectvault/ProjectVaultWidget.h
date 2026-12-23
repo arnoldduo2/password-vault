@@ -34,6 +34,7 @@ class QLabel;
 class QLineEdit;
 class QPushButton;
 class QStackedWidget;
+class QSystemTrayIcon;
 class QTimer;
 
 namespace ProjectVault
@@ -48,6 +49,7 @@ class StagedInstaller;
 class UpdateService;
 class Toast;
 class Sidebar;
+class VaultSession;
 struct PaymentChange;
 struct PaymentData;
 struct RecordDraft;
@@ -64,6 +66,10 @@ public:
     void startUpdates();
     // A downloaded, verified installer the user asked for. main() starts it after the window is gone.
     std::unique_ptr<StagedInstaller> takePendingInstaller();
+    // What the browser connection may use, also while this window is locked.
+    VaultSession& session();
+    // Shows the window in front, also from the tray.
+    void bringForward();
 
 private:
     friend class ProjectVaultWidgetTestAccess; // tests replace m_publishOverride; production never sets it
@@ -74,7 +80,7 @@ private:
     void setUpdateService(std::unique_ptr<UpdateService> updates);
     void refreshUpdates();
     void showUpdate();
-    // Locks the vault and closes the application so that the setup can replace it.
+    // Locks everything and closes the application so that the setup can replace it.
     void installUpdate();
 
     QVector<CatalogRecord> sampleRecords() const;
@@ -87,6 +93,13 @@ private:
     void openWithRecoveryKey();
     // Opens or creates the catalog with the typed master key; `secret` is wiped.
     void unlockWith(QByteArray& secret);
+    // The same for a catalog that the session kept open for the browser: a wrong key leaves it there.
+    bool takeBackStore(const QByteArray& secret, QString& error);
+    // Ends the use of m_store: the session keeps it for the browser or it is closed, and m_store is a closed one.
+    void releaseStore();
+    // The tray icon is there only while the browser connection is on; closing the window then only hides it.
+    void refreshTray();
+    void quit();
     HelloProvider& hello();
     // Runs `work`, which may show a Windows Hello prompt, with the current page disabled.
     void duringHelloPrompt(const std::function<void()>& work);
@@ -230,7 +243,9 @@ private:
     void changeLink(const QUuid& item, const QUuid& login);
     // Says there is nothing to choose from; true when the user wants to create one instead.
     bool offerCreate(const QString& title, const QString& text, const QString& action);
+    // Locks this window. The session's lockAll() also ends the browser's use of the vault.
     void lock();
+    void rejectDialogs();
     int selectedRecord() const;
     void applyTheme(bool dark, bool persist = true);
     void toggleTheme();
@@ -257,7 +272,14 @@ private:
     const QStringList m_environments{
         QStringLiteral("Production"), QStringLiteral("Development"), QStringLiteral("Staging")};
 
+    // Open only while this window is unlocked. Locking can replace it, so never keep a reference to it over a prompt.
     std::unique_ptr<CatalogStore> m_store;
+    std::unique_ptr<VaultSession> m_session;
+    std::unique_ptr<QSystemTrayIcon> m_tray;
+    // Tests have no tray, and no application to end.
+    std::function<bool()> m_trayAvailable;
+    std::function<void()> m_exit;
+    bool m_quitting = false;
     // Made on first use; tests put a fake here so Windows is never asked.
     std::unique_ptr<HelloProvider> m_hello;
     QDir m_storageRoot;

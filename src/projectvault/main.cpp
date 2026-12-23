@@ -6,6 +6,7 @@
 #include "BackupService.h"
 #include "BridgeServer.h"
 #include "BrowserRegistration.h"
+#include "RunningInstance.h"
 #include "UpdateInstaller.h"
 #include "UpdateService.h"
 #include "VaultFonts.h"
@@ -116,9 +117,16 @@ int main(int argc, char* argv[])
     QLockFile instance(root.filePath(QStringLiteral("vaultwerk.instance")));
     instance.setStaleLockTime(0);
     if (!instance.tryLock(0)) {
+        // It can run with its window hidden, so a second start is how to find it.
+        if (ProjectVault::RunningInstance::show(directory)) {
+            return 0;
+        }
         QMessageBox::warning(nullptr, QObject::tr("Vaultwerk"), QObject::tr("The vault is already open or its directory is unavailable."));
         return 1;
     }
+    // Before the slower steps below, so that a second start meanwhile is answered.
+    ProjectVault::RunningInstance running(directory);
+    running.listen();
     QString error;
     const auto catalogPath = ProjectVault::BackupService::activeCatalog(root, error);
     if (catalogPath.isEmpty()) {
@@ -128,6 +136,8 @@ int main(int argc, char* argv[])
     int result = 0;
     {
         ProjectVault::ProjectVaultWidget window(catalogPath, directory);
+        QObject::connect(&running, &ProjectVault::RunningInstance::showRequested, &window,
+                         &ProjectVault::ProjectVaultWidget::bringForward);
         window.show();
         window.startUpdates();
         const auto trial = parser.isSet(browserTrial) ? startBrowserTrial(window) : nullptr;

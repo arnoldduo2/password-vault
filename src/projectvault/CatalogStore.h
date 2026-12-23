@@ -100,8 +100,15 @@ class CatalogStore
 {
 public:
     explicit CatalogStore(QString path);
+    const QString& path() const;
     bool exists() const;
+    // Also true while the key is sealed.
     bool isOpen() const;
+    // For a catalog that stays open behind a locked window: its key is kept encrypted in memory (CryptProtectMemory)
+    // and only put together while something uses it. Closes the catalog when Windows can't encrypt it.
+    void sealKey();
+    void unsealKey();
+    bool isSealed() const;
     bool usesKey(const CompositeKey& key) const;
     // `secret` is the second factor of a Hello-protected catalog (see HelloProtection.h); ignored for others.
     bool open(const QString& password, bool create, QString& error, const QByteArray& secret = {});
@@ -151,13 +158,18 @@ public:
     QDir payloadDirectory() const;
 
 private:
+    friend class KeyAccess;
+    // The key itself, sealed or not; null while closed.
+    QSharedPointer<const CompositeKey> key() const;
     bool write(const QVector<CatalogRecord>& records, QString& error, bool creating = false);
     bool rekey(const QString& password, const QByteArray& secret, const QByteArray& blob, QString& error);
     bool commit(const QVector<CatalogRecord>& records, const SharedVaultReference* shared, QString& error);
 
     QString m_path;
     QLockFile m_lock;
+    // Null while closed, and while m_sealedKey holds its parts instead.
     QSharedPointer<const CompositeKey> m_key;
+    QByteArray m_sealedKey;
     // Set together with the second part of m_key while the catalog is Hello-protected.
     QByteArray m_protectionBlob;
     QByteArray m_fileHash;
@@ -167,6 +179,18 @@ private:
     QJsonObject m_browserAccess;
     int m_loadedSchema = 0;
     SharedVaultReference m_shared;
+};
+
+// The key of an open catalog for as long as this lives. Without a password typed, so only for the browser broker.
+class KeyAccess
+{
+public:
+    explicit KeyAccess(const CatalogStore& store);
+    // Null when the catalog is closed.
+    QSharedPointer<const CompositeKey> key() const;
+
+private:
+    QSharedPointer<const CompositeKey> m_key;
 };
 } // namespace ProjectVault
 

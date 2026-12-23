@@ -5,6 +5,7 @@
 #include "ProjectVaultWidget.h"
 #include "Authenticator.h"
 #include "BackupService.h"
+#include "BrowserAccess.h"
 #include "CloudBackup.h"
 #include "AuditEngine.h"
 #include "AuditPage.h"
@@ -28,6 +29,7 @@
 #include "UpdateService.h"
 #include "VaultFonts.h"
 #include "VaultIcons.h"
+#include "VaultSession.h"
 #include "gui/osutils/ScreenLockListener.h"
 #include "core/PasswordGenerator.h"
 #include "crypto/Random.h"
@@ -59,6 +61,7 @@
 #include <QInputDialog>
 #include <QLineEdit>
 #include <QLocale>
+#include <QMenu>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPropertyAnimation>
@@ -75,6 +78,8 @@
 #include <QStackedWidget>
 #include <QStyle>
 #include <QStyleHints>
+#include <QSystemTrayIcon>
+#include <QThread>
 #include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -91,6 +96,7 @@
 #endif
 
 #include <algorithm>
+#include <utility>
 
 namespace ProjectVault
 {
@@ -322,6 +328,9 @@ QVector<CatalogRecord> ProjectVaultWidget::sampleRecords() const
 
 ProjectVaultWidget::ProjectVaultWidget(const QString& catalogPath, const QString& storageRoot)
     : m_store(std::make_unique<CatalogStore>(catalogPath))
+    , m_session(std::make_unique<VaultSession>())
+    , m_trayAvailable(&QSystemTrayIcon::isSystemTrayAvailable)
+    , m_exit([] { QCoreApplication::exit(0); })
     , m_storageRoot(storageRoot.isEmpty() ? QFileInfo(catalogPath).absolutePath() : storageRoot)
     , m_payloadDirectory(QFileInfo(catalogPath).dir().filePath(QStringLiteral("payloads")))
 {
@@ -354,6 +363,19 @@ ProjectVaultWidget::ProjectVaultWidget(const QString& catalogPath, const QString
     m_backupSchedule = new QTimer(this);
     m_backupSchedule->setInterval(60000);
     connect(m_backupSchedule, &QTimer::timeout, this, &ProjectVaultWidget::runAutomaticBackup);
+    connect(m_session.get(), &VaultSession::enabledChanged, this, &ProjectVaultWidget::refreshTray);
+    connect(m_session.get(), &VaultSession::lockRequested, this, [this] {
+        lock();
+        // While the unlock code is asked for, the catalog is open behind the unlock page.
+        if (m_store->isOpen()) {
+            rejectDialogs();
+            releaseStore();
+        }
+    });
+    // Every change here runs in a dialog or in the nested event loop of a vault read or a prompt.
+    m_session->windowBusy = [] {
+        return QApplication::activeModalWidget() || QThread::currentThread()->loopLevel() > 1;
+    };
     connect(qApp, &QApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
         if (state != Qt::ApplicationActive) {
             if (paymentOpen(m_selectedId)) {
@@ -391,7 +413,7 @@ ProjectVaultWidget::ProjectVaultWidget(const QString& catalogPath, const QString
     qApp->installEventFilter(this);
     if (QApplication::platformName() == QStringLiteral("windows")) {
         auto* screenLock = new ScreenLockListener(this);
-        connect(screenLock, &ScreenLockListener::screenLocked, this, &ProjectVaultWidget::lock);
+        connect(screenLock, &ScreenLockListener::screenLocked, m_session.get(), &VaultSession::lockAll);
     }
 
     // Ctrl+L locks the vault from anywhere in the workspace (lock() ignores it on the unlock page).
@@ -418,6 +440,55 @@ ProjectVaultWidget::ProjectVaultWidget(const QString& catalogPath, const QString
 }
 
 ProjectVaultWidget::~ProjectVaultWidget() = default;
+
+VaultSession& ProjectVaultWidget::session()
+{
+    return *m_session;
+}
+
+void ProjectVaultWidget::bringForward()
+{
+    setWindowState(windowState() & ~Qt::WindowMinimized);
+    show();
+    raise();
+    activateWindow();
+}
+
+void ProjectVaultWidget::refreshTray()
+{
+    const bool wanted = m_session->isEnabled() && m_trayAvailable();
+    if (wanted == (m_tray != nullptr)) {
+        return;
+    }
+    // With the tray icon the application goes on without a visible window, also when a prompt closes last.
+    QApplication::setQuitOnLastWindowClosed(!wanted);
+    if (!wanted) {
+        m_tray.reset();
+        return;
+    }
+    auto* menu = new QMenu(this);
+    menu->addAction(tr("Open Vaultwerk"), this, &ProjectVaultWidget::bringForward);
+    menu->addAction(tr("Lock now"), m_session.get(), &VaultSession::lockAll);
+    menu->addSeparator();
+    menu->addAction(tr("Quit"), this, &ProjectVaultWidget::quit);
+    m_tray = std::make_unique<QSystemTrayIcon>(windowIcon());
+    connect(m_tray.get(), &QObject::destroyed, menu, &QObject::deleteLater);
+    connect(m_tray.get(), &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
+        if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick) {
+            bringForward();
+        }
+    });
+    m_tray->setToolTip(tr("Vaultwerk"));
+    m_tray->setContextMenu(menu);
+    m_tray->show();
+}
+
+void ProjectVaultWidget::quit()
+{
+    m_quitting = true;
+    m_session->lockAll();
+    close();
+}
 
 void ProjectVaultWidget::setUpdateService(std::unique_ptr<UpdateService> updates)
 {
@@ -494,8 +565,7 @@ void ProjectVaultWidget::installUpdate()
     if (!m_pendingInstaller) {
         return;
     }
-    lock();
-    close();
+    quit();
 }
 
 void ProjectVaultWidget::applyTheme(bool dark, bool persist)
@@ -1654,9 +1724,12 @@ void ProjectVaultWidget::restoreBackupFrom(const QString& source)
         QMessageBox::warning(this, tr("Restore failed"), error);
         return;
     }
-    lock();
+    // Also a catalog kept for the browser: it is the replaced one. Whether the restored one has a browser connection
+    // shows when it is unlocked.
+    m_session->lockAll();
+    m_session->setEnabled(false);
     const auto catalog = BackupService::activeCatalog(m_storageRoot, error);
-    m_store = std::make_unique<CatalogStore>(catalog);
+    m_session->retire(std::exchange(m_store, std::make_unique<CatalogStore>(catalog)));
     m_payloadDirectory = QFileInfo(catalog).dir().filePath(QStringLiteral("payloads"));
     updateUnlockPage();
     m_unlockStatus->setText(error.isEmpty() ? tr("Backup restored. Enter the master key of the restored vault.") : error);
@@ -1726,20 +1799,26 @@ void ProjectVaultWidget::openWithRecoveryKey()
 void ProjectVaultWidget::unlockWith(QByteArray& secret)
 {
     QString error;
-    const bool opened = m_store->open(m_password->text(), m_createCatalog, error, secret);
+    const bool kept = m_session->held() != nullptr;
+    const bool opened = kept ? takeBackStore(secret, error)
+                             : m_store->open(m_password->text(), m_createCatalog, error, secret);
     secret.fill(0);
     if (opened) {
         // Taken before the unlock code, which is recorded in the catalog and so already saves it in the new schema.
+        // A kept catalog was saved in it when it got its Vaultwerk PIN.
         QString unread;
-        const auto older = m_store->loadedSchema() < CatalogSchema ? m_store->encryptedSnapshot(unread) : QByteArray();
+        const auto older = !kept && m_store->loadedSchema() < CatalogSchema ? m_store->encryptedSnapshot(unread)
+                                                                          : QByteArray();
         if (!factorsFor(GatedAction::Unlock).contains(Factor::Authenticator) || verifyUnlockCode(error)) {
+            m_session->setEnabled(hasPin(m_store->browserAccess()));
+            m_session->windowUnlocked(m_store.get());
             enterWorkspace(false);
             if (!older.isEmpty()) {
                 offerUpgradeBackup(older);
             }
             return;
         }
-        m_store->close();
+        releaseStore();
     }
     updateUnlockPage();
     m_unlockStatus->setText(error);
@@ -1747,6 +1826,34 @@ void ProjectVaultWidget::unlockWith(QByteArray& secret)
     m_confirm->setText({});
     m_password->setFocus();
     animateShake(m_unlockCard);
+}
+
+bool ProjectVaultWidget::takeBackStore(const QByteArray& secret, QString& error)
+{
+    const auto& kept = *m_session->held();
+    if (!kept.usesKey(*kept.keyFor(m_password->text())) || (kept.isProtected() && !kept.matchesSecret(secret))) {
+        error = kept.isProtected() ? tr("Could not unlock the catalog. Check the master password and recovery key.")
+                                   : tr("Could not unlock the catalog. Check the master password.");
+        return false;
+    }
+    m_session->retire(std::exchange(m_store, m_session->takeBack()));
+    if (!m_store->isOpen()) {
+        error = tr("Could not unlock the catalog. Try again.");
+    }
+    return m_store->isOpen();
+}
+
+void ProjectVaultWidget::releaseStore()
+{
+    if (!m_store->isOpen()) {
+        return;
+    }
+    if (!m_session->keeps()) {
+        m_store->close();
+        m_session->windowLocked({});
+        return;
+    }
+    m_session->windowLocked(std::exchange(m_store, std::make_unique<CatalogStore>(m_store->path())));
 }
 
 HelloProvider& ProjectVaultWidget::hello()
@@ -2506,6 +2613,10 @@ void ProjectVaultWidget::revokeClipboard()
 
 void ProjectVaultWidget::closeEvent(QCloseEvent* event)
 {
+    const bool background = m_tray && !m_quitting;
+    if (background) {
+        lock();
+    }
     if (m_inspector) {
         maskSecret(false);
     }
@@ -2514,7 +2625,15 @@ void ProjectVaultWidget::closeEvent(QCloseEvent* event)
         QTimer::singleShot(150, this, &QWidget::close);
         return;
     }
+    if (background) {
+        event->ignore();
+        hide();
+        return;
+    }
     QMainWindow::closeEvent(event);
+    if (m_tray) {
+        m_exit();
+    }
 }
 
 bool ProjectVaultWidget::eventFilter(QObject* object, QEvent* event)
@@ -2522,6 +2641,10 @@ bool ProjectVaultWidget::eventFilter(QObject* object, QEvent* event)
     if (m_idle->isActive() && (event->type() == QEvent::KeyPress || event->type() == QEvent::MouseButtonPress
                               || event->type() == QEvent::Wheel || event->type() == QEvent::TouchBegin)) {
         m_idle->start();
+    }
+    // Windows ends the application, such as when signing out: closing is meant, not hiding.
+    if (object == qApp && event->type() == QEvent::Quit) {
+        m_quitting = true;
     }
     // A shown master key never leaves the field: no copy or cut (drag and the menu are off too).
     if (event->type() == QEvent::KeyPress && (object == m_password || object == m_confirm)
@@ -4122,13 +4245,8 @@ void ProjectVaultWidget::lock()
     m_toast->hide();
     m_pages->setCurrentIndex(0);
     maskSecret();
-    for (auto* dialog : findChildren<QDialog*>()) {
-        // The update dialog shows no vault data, and a download should survive the idle lock.
-        if (dialog->isVisible() && dialog->objectName() != QStringLiteral("updateDialog")) {
-            dialog->reject();
-        }
-    }
-    m_store->close();
+    rejectDialogs();
+    releaseStore();
     m_records.clear();
     m_selectedId = {};
     clearReuse();
@@ -4143,5 +4261,15 @@ void ProjectVaultWidget::lock()
     updateUnlockPage();
     animateReveal(m_pages->currentWidget(), 180);
     m_password->setFocus();
+}
+
+void ProjectVaultWidget::rejectDialogs()
+{
+    for (auto* dialog : findChildren<QDialog*>()) {
+        // The update dialog shows no vault data, and a download should survive the idle lock.
+        if (dialog->isVisible() && dialog->objectName() != QStringLiteral("updateDialog")) {
+            dialog->reject();
+        }
+    }
 }
 } // namespace ProjectVault

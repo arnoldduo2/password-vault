@@ -31,6 +31,13 @@
 #include <QStringList>
 #include <QUrl>
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <dpapi.h>
+
 #include <algorithm>
 
 namespace ProjectVault
@@ -233,17 +240,97 @@ bool CatalogStore::exists() const
     return QFileInfo::exists(m_path) || QFileInfo(m_path).isSymLink();
 }
 
+const QString& CatalogStore::path() const
+{
+    return m_path;
+}
+
 bool CatalogStore::isOpen() const
 {
-    return !m_key.isNull();
+    return !m_key.isNull() || isSealed();
+}
+
+bool CatalogStore::isSealed() const
+{
+    return !m_sealedKey.isEmpty();
+}
+
+void CatalogStore::sealKey()
+{
+    if (!m_key) {
+        return;
+    }
+    // One or two parts of 32 bytes, which is a multiple of the block size CryptProtectMemory asks for.
+    QByteArray parts;
+    parts.reserve(2 * SecretSize);
+    for (const auto& part : m_key->keys()) {
+        auto raw = part->rawKey();
+        parts.append(raw);
+        raw.fill(0);
+    }
+    if (parts.size() != SecretSize * m_key->keys().size() || parts.size() % CRYPTPROTECTMEMORY_BLOCK_SIZE != 0
+        || !CryptProtectMemory(parts.data(), static_cast<DWORD>(parts.size()), CRYPTPROTECTMEMORY_SAME_PROCESS)) {
+        parts.fill(0);
+        close();
+        return;
+    }
+    m_sealedKey = parts;
+    m_key.clear();
+}
+
+void CatalogStore::unsealKey()
+{
+    if (!isSealed()) {
+        return;
+    }
+    m_key = key();
+    m_sealedKey.clear();
+    if (!m_key) {
+        close();
+    }
+}
+
+QSharedPointer<const CompositeKey> CatalogStore::key() const
+{
+    if (!isSealed()) {
+        return m_key;
+    }
+    auto parts = m_sealedKey;
+    if (!CryptUnprotectMemory(parts.data(), static_cast<DWORD>(parts.size()), CRYPTPROTECTMEMORY_SAME_PROCESS)) {
+        return {};
+    }
+    auto password = parts.first(SecretSize);
+    auto secret = parts.sliced(SecretSize);
+    parts.fill(0);
+    auto key = QSharedPointer<CompositeKey>::create();
+    key->addKey(PasswordKey::fromRawKey(password));
+    if (!secret.isEmpty()) {
+        auto part = QSharedPointer<FileKey>::create();
+        part->setRawKey(secret);
+        key->addKey(part);
+    }
+    password.fill(0);
+    secret.fill(0);
+    return key;
+}
+
+KeyAccess::KeyAccess(const CatalogStore& store)
+    : m_key(store.key())
+{
+}
+
+QSharedPointer<const CompositeKey> KeyAccess::key() const
+{
+    return m_key;
 }
 
 bool CatalogStore::usesKey(const CompositeKey& key) const
 {
-    if (!isOpen()) {
+    const auto own = this->key();
+    if (!own) {
         return false;
     }
-    auto catalogKey = m_key->rawKey();
+    auto catalogKey = own->rawKey();
     auto candidate = key.rawKey();
     const bool same = !catalogKey.isEmpty() && catalogKey == candidate;
     catalogKey.fill(0);
@@ -270,19 +357,21 @@ bool CatalogStore::isProtected() const
 
 bool CatalogStore::matchesSecret(const QByteArray& secret) const
 {
-    if (!isProtected() || secret.size() != SecretSize || m_key->keys().size() != 2) {
+    const auto own = key();
+    if (!own || !isProtected() || secret.size() != SecretSize || own->keys().size() != 2) {
         return false;
     }
     FileKey part;
     part.setRawKey(secret);
-    return m_key->keys().at(1)->rawKey() == part.rawKey();
+    return own->keys().at(1)->rawKey() == part.rawKey();
 }
 
 QSharedPointer<CompositeKey> CatalogStore::keyFor(const QString& password) const
 {
     auto key = compositeKey(password, {});
-    if (isProtected() && m_key->keys().size() == 2) {
-        key->addKey(m_key->keys().at(1));
+    const auto own = this->key();
+    if (own && isProtected() && own->keys().size() == 2) {
+        key->addKey(own->keys().at(1));
     }
     return key;
 }
@@ -314,7 +403,8 @@ bool CatalogStore::open(const QString& password, bool create, QString& error, co
         close();
         return false;
     }
-    m_key = compositeKey(password, blob.isEmpty() ? QByteArray() : secret);
+    const QSharedPointer<const CompositeKey> typed = compositeKey(password, blob.isEmpty() ? QByteArray() : secret);
+    m_key = typed;
     m_protectionBlob = blob;
     if (create) {
         if (write({}, error, true)) {
@@ -329,10 +419,16 @@ bool CatalogStore::open(const QString& password, bool create, QString& error, co
     Database db;
     KeePass2Reader reader;
     if (!source.open(QIODevice::ReadOnly) || (m_fileHash = fingerprint(source)).isEmpty() || !source.seek(0)
-        || !reader.readDatabase(&source, m_key, &db)) {
+        || !reader.readDatabase(&source, typed, &db)) {
         error = blob.isEmpty()
                     ? message("Could not unlock the catalog. Check the master password and catalog file.")
                     : message("Could not unlock the catalog. Check the master password, recovery key and catalog file.");
+        close();
+        return false;
+    }
+    // Reading it runs a nested event loop, in which the computer can lock and everything is closed.
+    if (m_key != typed) {
+        error = message("The vault was locked while it was being opened.");
         close();
         return false;
     }
@@ -453,6 +549,7 @@ void CatalogStore::close()
     m_loadedSchema = 0;
     m_shared = {};
     m_key.clear();
+    m_sealedKey.clear();
     m_protectionBlob.clear();
     m_fileHash.clear();
     m_lock.unlock();
@@ -691,7 +788,8 @@ QByteArray CatalogStore::encryptedSnapshot(QString& error) const
 
 bool CatalogStore::changePassword(const QString& password, QString& error)
 {
-    if (!isOpen() || password.trimmed().isEmpty()) {
+    // Only the window re-keys the vault, so never while the key is sealed.
+    if (!m_key || password.trimmed().isEmpty()) {
         error = message("An unlocked catalog and a new password are required.");
         return false;
     }
@@ -706,7 +804,7 @@ bool CatalogStore::setProtection(const QString& password,
                                  QString& error,
                                  const QJsonObject* policy)
 {
-    if (!isOpen() || !usesKey(*keyFor(password))) {
+    if (!m_key || !usesKey(*keyFor(password))) {
         error = message("Enter the current catalog password.");
         return false;
     }
@@ -791,7 +889,8 @@ bool CatalogStore::write(const QVector<CatalogRecord>& records, QString& error, 
     }
     db.rootGroup()->setAutoTypeEnabled(Group::Disable);
     db.setKdf(KeePass2::uuidToKdf(KeePass2::KDF_ARGON2ID));
-    if (!db.setKey(m_key)) {
+    const auto catalogKey = key();
+    if (!catalogKey || !db.setKey(catalogKey)) {
         error = message("The catalog key could not be initialized.");
         return false;
     }

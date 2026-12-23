@@ -385,6 +385,12 @@ bool commitImport(CatalogStore& store,
         error = message("Could not write the shared vault.");
         return false;
     }
+    // Writing it reads the vault first, during which the window can lock while the store stays open for the browser.
+    if (store.isSealed()) {
+        discardSharedVault(payloadDirectory, staged->generation);
+        error = message("The vault was locked during the import. Nothing was imported.");
+        return false;
+    }
     // Catalog second: it publishes the staged generation, or discards it on failure.
     return store.addRecords(records, error, &*staged);
 }

@@ -211,13 +211,13 @@ add_unit_test(NAME testprojectvaultcatalog
                 ../src/projectvault/BrowserAccess.cpp
                 ../src/projectvault/CatalogStore.cpp ../src/projectvault/ItemTypes.cpp ../src/projectvault/Navigation.cpp
                 ../src/projectvault/PayloadStore.cpp
-        LIBS keepassxc_core)
+        LIBS keepassxc_core Crypt32)
 
 add_unit_test(NAME testprojectvaultimport
         SOURCES projectvault/TestImport.cpp ../src/projectvault/CatalogStore.cpp ../src/projectvault/ImportParsers.cpp
                 ../src/projectvault/ImportService.cpp ../src/projectvault/ItemTypes.cpp ../src/projectvault/PayloadStore.cpp
                 ../src/projectvault/PaymentData.cpp
-        LIBS keepassxc_core)
+        LIBS keepassxc_core Crypt32)
 
 add_unit_test(NAME testprojectvaulthello
         SOURCES projectvault/TestHelloProtection.cpp ../src/projectvault/BackupService.cpp
@@ -225,7 +225,7 @@ add_unit_test(NAME testprojectvaulthello
                 ../src/projectvault/ImportParsers.cpp ../src/projectvault/ImportService.cpp
                 ../src/projectvault/ItemTypes.cpp ../src/projectvault/PayloadStore.cpp
                 ../src/projectvault/PaymentData.cpp ../src/projectvault/SignInPolicy.cpp
-        LIBS keepassxc_core)
+        LIBS keepassxc_core Crypt32)
 
 add_unit_test(NAME testprojectvaultnavigation
         SOURCES projectvault/TestNavigation.cpp ../src/projectvault/ItemTypes.cpp ../src/projectvault/Navigation.cpp
@@ -265,7 +265,7 @@ target_include_directories(testprojectvaultsitematch PRIVATE ../src)
 if(WIN32)
     add_unit_test(NAME testprojectvaultcatalogui
             SOURCES projectvault/TestCatalogWindow.cpp ../src/projectvault/UpdateSigning.cpp
-            LIBS vaultwerk_ui)
+            LIBS vaultwerk_ui Qt6::Network Qt6::Test)
     set_property(TEST testprojectvaultcatalogui APPEND PROPERTY ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     add_unit_test(NAME testprojectvaultpaymentui
             SOURCES projectvault/TestPaymentWindow.cpp
@@ -275,6 +275,9 @@ if(WIN32)
             SOURCES projectvault/TestProtectedClipboard.cpp ../src/projectvault/ProtectedClipboard.cpp
             LIBS Qt6::Core User32)
     set_tests_properties(testprojectvaultclipboard PROPERTIES SKIP_RETURN_CODE 77)
+    add_unit_test(NAME testprojectvaultsession
+            SOURCES projectvault/TestVaultSession.cpp
+            LIBS vaultwerk_ui Qt6::Test)
     add_unit_test(NAME testprojectvaultupdate
             SOURCES projectvault/TestUpdate.cpp ../src/projectvault/UpdateSigning.cpp
             LIBS vaultwerk_ui Qt6::Test)
