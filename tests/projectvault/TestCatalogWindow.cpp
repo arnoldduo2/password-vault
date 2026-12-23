@@ -3489,6 +3489,148 @@ void saveScreenshots()
     }
 }
 
+// A login keeps its earlier passwords, in the shared vault and in its own file. They are shown one at a time after the
+// Reveal approval, can be restored, and are gone from the dialog when the vault locks.
+void testPreviousPasswords()
+{
+    QTemporaryDir directory;
+    if (!directory.isValid()) {
+        qFatal("Test directory creation failed");
+    }
+    ProjectVault::ProjectVaultWidget window(directory.filePath(QStringLiteral("catalog.kdbx")));
+    window.resize(1280, 800);
+    window.show();
+    QApplication::processEvents();
+    const auto password = QStringLiteral("dummy-previous-password");
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    passwordField(window, QStringLiteral("Confirm master key"))->setText(password);
+    button(window, QStringLiteral("Create encrypted vault"))->click();
+    QApplication::processEvents();
+    const auto title = QStringLiteral("Previous passwords");
+    const auto first = QStringLiteral("dummy first value");
+    const auto second = QStringLiteral("dummy second value");
+
+    // Only a login has them.
+    navEntry(window, QStringLiteral("All items"))->click();
+    answerStore({password});
+    QTimer::singleShot(0, [] {
+        fillMetadata(QStringLiteral("Key"), QStringLiteral("API key"), {}, 0, QStringLiteral("Website"), {},
+                     QStringLiteral("dummy key value"));
+    });
+    button(window, QStringLiteral("New secret"))->click();
+    if (!findButton(window, QStringLiteral("Reveal")) || findButton(window, title)) {
+        qFatal("An API key is not shown, or offers previous passwords");
+    }
+
+    for (int tier = 0; tier <= 1; ++tier) {
+        const auto name = QStringLiteral("Login %1").arg(tier);
+        const auto own = tier == 0 ? password : QStringLiteral("dummy-own-login-password");
+        const auto select = [&window, &name] {
+            navEntry(window, QStringLiteral("All items"))->click();
+            auto* list = credentials(window);
+            for (int row = 0; row < list->count(); ++row) {
+                if (rowName(list, row) == name) {
+                    list->setCurrentRow(row);
+                    QApplication::processEvents();
+                    return;
+                }
+            }
+            qFatal("List row missing: %s", qPrintable(name));
+        };
+        const auto open = [&](const std::function<void(QDialog*)>& action) {
+            bool opened = false;
+            answerPrompt(own, [&] {
+                whenShown(modal(title), [&opened, &action](QWidget* shown) {
+                    opened = true;
+                    action(qobject_cast<QDialog*>(shown));
+                });
+            });
+            button(window, title)->click();
+            QApplication::processEvents();
+            if (!opened) {
+                qFatal("The previous passwords did not open");
+            }
+        };
+
+        // The form only makes Standard logins; one with its own file was another kind of item before.
+        ProjectVault::CatalogRecord login;
+        login.name = name;
+        login.type = QStringLiteral("Password");
+        login.isAccount = true;
+        login.username = QStringLiteral("user@example.test");
+        login.protection = tier == 0 ? QStringLiteral("Standard") : QStringLiteral("Independent vault");
+        ProjectVault::ProjectVaultWidgetTestAccess::saveRecord(window, login);
+        select();
+        answerStore(tier == 0 ? QStringList{own} : QStringList{own, own});
+        QTimer::singleShot(0, [&first] {
+            auto* dialog = recordDialog();
+            field<QPlainTextEdit>(dialog, "recordValue")->setPlainText(first);
+            saveDialog(dialog);
+        });
+        button(window, QStringLiteral("Edit"))->click();
+        answerPrompt(own);
+        button(window, title)->click();
+        if (!labelWithText(window, QStringLiteral("No previous passwords are stored yet."))) {
+            qFatal("A new login does not say that it has no previous passwords");
+        }
+        answerStore({own});
+        QTimer::singleShot(0, [&second] {
+            auto* dialog = recordDialog();
+            field<QPlainTextEdit>(dialog, "recordValue")->setPlainText(second);
+            saveDialog(dialog);
+        });
+        button(window, QStringLiteral("Edit"))->click();
+
+        open([&](QDialog* dialog) {
+            if (widgetTreeContains(*dialog, first)) {
+                qFatal("A previous password is shown before it is asked for");
+            }
+            button(*dialog, QStringLiteral("Show"))->click();
+            if (!widgetTreeContains(*dialog, first) || findButton(*dialog, QStringLiteral("Show"))) {
+                qFatal("The previous password is not shown, or is not the only one");
+            }
+            button(*dialog, QStringLiteral("Hide"))->click();
+            if (widgetTreeContains(*dialog, first)) {
+                qFatal("The previous password was not hidden");
+            }
+            button(*dialog, QStringLiteral("Show"))->click();
+            auto* expiry = dialog->findChild<QTimer*>(QStringLiteral("previousExpiry"));
+            if (!expiry || !expiry->isActive()) {
+                qFatal("A shown previous password stays visible");
+            }
+            expiry->start(0);
+            QApplication::processEvents();
+            if (widgetTreeContains(*dialog, first)) {
+                qFatal("The previous password was not hidden in time");
+            }
+            answerStore({own});
+            button(*dialog, QStringLiteral("Restore"))->click();
+        });
+        answerPrompt(own);
+        button(window, QStringLiteral("Reveal"))->click();
+        if (!widgetTreeContains(window, first)) {
+            qFatal("The previous password was not restored");
+        }
+
+        open([&](QDialog* dialog) {
+            button(*dialog, QStringLiteral("Show"))->click();
+            if (!widgetTreeContains(*dialog, second)) {
+                qFatal("Restoring did not keep the password it replaced");
+            }
+            lockVault(window);
+            if (dialog->isVisible() || widgetTreeContains(*dialog, second)) {
+                qFatal("Locking left a previous password in the dialog");
+            }
+        });
+        if (findButton(window, QStringLiteral("Lock vault"))) {
+            qFatal("The vault did not lock over the previous passwords");
+        }
+        passwordField(window, QStringLiteral("Master key"))->setText(password);
+        button(window, QStringLiteral("Unlock vault"))->click();
+        QApplication::processEvents();
+    }
+}
+
 // A found update is offered on the unlock page; installing it downloads, verifies, locks and closes.
 void testUpdateInstall()
 {
@@ -3580,6 +3722,7 @@ int main(int argc, char** argv)
         qFatal("Cryptography initialization failed");
     }
     testBundledFonts();
+    testPreviousPasswords();
     testUpdateInstall();
     testOldVaultBackupOffer();
     testUnlockPage();

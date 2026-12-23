@@ -393,7 +393,9 @@ InspectorPane::InspectorPane(QWidget* parent)
     m_export = new QPushButton(tr("Export file"));
     m_delete = new QPushButton(tr("Delete credential"));
     m_delete->setObjectName(QStringLiteral("destructive"));
+    m_previous = new QPushButton(tr("Previous passwords"));
     actions->addWidget(m_export);
+    actions->addWidget(m_previous);
     actions->addStretch(1);
     actions->addWidget(m_delete);
     fields->addLayout(actions);
@@ -448,6 +450,7 @@ InspectorPane::InspectorPane(QWidget* parent)
     connect(m_copyIcon, &QPushButton::clicked, this, &InspectorPane::copyRequested);
     connect(m_copyEnv, &QPushButton::clicked, this, &InspectorPane::copyEnvRequested);
     connect(m_export, &QPushButton::clicked, this, &InspectorPane::exportFileRequested);
+    connect(m_previous, &QPushButton::clicked, this, &InspectorPane::previousRequested);
     connect(m_edit, &QPushButton::clicked, this, &InspectorPane::editRequested);
     connect(m_delete, &QPushButton::clicked, this, &InspectorPane::removeRequested);
     connect(m_link, &QPushButton::clicked, this, &InspectorPane::openConsoleRequested);
@@ -866,6 +869,8 @@ void InspectorPane::showRecord(const CatalogRecord& record, const QVector<Findin
 
     // Actions.
     m_export->setVisible(!m_sample && record.hasPayload && (record.payloadFile || !record.originalName.isEmpty()));
+    // Whether any are stored is only known once the value's vault is open.
+    m_previous->setVisible(!m_sample && record.isAccount && record.hasPayload && !record.payloadFile);
     m_delete->setVisible(!m_sample);
 
     fillHistory(record, findings);

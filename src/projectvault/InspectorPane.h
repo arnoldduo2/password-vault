@@ -80,6 +80,8 @@ signals:
     void revealRequested();
     void copyRequested();
     void copyEnvRequested();
+    // For the login shown: list its earlier passwords.
+    void previousRequested();
     // `field` is the id of one field of the payment item shown.
     void paymentRevealRequested(const QString& field);
     void paymentCopyRequested(const QString& field);
@@ -198,6 +200,7 @@ private:
     // Secondary actions.
     QLabel* m_status = nullptr;
     QPushButton* m_export = nullptr;
+    QPushButton* m_previous = nullptr;
     QPushButton* m_delete = nullptr;
     // Rotation history and notes tabs.
     QLabel* m_historyPolicy = nullptr;

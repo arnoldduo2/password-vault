@@ -130,6 +130,9 @@ private:
     // Overwrites the decrypted payment fields. maskSecret() does this too, for every reason it runs.
     void closePayment();
     void revealPayload();
+    // Lists the earlier passwords of the selected login after the approval for Reveal. Restoring one saves it like a
+    // typed value, with the same prompt.
+    void showPreviousPasswords();
     void copyPayload(bool asEnv = false);
     void copyGenerated(const QString& value);
     bool publishSecret(const QString& text);

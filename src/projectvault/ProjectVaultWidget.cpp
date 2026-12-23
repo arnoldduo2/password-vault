@@ -2262,6 +2262,7 @@ QWidget* ProjectVaultWidget::createWorkspace()
         }
     });
     connect(m_inspector, &InspectorPane::exportFileRequested, this, &ProjectVaultWidget::exportPayload);
+    connect(m_inspector, &InspectorPane::previousRequested, this, &ProjectVaultWidget::showPreviousPasswords);
     connect(m_inspector, &InspectorPane::editRequested, this, [this] { editMetadata(false); });
     connect(m_inspector, &InspectorPane::removeRequested, this, &ProjectVaultWidget::deleteCredential);
     connect(m_inspector, &InspectorPane::chooseLinkedRequested, this, &ProjectVaultWidget::chooseLinked);
@@ -2595,6 +2596,134 @@ void ProjectVaultWidget::revealPayload()
                                              : tr("Current code and seed visible for 15 seconds."));
     m_expiry->start(15000);
     m_inspector->startCountdown(15000);
+}
+
+void ProjectVaultWidget::showPreviousPasswords()
+{
+    const auto index = selectedRecord();
+    if (m_sample || index < 0 || !m_store->isOpen() || !m_records[index].isAccount || !m_records[index].hasPayload
+        || m_records[index].payloadFile) {
+        return;
+    }
+    const auto id = m_records[index].id;
+    const auto key = approvePayload(CatalogRecord(m_records[index]), SecretAction::Reveal, tr("Show previous passwords"));
+    const auto masks = m_maskCount;
+    if (!key) {
+        return;
+    }
+    // Read again: the approval may have recorded the file's digest.
+    const auto record = m_records[selectedRecord()];
+    auto previous = record.payloadShared
+                        ? readSharedPrevious(m_payloadDirectory, m_store->sharedVault(), payloadForRecord(record).entryId, key)
+                        : readPayloadPrevious(m_payloadDirectory, payloadForRecord(record), key, record.payloadDigest);
+    const auto wipe = [&previous] {
+        if (previous) {
+            for (auto& item : *previous) {
+                item.value.fill(QChar());
+            }
+            previous->clear();
+        }
+    };
+    const auto wipeAtEnd = qScopeGuard(wipe);
+    if (!stillApproved(masks, id)) {
+        reportInterrupted(id);
+        return;
+    }
+    if (!previous || previous->isEmpty()) {
+        m_inspector->setStatus(previous ? tr("No previous passwords are stored yet.")
+                                        : tr("Could not open the previous passwords."));
+        return;
+    }
+
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Previous passwords"));
+    auto* layout = new QVBoxLayout(&dialog);
+    layout->addWidget(label(record.name));
+    layout->addWidget(label(tr("Restoring one changes the password stored here, not the one at the website. The current "
+                               "password is then kept in this list."),
+                            QStringLiteral("muted")));
+    struct Row
+    {
+        QLabel* value;
+        QPushButton* show;
+    };
+    QVector<Row> rows;
+    // The labels only share the texts in `previous`, which wipe() overwrites once no label holds one.
+    const auto hideAll = [&rows] {
+        for (const auto& row : std::as_const(rows)) {
+            row.value->setText(QString(8, QChar(0x2022)));
+            row.show->setText(tr("Show"));
+        }
+    };
+    auto* expiry = new QTimer(&dialog);
+    expiry->setObjectName(QStringLiteral("previousExpiry"));
+    expiry->setSingleShot(true);
+    connect(expiry, &QTimer::timeout, &dialog, hideAll);
+    qsizetype chosen = -1;
+    auto* list = new QWidget();
+    auto* listLayout = new QVBoxLayout(list);
+    listLayout->setContentsMargins(0, 0, 0, 0);
+    for (qsizetype i = 0; i < previous->size(); ++i) {
+        const auto day = QDate::fromString(previous->at(i).until, Qt::ISODate);
+        const auto date = day.isValid() ? QLocale::c().toString(day, QStringLiteral("MMM d, yyyy")) : tr("unknown date");
+        auto* row = new QHBoxLayout();
+        auto* texts = new QVBoxLayout();
+        texts->addWidget(label(tr("Replaced %1").arg(date), QStringLiteral("muted")));
+        auto* value = label({}, QStringLiteral("mono"));
+        value->setAccessibleName(tr("Password replaced %1").arg(date));
+        texts->addWidget(value);
+        row->addLayout(texts, 1);
+        auto* show = new QPushButton();
+        auto* restore = new QPushButton(tr("Restore"));
+        show->setAccessibleDescription(tr("Password replaced %1").arg(date));
+        restore->setAccessibleDescription(tr("Password replaced %1").arg(date));
+        row->addWidget(show);
+        row->addWidget(restore);
+        listLayout->addLayout(row);
+        rows.append({value, show});
+        connect(show, &QPushButton::clicked, &dialog, [&previous, &rows, hideAll, expiry, value, show, i] {
+            const bool shown = show->text() == tr("Hide");
+            expiry->stop();
+            hideAll();
+            if (!shown) {
+                value->setText(previous->at(i).value);
+                show->setText(tr("Hide"));
+                expiry->start(15000);
+            }
+        });
+        connect(restore, &QPushButton::clicked, &dialog, [&chosen, &dialog, i] {
+            chosen = i;
+            dialog.accept();
+        });
+    }
+    hideAll();
+    listLayout->addStretch(1);
+    auto* scroll = new QScrollArea();
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setWidget(list);
+    scroll->setMinimumHeight(std::min(list->sizeHint().height(), 320));
+    layout->addWidget(scroll, 1);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+    layout->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    // Also when the vault locks, which rejects the dialog.
+    connect(&dialog, &QDialog::finished, &dialog, hideAll);
+    prepareDialog(dialog, 480, 680);
+    const bool restoring = dialog.exec() == QDialog::Accepted && chosen >= 0;
+    if (!restoring) {
+        return;
+    }
+    if (!stillApproved(masks, id)) {
+        reportInterrupted(id);
+        return;
+    }
+    RecordDraft draft;
+    const auto wipeSecrets = qScopeGuard([&draft] { wipeDraft(draft); });
+    draft.value = std::move((*previous)[chosen].value);
+    // The others are not needed while the save asks for the password.
+    wipe();
+    m_inspector->setStatus(storeValues(draft));
 }
 
 void ProjectVaultWidget::usePaymentField(const QString& field, SecretAction action)
@@ -3305,7 +3434,8 @@ bool ProjectVaultWidget::writeSharedValue(CatalogRecord& record, QString& value,
             reportSaveProblem(tr("Keep the value under 16 MiB."));
             return false;
         }
-        staged = stageSharedPassword(m_payloadDirectory, m_store->sharedVault(), entryId, key, value, replacing);
+        staged = stageSharedPassword(m_payloadDirectory, m_store->sharedVault(), entryId, key, value, replacing,
+                                     record.isAccount);
         value.fill(QChar());
     }
     if (!staged) {
@@ -3609,7 +3739,8 @@ bool ProjectVaultWidget::storeIndependentValue(QString& value, const QString& fi
             reportSaveProblem(tr("Keep the value under 16 MiB."));
             return false;
         }
-        saved = writePayloadPassword(m_payloadDirectory, reference, key, value, false);
+        saved = writePayloadPassword(m_payloadDirectory, reference, key, value, false, record.isAccount,
+                                     record.hasPayload ? previousReference : PayloadReference());
         value.fill(QChar());
     }
     if (!saved || !verifyPayload(m_payloadDirectory, reference, key, &record.payloadDigest)) {
