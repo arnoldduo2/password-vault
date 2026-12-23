@@ -298,6 +298,8 @@ if(WIN32)
     target_compile_definitions(testprojectvaultbridge PRIVATE VAULTWERK_BRIDGE="$<TARGET_FILE:vaultwerk-bridge>"
             VAULTWERK_EXTENSION="${CMAKE_SOURCE_DIR}/extension")
     add_dependencies(testprojectvaultbridge vaultwerk-bridge)
+    # Both write and remove the same browser connection file in Qt's test folder, so they can't run at the same time.
+    set_tests_properties(testprojectvaultcatalogui testprojectvaultbridge PROPERTIES RESOURCE_LOCK browser_registration)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
         set(vaultwerk_gateway_test "${CMAKE_CURRENT_SOURCE_DIR}/projectvault/test_mystorage_gateway.py")
