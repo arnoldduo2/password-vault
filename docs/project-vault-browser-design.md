@@ -1,0 +1,172 @@
+# Vaultwerk in the browser: design
+
+Status: approved on 2026-12-23. Nothing is built. The plan, with three small differences listed at its end, is `docs/superpowers/plans/2026-12-23-browser-logins.md`.
+
+## Why
+
+Passwords and cards saved in Chrome open with the Windows PIN, which other people who use the PC know. Vaultwerk should take over what Google Password Manager does (fill, notice new logins, offer to save) so that everything saved in the browser can be deleted.
+
+## Goals
+
+- Fill logins and 2FA codes on websites from the vault.
+- Notice a login or sign-up with an unknown or changed password and offer to save it to the vault.
+- Knowing the Windows PIN is not enough to fill or see a password.
+- Release A covers logins. Release B covers payment cards.
+
+## Not included
+
+- Passkeys, phones, and sharing between PCs.
+- Submitting a form or paying without the user's own click.
+- Protection from malware, or from another person at the keyboard of the same Windows account who tampers with the browser or Vaultwerk. They can also use sites that are already signed in. A separate Windows account is the answer to that.
+
+It would be a failure if a password reached the browser without approval, or was filled on the wrong site.
+
+## Decided by the owner
+
+| Topic | Decision |
+|---|---|
+| Browsers | Chrome, Edge and Brave first; Firefox later |
+| Extension | Our own |
+| Unlock | Master password (with Hello or a code if the Unlock settings ask for it) |
+| Stay unlocked for the browser | Until Windows locks or sleeps, 4 hours at most |
+| Each fill | Vaultwerk PIN, then Windows Hello |
+| Save a new login | One click while unlocked |
+| Replace a stored password | Vaultwerk PIN; the old password is kept |
+| Vault locked when saving | Offer to unlock; the password waits in memory for up to 5 minutes |
+
+## Approaches considered
+
+**Connection.** Native messaging (chosen): the browser starts a small helper that talks to Vaultwerk, no network port is opened, and the browser only accepts our extension's ID. A local web server was rejected because other programs and web pages can try to reach it. Auto-type was rejected because it cannot reliably check the site.
+
+**Extension.** Our own (chosen) shows names first and receives one password after approval. A fork of KeePassXC's is proven on more sites, but is built around receiving the matching logins with their passwords. Its form detection may be reused where the licence allows.
+
+## What the user sees
+
+### Filling
+
+```
+ Email     [                    ] [V]
+           +--------------------------+
+           | Vaultwerk                |
+           |  Work     arnold@...     |
+           |  Personal duo@...        |
+           +--------------------------+
+```
+
+1. The user clicks the Vaultwerk mark in the field and picks an account. Opening a page never starts a prompt by itself.
+2. A Vaultwerk window shows the site and account, and asks for the PIN, then Windows Hello.
+3. That one login is filled. The user presses the site's own sign-in button.
+4. If the login has a linked 2FA seed, its code can be filled within 60 seconds in the same tab and on the same site without asking again.
+
+If the vault is locked, the list shows "Unlock Vaultwerk". An item with its own password also asks for that password.
+
+### Saving
+
+```
+ +--------------------------------------+
+ | Save this password to Vaultwerk?     |
+ | example.com                          |
+ | Username  [duo@...            ]      |
+ | [Save]   [Not now]   [Never here]    |
+ +--------------------------------------+
+```
+
+- It appears after a login or sign-up form is submitted, once the page moves on or the form goes away. A login that visibly failed is not offered.
+- **Unknown login:** Save creates a personal account in the Standard tier.
+- **Known login, different password:** the prompt says "Update password" and asks for the PIN in Vaultwerk.
+- **Same password as stored:** nothing is shown. Vaultwerk does the comparison and answers only new, changed or same.
+- **Vault locked:** the prompt says "Unlock and save". After 5 minutes the password is dropped and a message says it was not saved.
+- **Never here:** remembered in the vault for that site and can be undone in Settings.
+- Sign-up forms also offer a strong generated password.
+
+The prompt is drawn in an extension page, not in the website's own content, so the site cannot read or click it.
+
+## Rules for matching a site
+
+- Fill only on `https`, and only when the page's address matches the one stored with the login.
+- The same host matches. Another host of the same registered domain is listed with its full address, and the approval window shows the difference. Registered domains come from the public suffix list.
+- The address comes from the browser, never from text on the page.
+- A login form inside a frame from another site is not filled in release A.
+- Vaultwerk checks the match again itself; it does not trust the extension's answer.
+
+## Parts
+
+| Part | Job |
+|---|---|
+| Extension (Manifest V3) | Finds forms, shows the list and the save prompt, fills one login |
+| Helper (`vaultwerk-bridge.exe`) | Passes messages between the browser and Vaultwerk; keeps nothing |
+| Broker in Vaultwerk | Matches sites, approves, reads one value, saves; the only part with vault access |
+
+- The helper follows `src/proxy` and the broker follows the pattern in `src/browser`, with Vaultwerk's own names, so an installed KeePassXC is not affected. `BrowserService` is not used: it works on KeePass databases and tabs, not on the vault's catalog.
+- Pairing: connecting a browser for the first time asks for the master password in Vaultwerk. Settings lists paired browsers and can remove them.
+- The pipe is limited to the current Windows user. Messages have a version, a size limit and a one-use request number; anything unexpected is refused.
+- The setup registers the helper for each browser and removes it on uninstall.
+
+### Messages
+
+| Message | Answer |
+|---|---|
+| `status` | locked or unlocked |
+| `find` (site) | account names, usernames and one-use handles; never passwords |
+| `fill` (handle) | one login, after approval |
+| `code` (handle) | one 2FA code |
+| `check` (site, username, password) | new, changed or same |
+| `save` (site, username, password) | saved, or the reason it was not |
+
+## Security
+
+- **Longer unlock.** Today the vault closes after 2 minutes without use. For the browser, Vaultwerk holds the vault key in memory while unlocked, protected with the operating system's in-memory encryption when not in use. This is the main cost of the feature, so the browser connection is off until it is turned on in Settings.
+- **The window still locks after 2 minutes.** Opening it again asks for the master password, even while the browser connection is unlocked. Closing the window leaves Vaultwerk in the tray; the tray menu has "Lock now" and "Quit".
+- **Vaultwerk PIN.** At least 6 digits, and Vaultwerk warns against reusing the Windows PIN. Only a salted Argon2 hash is stored, inside the encrypted catalog. Three wrong tries lock everything and the master password is needed again. The PIN never opens the vault by itself.
+- **Windows Hello.** If Hello is not available, filling asks for the master password instead of dropping to the PIN alone.
+- **Usernames** are shown for the matching site while the vault is unlocked, without approval.
+- **`check` cannot be used to guess passwords:** it only runs after a form was submitted, and after 5 different answers for one login within an hour it stops until the next unlock.
+- **In the extension:** passwords are held in memory only, never in its storage or logs, and are dropped after filling or saving. JavaScript cannot guarantee that memory is wiped.
+- Once a password is filled, the website and other extensions allowed on that page can read it, as with any password manager.
+
+## Changes to the vault
+
+- Keep the last 5 passwords of a login, with dates, inside the encrypted value store, with Restore in the app. Today a replaced password is gone.
+- New catalog data: PIN hash, paired browsers, and "never here" sites. This is schema 5, so 1.2 will refuse the vault after the first save and a backup is offered first.
+- The record saving code now lives in the main window class. Matching, approving and saving for the browser go in a separate class that both can use.
+- Several logins for one site are allowed. One login still has one address.
+
+## Moving out of Google Password Manager
+
+A guided page in Settings:
+
+1. Export the passwords from Chrome and import the file (already in 1.1). Logins on `http` or Android addresses are imported with the address in the notes, so they are not offered for filling; the page lists them.
+2. Turn on the extension's switch that stops the browser offering to save passwords.
+3. Try a few logins.
+4. Delete the passwords in the browser and in the Google account, then the exported file. The page explains how; Vaultwerk does not delete anything at Google.
+
+Cards stay in the browser until release B, unless they are typed into the vault by hand first. Google does not include them in the password export.
+
+## Release B: cards
+
+Choose a card on a checkout page, approve with PIN and Hello, and fill the number, name and expiry. The security code is filled only if it is stored. Payment frames from another site need their own rule: the approval window names both the shop and the payment provider. New cards are offered for saving. The browser's own card saving is turned off at this point. This gets its own short design after release A works.
+
+## Getting the extension onto the PC
+
+Chrome on Windows installs extensions normally only from the Chrome Web Store. While building, it is loaded as an unpacked folder. Before release, the choice is an unlisted Web Store page, which needs a developer account in the owner's name and a review by Google, or staying unpacked for personal use. This decision can wait until release A works.
+
+## Build order for release A
+
+1. Trial: extension, helper and Vaultwerk exchange a message in Chrome, Edge and Brave.
+2. Broker, pairing, tray, longer unlock and PIN.
+3. Site matching and filling.
+4. Noticing, saving and updating, with old passwords kept.
+5. 2FA codes, generated passwords, and the page for leaving Google.
+6. Security review by `Senior SecOps Engineer`, then packaging.
+
+Built by `Desktop App Engineer`; 1.2 ships first.
+
+## Checks
+
+- Automatic: site matching (look-alike and sub-domains, ports, `http`), malformed and oversized messages, reused handles, wrong PIN limit, lock during every step, save with a locked vault, restore of an old password, schema 4 to 5.
+- Automatic in a real browser: local test pages for a normal login, two-step login, sign-up, change password, forms that never reload the page, and frames.
+- By hand: Windows Hello, sleep and Windows lock, about 15 real sites the owner uses, and Google's own prompts staying off.
+
+## Proposals to check
+
+These were filled in without asking: 6-digit PIN and three tries, 2FA code within 60 seconds of a fill, 5 old passwords kept, `https` only, no filling in frames from other sites, new logins in the Standard tier, and master password when Hello is missing.
