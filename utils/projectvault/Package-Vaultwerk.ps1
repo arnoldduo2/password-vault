@@ -40,7 +40,7 @@ if (!$env:INCLUDE) {
         }
     }
 }
-& (Get-CacheValue 'CMAKE_COMMAND') --build $source --target vaultwerk vaultwerk-release
+& (Get-CacheValue 'CMAKE_COMMAND') --build $source --target vaultwerk vaultwerk-bridge vaultwerk-release
 if ($LASTEXITCODE -ne 0) {
     throw 'The build failed; nothing was packaged.'
 }
@@ -55,6 +55,11 @@ if ($InnoCompiler) {
         throw 'No update key is compiled in. Run New-VaultwerkUpdateKey.ps1, or pass -AllowNoUpdater.'
     }
 }
+$extension = Join-Path $repository 'extension'
+$extensionVersion = (Get-Content -LiteralPath (Join-Path $extension 'manifest.json') -Raw | ConvertFrom-Json).version
+if ($InnoCompiler -and $extensionVersion -ne $Version) {
+    throw "extension/manifest.json has version $extensionVersion, not $Version."
+}
 $root = New-Item -ItemType Directory -Path $OutputDirectory -Force
 $release = New-Item -ItemType Directory -Path (Join-Path $root.FullName "Vaultwerk-$version")
 $app = New-Item -ItemType Directory -Path (Join-Path $release.FullName 'app')
@@ -62,11 +67,16 @@ $program = Join-Path $source 'src/projectvault'
 $runtime = Join-Path $qt 'bin'
 $exe = Join-Path $app.FullName 'vaultwerk.exe'
 Copy-Item -LiteralPath (Join-Path $program 'vaultwerk.exe') -Destination $exe
+# The browser helper must stand beside vaultwerk.exe: each accepts only the other from its own folder.
+$bridge = Join-Path $app.FullName 'vaultwerk-bridge.exe'
+Copy-Item -LiteralPath (Join-Path $program 'vaultwerk-bridge.exe') -Destination $bridge
+# Settings shows this folder for "Load unpacked".
+Copy-Item -LiteralPath $extension -Destination $app.FullName -Recurse
 
 $previousPath = $env:Path
 $env:Path = "$runtime;$previousPath"
 try {
-    & (Join-Path $runtime 'windeployqt.exe') --release --no-translations --no-opengl-sw --dir $app.FullName $exe
+    & (Join-Path $runtime 'windeployqt.exe') --release --no-translations --no-opengl-sw --dir $app.FullName $exe $bridge
     if ($LASTEXITCODE -ne 0) {
         throw 'The Qt deployment tool failed.'
     }

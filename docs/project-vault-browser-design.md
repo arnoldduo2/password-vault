@@ -108,7 +108,7 @@ The prompt is drawn in an extension page, not in the website's own content, so t
 - The helper follows `src/proxy` and the broker follows the pattern in `src/browser`, with Vaultwerk's own names, so an installed KeePassXC is not affected. `BrowserService` is not used: it works on KeePass databases and tabs, not on the vault's catalog.
 - Pairing: connecting a browser for the first time asks for the master password in Vaultwerk. Settings lists paired browsers and can remove them.
 - The pipe is limited to the current Windows user. Messages have a version, a size limit and a one-use request number; anything unexpected is refused.
-- Turning the connection on registers the helper for the browsers the user chose, and uninstalling removes it. "Change browsers" in Settings chooses others later and keeps the PIN, the paired browsers and the "never here" sites.
+- Turning the connection on registers the helper for the browsers the user chose; the setup does not. Uninstalling removes that registration and ends the helper, but not the extension, which the user removes in the browser. "Change browsers" in Settings chooses others later and keeps the PIN, the paired browsers and the "never here" sites.
 - The pipe exists only while a browser is registered for this Windows user, so from turning the connection on until turning it off. Turning it off, or changing the browsers, disconnects every browser at once. Before the first unlock of a run Vaultwerk only tells that it is locked, and shows its unlock page when asked: without that, "Start Vaultwerk" and "Unlock" in the browser would not work.
 - A Vaultwerk started with `--data-directory` has no browser connection at all. Otherwise someone else at the PC could connect the browser to a vault of their own, and get what the owner saves from then on.
 
@@ -162,7 +162,7 @@ Choose a card on a checkout page, approve with PIN and Hello, and fill the numbe
 
 ## Getting the extension onto the PC
 
-Chrome on Windows installs extensions normally only from the Chrome Web Store. While building, it is loaded as an unpacked folder. Before release, the choice is an unlisted Web Store page, which needs a developer account in the owner's name and a review by Google, or staying unpacked for personal use. This decision can wait until release A works.
+Chrome on Windows installs extensions normally only from the Chrome Web Store. 1.3.0 ships it as the folder `extension` beside the program, in the setup and in the ZIP, and the user loads it unpacked. An update replaces the files in that folder; the browser loads them when it starts again. An unlisted Web Store page stays possible later. It needs a developer account in the owner's name and a review by Google.
 
 ## Build order for release A
 

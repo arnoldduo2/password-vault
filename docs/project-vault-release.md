@@ -4,6 +4,10 @@
 
 Build the **vaultwerk** target from the repository root with the Windows KeePassXC toolchain configured. Use **utils/projectvault/Package-Vaultwerk.ps1** with the configured build directory, Qt SDK root, and output directory. For a release, add **-Version** (x.y.z), **-CrtDirectory** (the MSVC runtime folder, to ship those DLLs with the app) and **-InnoCompiler** (the path to Inno Setup 6 **ISCC.exe**, to build a setup executable next to the ZIP; it needs **-Version**). Extract the ZIP and run **Install-Vaultwerk.ps1** for a per-user installation, or open **app/vaultwerk.exe** directly. The installer stages each release separately and keeps catalog data under the user's local app data directory. The **--data-directory** option opens a separate vault directory for a restore drill.
 
+The script also builds **vaultwerk-bridge.exe**, the helper that browsers start, and puts it in **app** beside **vaultwerk.exe**, together with the browser extension in **app/extension**. Each program accepts only the other one from its own folder, so keep them together. **extension/manifest.json** must carry the same version as the release; with **-InnoCompiler** the script stops when it does not. **Install-Vaultwerk.ps1** gives each version its own folder, so after installing a newer one that way, load the extension in the browser again from the new folder. The setup always uses the same folder.
+
+The setup ends helpers that run from the folder it installs to, because they keep the Qt files in use. A browser starts a new one when it needs it. If the setup fails, it puts the installed helper back, but Inno Setup does not bring back other files that it had already replaced: run the setup again. Uninstalling refuses while Vaultwerk runs, ends the helpers, and removes the three **NativeMessagingHosts\com.vaultwerk.bridge** registry keys of the current user and **%LOCALAPPDATA%\Vaultwerk\browser\com.vaultwerk.bridge.json**. It leaves the vault alone.
+
 Vaultwerk runs as a standalone Windows executable. KeePassXC and its notices are documented in [the baseline](project-vault-baseline.md).
 
 ## Updates and releasing them
@@ -23,23 +27,37 @@ The commands below are run from the repository root in PowerShell, with **$build
 
 ### Each release
 
-1. Set **VAULTWERK_VERSION** in **src/projectvault/CMakeLists.txt** (higher than any released one) and build **vaultwerk** and **vaultwerk-release**.
+1. Set **VAULTWERK_VERSION** in **src/projectvault/CMakeLists.txt** (higher than any released one) and the same **version** in **extension/manifest.json**, and build **vaultwerk** and **vaultwerk-release**.
 2. Write the release notes as a plain text file (at most 16 KB).
-3. Package and sign (the script builds both targets first, checks that **vaultwerk.exe** reports this version and key, and asks for the passphrase):
+3. Package and sign (the script builds these targets and **vaultwerk-bridge** first, checks that **vaultwerk.exe** reports this version and key, and asks for the passphrase):
 
-   **.\utils\projectvault\Package-Vaultwerk.ps1 -BuildDirectory $build -QtRoot $qt -OutputDirectory release-1.2.0 -Version 1.2.0 -CrtDirectory $crt -InnoCompiler $iscc -NotesFile notes.txt**
+   **.\utils\projectvault\Package-Vaultwerk.ps1 -BuildDirectory $build -QtRoot $qt -OutputDirectory release-1.3.0 -Version 1.3.0 -CrtDirectory $crt -InnoCompiler $iscc -NotesFile notes.txt**
 
    This produces the setup, the ZIP, **vaultwerk-update.json** and **vaultwerk-update.json.sig**. To sign an existing setup again, use **Sign-VaultwerkRelease.ps1**.
 4. Publish on **this** repository, never upstream KeePassXC. The tag must be **vaultwerk-v** followed by the same version, and the release must not be a draft or pre-release. Push the commit first, then:
 
-   **gh release create vaultwerk-v1.2.0 --repo arnoldduo2/password-vault --target <commit> --title "Vaultwerk 1.2.0" --notes-file notes.txt release-1.2.0\Vaultwerk-1.2.0-setup.exe release-1.2.0\Vaultwerk-1.2.0-win64.zip release-1.2.0\vaultwerk-update.json release-1.2.0\vaultwerk-update.json.sig**
+   **gh release create vaultwerk-v1.3.0 --repo arnoldduo2/password-vault --target <commit> --title "Vaultwerk 1.3.0" --notes-file notes.txt release-1.3.0\Vaultwerk-1.3.0-setup.exe release-1.3.0\Vaultwerk-1.3.0-win64.zip release-1.3.0\vaultwerk-update.json release-1.3.0\vaultwerk-update.json.sig**
 5. Check it from an installed older build before telling anyone. The updater is the one part a later release cannot fix if it is broken.
 
 **Limit: manifests do not expire.** A signed manifest stays valid for good. Downgrades are refused, but someone who can change what GitHub serves could keep offering a genuine, older release that is still newer than the installed one, or hide newer releases, and the app cannot tell. Accepted for now.
 
 **Pulling a bad release:** installed copies never downgrade, so publish a fixed release with a higher version. Deleting the bad release stops copies that have not updated yet from being offered it.
 
-## What's new in 1.2.0
+## What's new in 1.3.0
+
+- **Catalog schema 5.** This build reads schemas 1 to 5 and always writes schema 5. The first save upgrades an existing catalog, and 1.2.0 refuses it afterwards. Unlocking an older catalog offers a backup first, made from the catalog as it was. Old backups still restore.
+- **Browser logins** for Chrome, Edge and Brave 127 or later, through our own Manifest V3 extension, native messaging, **vaultwerk-bridge.exe** and a named pipe for the current Windows user. No network port is opened. The connection is off until it is turned on under **Settings -> Browser** with the catalog password and a Vaultwerk PIN; until then no browser is registered and there is no pipe. Each browser is connected once with the catalog password. A Vaultwerk started with **--data-directory** has no browser connection.
+- **Approval.** Filling a password asks for the Vaultwerk PIN, then Windows Hello, or for the catalog password when Hello is missing or fails. It never asks for the Authenticator code. Replacing a stored password asks for the PIN. Listing user names for a site and saving a new login ask nothing while the vault is unlocked for the browser. Three wrong PINs in a row lock everything. An item in its own vault also asks for its password.
+- **Site matching.** Only https. The same host matches; another host of the same registered domain is listed with its address, and the approval window shows the difference. Forms in a frame from another site are not filled.
+- **Longer unlock.** With the connection on, the vault stays available to the browser for up to 4 hours after the catalog password was entered, time asleep included, until Windows locks or sleeps. The key is encrypted in memory while the window is locked and it is not in use. The window still locks after 2 minutes. A sleep that Windows does not announce (Modern Standby) is noticed when the PC wakes.
+- **Notification area.** With the connection on, closing the window locks it and leaves Vaultwerk running, with **Open Vaultwerk**, **Lock now** and **Quit** in the menu of its icon. Starting Vaultwerk again brings the running one forward.
+- **Previous passwords.** The last 5 passwords of a login are kept, encrypted, with the date they were replaced, and can be restored.
+- **2FA codes and strong passwords.** The code of a linked 2FA seed can be filled within 60 seconds of its login without a new approval; the seed never leaves Vaultwerk. Sign-up forms offer a password from the app's generator.
+- **Leaving Google Password Manager** is a guide in Settings. It lists logins without a usable https address. Vaultwerk deletes nothing at Google, and cards are neither filled nor moved.
+
+The full notes are in [releases/vaultwerk-v1.3.0.md](releases/vaultwerk-v1.3.0.md), the design and its limits in [the browser design](project-vault-browser-design.md).
+
+## What was new in 1.2.0
 
 - **Catalog schema 4.** This build reads schemas 1 to 4 and always writes schema 4. The first save upgrades an existing catalog, and 1.1.0 refuses it afterwards rather than dropping the payment details. Back up before upgrading. Old backups still restore.
 - **Payment items.** Payment card, bank account, mobile or online wallet, and crypto wallet, under **Payments** in the sidebar. They need no project or app tag. All fields of an item are one encrypted value in the shared vault, or in the item's own vault. The catalog holds only the name, notes, bank or provider, network, last four digits and card expiry month, which show without a password prompt.
