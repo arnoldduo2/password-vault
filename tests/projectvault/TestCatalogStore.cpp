@@ -98,9 +98,11 @@ void testPinRules()
             "a six-digit PIN is accepted");
 
     const auto pin = QStringLiteral("402718");
-    const auto one = withPin({}, pin);
-    const auto two = withPin({}, pin);
-    require(!one.isEmpty() && one != two, "the same PIN gives two different stored hashes");
+    // A failed hash is no object at all, so it can't be saved over the paired browsers.
+    static_assert(std::is_same_v<decltype(withPin({}, pin)), std::optional<QJsonObject>>);
+    const auto one = withPin({}, pin).value_or(QJsonObject());
+    const auto two = withPin({}, pin).value_or(QJsonObject());
+    require(hasPin(one) && !hasPin({}) && one != two, "the same PIN gives two different stored hashes");
     require(pinMatches(one, pin) && pinMatches(two, pin), "the right PIN matches");
     require(!pinMatches(one, QStringLiteral("402719")) && !pinMatches(one, {}) && !pinMatches({}, pin)
                 && !pinMatches({}, {}),
@@ -144,7 +146,7 @@ void testBrowserAccess()
     require(store.open(password, true, error) && store.loadedSchema() == 5, "a new catalog has schema 5");
     const auto pin = QStringLiteral("402718");
     const QByteArray token("dummy-pairing-token-0123456789ab");
-    auto access = withPin({{QStringLiteral("later"), QStringLiteral("kept")}}, pin);
+    auto access = withPin({{QStringLiteral("later"), QStringLiteral("kept")}}, pin).value_or(QJsonObject());
     access = withBrowser(access, QStringLiteral("Chrome"), token);
     access = withBrowser(access, QStringLiteral("Edge"), QByteArray("dummy-second-token"));
     access = withNever(access, QStringLiteral("Example.com"), true);

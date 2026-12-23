@@ -84,12 +84,17 @@ QString pinProblem(const QString& pin)
     return even ? message("Choose digits that are not all the same or in a row.") : QString();
 }
 
-QJsonObject withPin(QJsonObject access, const QString& pin)
+bool hasPin(const QJsonObject& access)
+{
+    return !access.value(PinKey).toObject().isEmpty();
+}
+
+std::optional<QJsonObject> withPin(QJsonObject access, const QString& pin)
 {
     const auto salt = randomGen()->randomArray(SaltSize);
     const auto hash = pinHash(pin, salt);
     if (hash.isEmpty()) {
-        return {};
+        return std::nullopt;
     }
     access.insert(PinKey, QJsonObject{{SaltKey, QString::fromLatin1(salt.toBase64())},
                                       {HashKey, QString::fromLatin1(hash.toBase64())}});

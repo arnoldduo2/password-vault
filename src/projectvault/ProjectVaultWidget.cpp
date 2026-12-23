@@ -2659,6 +2659,12 @@ void ProjectVaultWidget::showPreviousPasswords()
     expiry->setObjectName(QStringLiteral("previousExpiry"));
     expiry->setSingleShot(true);
     connect(expiry, &QTimer::timeout, &dialog, hideAll);
+    connect(qApp, &QApplication::applicationStateChanged, &dialog, [expiry, hideAll](Qt::ApplicationState state) {
+        if (state != Qt::ApplicationActive) {
+            expiry->stop();
+            hideAll();
+        }
+    });
     qsizetype chosen = -1;
     auto* list = new QWidget();
     auto* listLayout = new QVBoxLayout(list);

@@ -10,6 +10,8 @@
 #include <QString>
 #include <QUuid>
 
+#include <optional>
+
 // What the catalog keeps for the browser connection (see CatalogStore::browserAccess): the Vaultwerk PIN, the paired
 // browsers and the sites whose passwords are never saved. Data only. Each "with" function returns a changed copy and
 // leaves everything it does not know as it was.
@@ -17,8 +19,10 @@ namespace ProjectVault
 {
 // Why `pin` can't be the Vaultwerk PIN; empty when acceptable.
 QString pinProblem(const QString& pin);
-// Stores a salted Argon2id hash. Returns an empty object when it could not be made: never save that.
-QJsonObject withPin(QJsonObject access, const QString& pin);
+// Stores a salted Argon2id hash; nothing when it could not be made.
+std::optional<QJsonObject> withPin(QJsonObject access, const QString& pin);
+// The browser connection is on while there is a PIN.
+bool hasPin(const QJsonObject& access);
 bool pinMatches(const QJsonObject& access, const QString& pin);
 
 // "browsers" lists {id, name, added, token}, where token is the SHA-256 of what the browser presents.

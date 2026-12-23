@@ -3617,6 +3617,12 @@ void testPreviousPasswords()
             if (!widgetTreeContains(*dialog, second)) {
                 qFatal("Restoring did not keep the password it replaced");
             }
+            emit qApp->applicationStateChanged(Qt::ApplicationInactive);
+            if (widgetTreeContains(*dialog, second)
+                || dialog->findChild<QTimer*>(QStringLiteral("previousExpiry"))->isActive()) {
+                qFatal("Leaving the app kept a previous password visible");
+            }
+            button(*dialog, QStringLiteral("Show"))->click();
             lockVault(window);
             if (dialog->isVisible() || widgetTreeContains(*dialog, second)) {
                 qFatal("Locking left a previous password in the dialog");
