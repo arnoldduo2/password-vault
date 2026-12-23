@@ -137,6 +137,9 @@ std::optional<QString> BrowserPromptWindow::ask(const QString& title,
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     layout->addWidget(buttons);
     dialog.setMinimumWidth(420);
+    // The size it would take by itself cuts off a long text.
+    dialog.adjustSize();
+    dialog.setMinimumHeight(layout->totalHeightForWidth(dialog.width()));
     input->setFocus();
     // Once it is shown: the browser is in front.
     QTimer::singleShot(0, &dialog, [&dialog] {

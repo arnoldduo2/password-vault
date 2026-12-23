@@ -13,6 +13,7 @@ add_library(vaultwerk_ui STATIC
     BridgeServer.cpp
     BrowserAccess.cpp
     BrowserBroker.cpp
+    BrowserLink.cpp
     BrowserPrompt.cpp
     BrowserRegistration.cpp
     CatalogStore.cpp

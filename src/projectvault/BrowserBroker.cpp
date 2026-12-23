@@ -18,10 +18,12 @@
 #include "keys/CompositeKey.h"
 #include "keys/PasswordKey.h"
 
+#include <QCryptographicHash>
 #include <QDate>
 #include <QDateTime>
 #include <QFile>
 #include <QJsonArray>
+#include <QMessageAuthenticationCode>
 #include <QScopeGuard>
 #include <QSet>
 #include <QStringList>
@@ -53,6 +55,7 @@ const auto PasswordField = QStringLiteral("password");
 const auto ResultField = QStringLiteral("result");
 const auto AccountsField = QStringLiteral("accounts");
 const auto AsNewField = QStringLiteral("asNew");
+const auto MaxLengthField = QStringLiteral("maxLength");
 
 constexpr int MaxWrongPins = 3;
 constexpr int MaxWrongGuesses = 5;
@@ -63,7 +66,10 @@ constexpr int MaxBrowserName = 100;
 constexpr int TokenSize = 32;
 constexpr int HandleSize = 18;
 constexpr int ChallengeSize = 32;
+constexpr int FilledSaltSize = 32;
 constexpr int GeneratedLength = 20;
+// Shorter would be weak without anyone noticing.
+constexpr int MinGenerated = 12;
 
 bool isWhole(const QJsonValue& value)
 {
@@ -101,9 +107,11 @@ bool validChoice(const QJsonObject& request)
 
 bool validRequest(const QString& type, const QJsonObject& request)
 {
-    if (type == QStringLiteral("status") || type == QStringLiteral("launch") || type == QStringLiteral("unlock")
-        || type == QStringLiteral("generate")) {
+    if (type == QStringLiteral("status") || type == QStringLiteral("launch") || type == QStringLiteral("unlock")) {
         return true;
+    }
+    if (type == QStringLiteral("generate")) {
+        return !request.contains(MaxLengthField) || isWhole(request.value(MaxLengthField));
     }
     if (type == QStringLiteral("pair")) {
         const auto name = text(request, BrowserField).simplified();
@@ -172,6 +180,14 @@ QJsonObject accountOf(const CatalogRecord& record, const QString& handle, bool s
             {QStringLiteral("sameHost"), sameHost}};
 }
 
+QByteArray saltedHash(const QByteArray& salt, const QString& value)
+{
+    auto bytes = value.toUtf8();
+    const auto hash = QMessageAuthenticationCode::hash(bytes, salt, QCryptographicHash::Sha256);
+    bytes.fill(0);
+    return hash;
+}
+
 void wipe(std::optional<QString>& value)
 {
     if (value) {
@@ -190,6 +206,7 @@ BrowserBroker::BrowserBroker(VaultSession& session, HelloProvider& hello, Browse
     connect(&m_session, &VaultSession::stateChanged, this, [this](bool unlocked) {
         if (!unlocked) {
             m_handles.clear();
+            m_filled.clear();
             m_wrongPins = 0;
         }
     });
@@ -201,6 +218,7 @@ BrowserBroker::BrowserBroker(VaultSession& session, HelloProvider& hello, Browse
         }
     });
     connect(&m_session, &VaultSession::accessChanged, this, [this] {
+        m_filled.removeIf([this](const auto& item) { return !isPaired(item.value().token); });
         if (m_active && activeRemoved()) {
             m_prompt.dismiss();
         }
@@ -243,6 +261,10 @@ BrowserBroker::Outcome BrowserBroker::answer(quint64 client, const QString& type
     if (type == QStringLiteral("launch")) {
         return {};
     }
+    // The open vault has no Vaultwerk PIN, so an unlock would change nothing.
+    if (m_session.windowOpen() && !m_session.isEnabled()) {
+        return {{}, NotPaired};
+    }
     const bool pairing = type == QStringLiteral("pair");
     if (!pairing) {
         const auto token = text(request, TokenField);
@@ -259,7 +281,7 @@ BrowserBroker::Outcome BrowserBroker::answer(quint64 client, const QString& type
         return find(client, request);
     }
     if (type == QStringLiteral("generate")) {
-        return generate();
+        return generate(request);
     }
     if (m_active) {
         return {{}, Busy};
@@ -297,7 +319,7 @@ BrowserBroker::Outcome BrowserBroker::status(const QJsonObject& request) const
     outcome.fields.insert(QStringLiteral("state"),
                           m_session.store() ? QStringLiteral("unlocked") : QStringLiteral("locked"));
     // Not known while everything is locked: the paired browsers are in the catalog.
-    if (m_session.catalog()) {
+    if (m_session.catalog() || m_session.windowOpen()) {
         outcome.fields.insert(QStringLiteral("paired"), isPaired(text(request, TokenField)));
     }
     return outcome;
@@ -333,7 +355,10 @@ BrowserBroker::Outcome BrowserBroker::unlock()
 BrowserBroker::Outcome BrowserBroker::pair(const QJsonObject& request)
 {
     const auto name = text(request, BrowserField).simplified();
-    auto error = approveMaster(tr("Connect %1 to Vaultwerk? It can then ask for your website logins. You approve each one.")
+    auto error = approveMaster(tr("Connect %1 to Vaultwerk? Only continue if you just clicked Connect in the browser.\n"
+                                  "While Vaultwerk is unlocked, this browser can then see your user names for a site and "
+                                  "save new logins without asking you. Filling a password or replacing a saved one needs "
+                                  "your approval each time.")
                                    .arg(name),
                                [this](const QString& typed) { return isMasterPassword(typed); });
     if (!error.isEmpty()) {
@@ -449,6 +474,11 @@ BrowserBroker::Outcome BrowserBroker::fill(quint64 client, const QJsonObject& re
     if (!error.isEmpty()) {
         return {{}, error};
     }
+    if (!record->payloadShared) {
+        const auto salt = randomGen()->randomArray(FilledSaltSize);
+        m_filled.insert(record->id,
+                        {salt, saltedHash(salt, *value), record->payloadId, record->payloadDigest, m_activeToken});
+    }
     Outcome outcome{{{QStringLiteral("username"), record->username}, {QStringLiteral("password"), *value}}, {}};
     if (seedOf(record->id)) {
         outcome.fields.insert(QStringLiteral("codeHandle"),
@@ -501,10 +531,14 @@ BrowserBroker::Outcome BrowserBroker::code(quint64 client, const QJsonObject& re
     return {{{QStringLiteral("code"), codes.first().code}, {QStringLiteral("validUntil"), codes.first().validUntil}}, {}};
 }
 
-BrowserBroker::Outcome BrowserBroker::generate()
+BrowserBroker::Outcome BrowserBroker::generate(const QJsonObject& request)
 {
+    const auto length = std::min<qint64>(GeneratedLength, request.value(MaxLengthField).toInteger(GeneratedLength));
+    if (length < MinGenerated) {
+        return {{}, QStringLiteral("tooShort")};
+    }
     PasswordGenerator generator;
-    generator.setLength(GeneratedLength);
+    generator.setLength(static_cast<int>(length));
     generator.setCharClasses(PasswordGenerator::DefaultCharset | PasswordGenerator::SpecialCharacters);
     generator.setFlags(PasswordGenerator::DefaultFlags);
     return {{{PasswordField, generator.generatePassword()}}, {}};
@@ -548,17 +582,19 @@ BrowserBroker::Known BrowserBroker::knownLogins(const QJsonObject& request) cons
     const auto origin = text(request, OriginField);
     const auto username = text(request, UsernameField).trimmed();
     Known known;
+    known.unnamed = username.isEmpty();
     for (const auto& record : m_session.store()->records()) {
         if (!record.isAccount || record.payloadFile
-            || record.username.trimmed().compare(username, Qt::CaseInsensitive) != 0) {
+            || (!known.unnamed && record.username.trimmed().compare(username, Qt::CaseInsensitive) != 0)) {
             continue;
         }
         const auto match = matchSite(record.consoleUrl, origin);
-        if (match == SiteMatch::None || (known.sameHost && match != SiteMatch::SameHost)) {
+        if (match == SiteMatch::None || ((known.sameHost || known.unnamed) && match != SiteMatch::SameHost)) {
             continue;
         }
         if (match == SiteMatch::SameHost && !known.sameHost) {
-            known = {{}, true};
+            known.records.clear();
+            known.sameHost = true;
         }
         known.records.append(record);
     }
@@ -567,7 +603,21 @@ BrowserBroker::Known BrowserBroker::knownLogins(const QJsonObject& request) cons
 
 bool BrowserBroker::isOne(const Known& known)
 {
-    return known.sameHost && known.records.size() == 1;
+    return known.sameHost && !known.unnamed && known.records.size() == 1;
+}
+
+bool BrowserBroker::canAdd(const Known& known)
+{
+    return !known.sameHost || known.unnamed;
+}
+
+const BrowserBroker::Filled* BrowserBroker::filledOf(const CatalogRecord& record) const
+{
+    const auto found = m_filled.constFind(record.id);
+    return found != m_filled.constEnd() && record.hasPayload && !record.payloadShared
+                   && found->payloadId == record.payloadId && found->payloadDigest == record.payloadDigest
+               ? &*found
+               : nullptr;
 }
 
 BrowserBroker::Outcome BrowserBroker::choose(quint64 client, const QJsonObject& request, const Known& known)
@@ -580,7 +630,7 @@ BrowserBroker::Outcome BrowserBroker::choose(quint64 client, const QJsonObject& 
     }
     return {{{ResultField, QStringLiteral("choose")},
              {AccountsField, accounts},
-             {QStringLiteral("canAdd"), !known.sameHost}},
+             {QStringLiteral("canAdd"), canAdd(known)}},
             {}};
 }
 
@@ -594,10 +644,12 @@ BrowserBroker::Outcome BrowserBroker::check(quint64 client, const QJsonObject& r
     if (known.records.isEmpty()) {
         return result("new");
     }
-    // The others are not opened, so nothing is told about their passwords.
+    // The others are not opened, so nothing is told about their passwords but whether one was just filled.
     QVector<CatalogRecord> readable;
     std::copy_if(known.records.cbegin(), known.records.cend(), std::back_inserter(readable),
-                 [](const CatalogRecord& record) { return record.hasPayload && record.payloadShared; });
+                 [this](const CatalogRecord& record) {
+                     return record.hasPayload && (record.payloadShared || filledOf(record));
+                 });
     // Before any read: a right password must not be told either, or a page could go on trying. One check is one guess for
     // each login it reads, so several logins with the same user name give no more guesses than one.
     bool stopped = false;
@@ -614,6 +666,13 @@ BrowserBroker::Outcome BrowserBroker::check(quint64 client, const QJsonObject& r
     // A copy: a vault read runs a nested event loop, in which the catalog can close.
     const auto directory = m_session.store()->payloadDirectory();
     for (const auto& record : std::as_const(readable)) {
+        if (!record.payloadShared) {
+            const auto* filled = filledOf(record);
+            if (filled && filled->hash == saltedHash(filled->salt, typed.text)) {
+                return result("same");
+            }
+            continue;
+        }
         const auto vault = m_session.store()->sharedVault();
         auto value =
             readSharedPassword(directory, vault, payloadForRecord(record).entryId, KeyAccess(*m_session.store()).key());
@@ -665,7 +724,7 @@ BrowserBroker::Outcome BrowserBroker::save(quint64 client, const QJsonObject& re
         return update(*chosen, request);
     }
     const bool asNew = request.value(AsNewField).toBool();
-    if (known.records.isEmpty() || (asNew && !known.sameHost)) {
+    if (known.records.isEmpty() || (asNew && canAdd(known))) {
         return saveNew(request);
     }
     // Nothing is replaced unless it is clear which one, or the user chose it.
@@ -886,7 +945,15 @@ QString BrowserBroker::approveFill(const ApprovalRequest& request)
 
 QString BrowserBroker::approvePin(const ApprovalRequest& request)
 {
-    QString problem;
+    const auto lastTry = tr("One more wrong PIN locks the vault.");
+    // Those tries can be someone else's, so the user is told before typing anything.
+    QString problem = m_wrongSinceRight == 0   ? QString()
+                      : m_wrongSinceRight == 1 ? tr("1 wrong PIN was entered since the last right one.")
+                                               : tr("%1 wrong PINs were entered since the last right one.")
+                                                     .arg(m_wrongSinceRight);
+    if (m_wrongPins == MaxWrongPins - 1) {
+        problem += QLatin1Char(' ') + lastTry;
+    }
     for (;;) {
         auto typed = m_prompt.pin(request, problem);
         const auto wipeTyped = qScopeGuard([&typed] { wipe(typed); });
@@ -899,17 +966,20 @@ QString BrowserBroker::approvePin(const ApprovalRequest& request)
         }
         if (pinMatches(m_session.store()->browserAccess(), *typed)) {
             m_wrongPins = 0;
+            m_wrongSinceRight = 0;
             return {};
         }
+        ++m_wrongSinceRight;
         // Counted over all requests and browsers, so that cancelling gives no new tries.
         if (++m_wrongPins >= MaxWrongPins) {
             m_wrongPins = 0;
             m_session.lockAll();
             return Locked;
         }
-        problem = m_wrongPins == MaxWrongPins - 1
-                      ? tr("That is not the Vaultwerk PIN. One more wrong PIN locks the vault.")
-                      : tr("That is not the Vaultwerk PIN.");
+        problem = tr("That is not the Vaultwerk PIN.");
+        if (m_wrongPins == MaxWrongPins - 1) {
+            problem += QLatin1Char(' ') + lastTry;
+        }
     }
 }
 

@@ -7,6 +7,7 @@
 #include "projectvault/BridgeProtocol.h"
 #include "projectvault/BrowserAccess.h"
 #include "projectvault/BrowserBroker.h"
+#include "projectvault/BrowserLink.h"
 #include "projectvault/BrowserPrompt.h"
 #include "projectvault/CatalogStore.h"
 #include "projectvault/ItemTypes.h"
@@ -25,8 +26,10 @@
 #include <QJsonDocument>
 #include <QLabel>
 #include <QLineEdit>
+#include <QLocalSocket>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTimer>
@@ -406,8 +409,322 @@ private slots:
     void leavesAnIndependentItemWithoutAValue();
     void endsWhenThePcSlept();
     void wipesItsReplies();
+    void answersNothingWhileTurnedOff();
+    void knowsTheLoginsOfAPageWithoutAUserName();
+    void limitsGuessingWithoutAUserName();
+    void remembersWhatItFilled();
+    void isReachedOnlyWhileABrowserIsRegistered();
+    void leavesThePipeToAnotherVaultwerk();
     void showsThePrompt();
 };
+
+namespace
+{
+QString testPipe()
+{
+    return QStringLiteral("vaultwerk-test-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+}
+
+// Stands in for the helper of one browser.
+class Browser
+{
+public:
+    explicit Browser(const QString& pipe)
+    {
+        m_pipe.connectToServer(pipe);
+        m_reached = m_pipe.waitForConnected(500);
+    }
+    bool reached() const
+    {
+        return m_reached;
+    }
+    bool isConnected() const
+    {
+        return m_pipe.state() == QLocalSocket::ConnectedState;
+    }
+    // The next message from Vaultwerk, empty when none comes.
+    QJsonObject next()
+    {
+        std::optional<QJsonObject> message;
+        [[maybe_unused]] const bool came = QTest::qWaitFor(
+            [&] {
+                m_reader.feed(m_pipe.readAll());
+                message = m_reader.next();
+                return message.has_value();
+            },
+            2000);
+        return message.value_or(QJsonObject());
+    }
+    QJsonObject ask(QJsonObject request)
+    {
+        request.insert(QStringLiteral("v"), BridgeVersion);
+        request.insert(QStringLiteral("id"), 1);
+        m_pipe.write(frame(request));
+        return next();
+    }
+
+private:
+    QLocalSocket m_pipe;
+    FrameReader m_reader;
+    bool m_reached = false;
+};
+} // namespace
+
+void TestBrowserBroker::isReachedOnlyWhileABrowserIsRegistered()
+{
+    Fixture f;
+    const auto pipe = testPipe();
+    const auto status = Fixture::request(QStringLiteral("status"));
+    const auto state = [](const QJsonObject& message) { return message.value(QStringLiteral("state")).toString(); };
+    const auto locked = QStringLiteral("locked");
+    bool registered = false;
+    f.session.lockAll();
+    BrowserLink link(f.session, f.broker, [](quint32) { return true; }, pipe, [&registered] { return registered; });
+    link.refresh();
+    QVERIFY(!Browser(pipe).reached());
+
+    // Started while a browser is registered and not unlocked yet: it tells that, and shows the unlock page.
+    registered = true;
+    link.refresh();
+    Browser early(pipe);
+    QVERIFY(early.reached());
+    const auto reply = early.ask(status);
+    QCOMPARE(state(reply), locked);
+    QVERIFY(!reply.contains(QStringLiteral("paired")));
+    QCOMPARE(errorOf(early.ask(Fixture::request(QStringLiteral("generate")))), locked);
+    QCOMPARE(errorOf(early.ask(Fixture::request(QStringLiteral("unlock")))), QStringLiteral("no error"));
+    QCOMPARE(f.shown, 1);
+    QString error;
+    QVERIFY(f.store->open(Password, false, error));
+    f.session.windowUnlocked(f.store.get());
+    QCOMPARE(state(early.next()), QStringLiteral("unlocked"));
+    QCOMPARE(early.ask(status).value(QStringLiteral("paired")).toBool(), true);
+
+    // Turned off: the browsers are gone at once, and so is the pipe.
+    registered = false;
+    f.session.setEnabled(false);
+    QTRY_VERIFY(!early.isConnected());
+    QVERIFY(!Browser(pipe).reached());
+
+    // Turned on again.
+    registered = true;
+    f.session.setEnabled(true);
+    Browser other(pipe);
+    QVERIFY(other.reached());
+    // Other browsers were chosen: a helper started by one that is no longer registered must not stay.
+    f.session.notifyBrowsersChanged();
+    QTRY_VERIFY(!other.isConnected());
+    Browser again(pipe);
+    QVERIFY(again.reached());
+    QCOMPARE(state(again.ask(status)), QStringLiteral("unlocked"));
+
+    // A restored vault without a PIN: the browsers are still registered. They learn that they are not connected.
+    f.session.lockAll();
+    QCOMPARE(state(again.next()), locked);
+    f.session.setEnabled(false);
+    QTRY_VERIFY(!again.isConnected());
+    Browser after(pipe);
+    QVERIFY(after.reached());
+    QCOMPARE(state(after.ask(status)), locked);
+    QVERIFY(f.store->open(Password, false, error));
+    f.session.windowUnlocked(f.store.get());
+    // Told, because the extension waits for the unlock and only asks again after an event.
+    QCOMPARE(state(after.next()), locked);
+    QCOMPARE(after.ask(status).value(QStringLiteral("paired")), QJsonValue(false));
+    QCOMPARE(errorOf(after.ask(saveOf(QStringLiteral("user"), Value))), QStringLiteral("notPaired"));
+}
+
+void TestBrowserBroker::leavesThePipeToAnotherVaultwerk()
+{
+    Fixture f;
+    Fixture g;
+    const auto pipe = testPipe();
+    const auto trusted = [](quint32) { return true; };
+    const auto registered = [] { return true; };
+    auto first = std::make_unique<BrowserLink>(f.session, f.broker, trusted, pipe, registered);
+    first->refresh();
+    BrowserLink second(g.session, g.broker, trusted, pipe, registered);
+    QSignalSpy taken(&second, &BrowserLink::takenChanged);
+    second.refresh();
+    QCOMPARE(taken.count(), 1);
+    QCOMPARE(taken.last().first().toBool(), true);
+    // Tried again at every lock and unlock.
+    g.lockWindow();
+    QCOMPARE(taken.count(), 1);
+    first.reset();
+    g.session.lockAll();
+    QCOMPARE(taken.count(), 2);
+    QCOMPARE(taken.last().first().toBool(), false);
+    Browser browser(pipe);
+    QVERIFY(browser.reached());
+    QCOMPARE(browser.ask(Fixture::request(QStringLiteral("status"))).value(QStringLiteral("state")).toString(),
+             QStringLiteral("locked"));
+}
+
+// The window is open, but the vault has no Vaultwerk PIN: a browser must stop asking, not wait for an unlock.
+void TestBrowserBroker::answersNothingWhileTurnedOff()
+{
+    Fixture f;
+    f.add(Example, Origin, QStringLiteral("user"), Value);
+    f.session.setEnabled(false);
+    const auto status = f.send(Fixture::request(QStringLiteral("status")));
+    QCOMPARE(status.value(QStringLiteral("state")).toString(), QStringLiteral("locked"));
+    QCOMPARE(status.value(QStringLiteral("paired")), QJsonValue(false));
+    const auto notPaired = QStringLiteral("notPaired");
+    const QJsonObject site{{QStringLiteral("origin"), Origin}, {QStringLiteral("tab"), 1}};
+    QCOMPARE(errorOf(f.send(Fixture::request(QStringLiteral("find"), site))), notPaired);
+    QCOMPARE(errorOf(f.send(Fixture::request(QStringLiteral("unlock")))), notPaired);
+    QCOMPARE(errorOf(f.send(Fixture::request(QStringLiteral("generate")))), notPaired);
+    QCOMPARE(errorOf(f.send(checkOf(QStringLiteral("user"), Value))), notPaired);
+    QCOMPARE(errorOf(f.send(saveOf(QStringLiteral("user"), Value))), notPaired);
+    QCOMPARE(errorOf(f.send(Fixture::request(QStringLiteral("pair"), {{QStringLiteral("browser"), QStringLiteral("Edge")}}))),
+             notPaired);
+    QCOMPARE(errorOf(f.send(Fixture::request(QStringLiteral("launch")))), QStringLiteral("no error"));
+    QVERIFY(f.prompt.asked.isEmpty() && f.shown == 0);
+    // With the window locked it is not known whether the vault has a PIN.
+    f.lockWindow();
+    QVERIFY(!f.send(Fixture::request(QStringLiteral("status"))).contains(QStringLiteral("paired")));
+    QCOMPARE(errorOf(f.send(Fixture::request(QStringLiteral("find"), site))), QStringLiteral("locked"));
+}
+
+// As on a page that asks for the password again, or some that change it.
+void TestBrowserBroker::knowsTheLoginsOfAPageWithoutAUserName()
+{
+    const auto next = QStringLiteral("dummy next value");
+    const auto choose = QStringLiteral("choose");
+    {
+        Fixture f;
+        const auto id = f.add(Example, Origin, QStringLiteral("user"), Value);
+        QCOMPARE(resultOf(f.send(checkOf({}, Value))), QStringLiteral("same"));
+        QCOMPARE(resultOf(f.send(checkOf(QStringLiteral("  "), Value))), QStringLiteral("same"));
+        // Also when there is only one: it could be a login that is not saved yet.
+        const auto reply = f.send(checkOf({}, next));
+        QCOMPARE(resultOf(reply), choose);
+        QCOMPARE(namesOf(reply), QStringList{Example});
+        QCOMPARE(reply.value(QStringLiteral("canAdd")).toBool(), true);
+        QCOMPARE(resultOf(f.send(saveOf({}, next))), choose);
+        QVERIFY(f.prompt.asked.isEmpty());
+        QCOMPARE(f.stored(id), Value);
+        QCOMPARE(f.store->records().size(), 1);
+
+        f.prompt.answers = {Pin};
+        QCOMPARE(resultOf(f.send(updating(saveOf({}, next), reply, Example))), QStringLiteral("updated"));
+        QCOMPARE(f.stored(id), next);
+        QCOMPARE(f.record(id).username, QStringLiteral("user"));
+    }
+    Fixture f;
+    f.add(QStringLiteral("Other host"), QStringLiteral("https://shop.example.com"), QStringLiteral("user"),
+          QStringLiteral("dummy shop value"));
+    // Of exactly this host only: another one of the domain has other logins.
+    QCOMPARE(resultOf(f.send(checkOf({}, QStringLiteral("dummy shop value")))), QStringLiteral("new"));
+    const auto first = f.add(QStringLiteral("First"), Origin, QStringLiteral("first"), Value);
+    f.add(QStringLiteral("Second"), Origin, QStringLiteral("second"), QStringLiteral("dummy second value"));
+    f.add(QStringLiteral("Own"), Origin, QStringLiteral("own"), Value, true);
+    const QStringList names{QStringLiteral("First"), QStringLiteral("Own"), QStringLiteral("Second")};
+    QCOMPARE(resultOf(f.send(checkOf({}, QStringLiteral("dummy second value")))), QStringLiteral("same"));
+    QCOMPARE(namesOf(f.send(checkOf({}, next))), names);
+    QCOMPARE(namesOf(f.send(saveOf({}, next))), names);
+    QCOMPARE(resultOf(f.send(asNew(saveOf({}, next)))), QStringLiteral("saved"));
+    QCOMPARE(f.store->records().size(), 5);
+    QCOMPARE(f.store->records().last().username, QString());
+    // The one without a user name is no clearer than the others.
+    const auto more = QStringLiteral("dummy later value");
+    QCOMPARE(resultOf(f.send(saveOf({}, more))), choose);
+    QCOMPARE(resultOf(f.send(checkOf({}, more))), choose);
+    QCOMPARE(resultOf(f.send(asNew(saveOf({}, more)))), QStringLiteral("saved"));
+    QVERIFY(f.prompt.asked.isEmpty());
+    QCOMPARE(f.stored(first), Value);
+    // With a user name nothing is different.
+    QCOMPARE(resultOf(f.send(asNew(saveOf(QStringLiteral("first"), more)))), choose);
+}
+
+void TestBrowserBroker::limitsGuessingWithoutAUserName()
+{
+    Fixture f;
+    f.add(Example, Origin, QStringLiteral("user"), Value);
+    f.add(QStringLiteral("Other"), Origin, QStringLiteral("other"), QStringLiteral("dummy other value"));
+    for (int i = 0; i < 5; ++i) {
+        // The tries with and without a user name are counted together.
+        const auto username = i < 2 ? QStringLiteral("user") : QString();
+        QVERIFY(resultOf(f.send(checkOf(username, QStringLiteral("dummy guess %1").arg(i)))) != QStringLiteral("(limit)"));
+    }
+    QCOMPARE(resultOf(f.send(checkOf({}, Value))), QStringLiteral("(limit)"));
+    QCOMPARE(resultOf(f.send(checkOf(QStringLiteral("user"), Value))), QStringLiteral("(limit)"));
+}
+
+// Its own password is not asked for by a check, so only what was filled is known.
+void TestBrowserBroker::remembersWhatItFilled()
+{
+    Fixture f;
+    const auto own = QStringLiteral("Own");
+    const auto user = QStringLiteral("own");
+    const auto same = QStringLiteral("same");
+    const auto changed = QStringLiteral("changed");
+    const auto id = f.add(own, Origin, user, Value, true);
+    const auto check = [&](const QString& value) { return resultOf(f.send(checkOf(user, value))); };
+    const auto fill = [&] {
+        f.prompt.answers = {Pin, OwnPassword};
+        return errorOf(f.fill(f.handleFor(own)));
+    };
+    QCOMPARE(check(Value), changed);
+    f.prompt.answers = {Pin};
+    QCOMPARE(errorOf(f.fill(f.handleFor(own))), QStringLiteral("cancelled"));
+    QCOMPARE(check(Value), changed);
+    QCOMPARE(fill(), QStringLiteral("no error"));
+    f.prompt.asked.clear();
+    QCOMPARE(check(Value), same);
+    QCOMPARE(resultOf(f.send(checkOf({}, Value))), same);
+    QCOMPARE(check(QStringLiteral("dummy wrong value")), changed);
+    // Behind a locked window too.
+    f.lockWindow();
+    QCOMPARE(check(Value), same);
+    QVERIFY(f.prompt.asked.isEmpty());
+
+    // Forgotten when everything locks.
+    const auto reopen = [&f] {
+        f.session.lockAll();
+        QString error;
+        QVERIFY(f.store->open(Password, false, error));
+        f.session.windowUnlocked(f.store.get());
+    };
+    reopen();
+    QCOMPARE(check(Value), changed);
+
+    // When the login changes, in the window or from the browser.
+    QCOMPARE(fill(), QStringLiteral("no error"));
+    const auto next = QStringLiteral("dummy window value");
+    f.replaceOwnInWindow(id, next);
+    QCOMPARE(check(Value), changed);
+    QCOMPARE(fill(), QStringLiteral("no error"));
+    QCOMPARE(check(next), same);
+    f.prompt.answers = {Pin, OwnPassword};
+    QCOMPARE(resultOf(f.send(saveOf(user, Value))), QStringLiteral("updated"));
+    QCOMPARE(check(next), changed);
+
+    // And when the browser it was filled in is removed.
+    reopen();
+    QCOMPARE(fill(), QStringLiteral("no error"));
+    QCOMPARE(check(Value), same);
+    const QByteArray other("dummy-other-token-0123456789abcd");
+    const auto first = QUuid(f.store->browserAccess().value(QStringLiteral("browsers")).toArray().first().toObject()
+                                 .value(QStringLiteral("id")).toString());
+    QString error;
+    QVERIFY(f.store->saveBrowserAccess(
+        withBrowser(withoutBrowser(f.store->browserAccess(), first), QStringLiteral("Other"), other), error));
+    f.session.notifyAccessChanged();
+    const auto token = QString::fromLatin1(other.toBase64());
+    QCOMPARE(resultOf(f.send(with(checkOf(user, Value), QStringLiteral("token"), token))), changed);
+
+    // Wrong tries count, so that a page can't find out what was filled.
+    Fixture limited;
+    limited.add(own, Origin, user, Value, true);
+    limited.prompt.answers = {Pin, OwnPassword};
+    QCOMPARE(errorOf(limited.fill(limited.handleFor(own))), QStringLiteral("no error"));
+    for (int i = 0; i < 5; ++i) {
+        QCOMPARE(resultOf(limited.send(checkOf(user, QStringLiteral("dummy guess %1").arg(i)))), changed);
+    }
+    QCOMPARE(resultOf(limited.send(checkOf(user, Value))), QStringLiteral("(limit)"));
+}
 
 void TestBrowserBroker::refusesMalformedRequests()
 {
@@ -512,7 +829,11 @@ void TestBrowserBroker::pairsWithTheMasterPassword()
     const auto browsers = [&f] { return f.store->browserAccess().value(QStringLiteral("browsers")).toArray(); };
     QCOMPARE(errorOf(f.send(pair)), QStringLiteral("cancelled"));
     QCOMPARE(f.prompt.asked, QStringList{QStringLiteral("master")});
-    QVERIFY(f.prompt.lastReason.contains(QStringLiteral("Edge")));
+    QCOMPARE(f.prompt.lastReason,
+             QStringLiteral("Connect Edge to Vaultwerk? Only continue if you just clicked Connect in the browser.\n"
+                            "While Vaultwerk is unlocked, this browser can then see your user names for a site and save "
+                            "new logins without asking you. Filling a password or replacing a saved one needs your "
+                            "approval each time."));
     QCOMPARE(browsers().size(), 1);
 
     f.prompt.answers = {Pin, QStringLiteral("dummy-wrong-password"), Password};
@@ -698,23 +1019,44 @@ void TestBrowserBroker::countsWrongPins()
     f.prompt.answers = {WrongPin, WrongPin, Pin};
     QCOMPARE(errorOf(f.fill(f.handleFor(Example))), QStringLiteral("no error"));
     // The right one started the count again.
+    f.prompt.problems.clear();
     f.prompt.answers = {WrongPin, WrongPin, Pin};
     QCOMPARE(errorOf(f.fill(f.handleFor(Example))), QStringLiteral("no error"));
     QVERIFY(f.session.store());
+    QCOMPARE(f.prompt.problems.first(), QString());
 
     // Cancelling and another browser do not.
     f.prompt.answers = {WrongPin};
     f.prompt.asked.clear();
     f.hello.prompts = 0;
     QCOMPARE(errorOf(f.fill(f.handleFor(Example))), QStringLiteral("cancelled"));
+    // The first prompt of the next request tells of them, whoever asks: someone else may have tried.
+    f.prompt.problems.clear();
     f.prompt.answers = {WrongPin};
     const auto other = f.find(Origin, 2).first().toObject().value(QStringLiteral("handle")).toString();
     QCOMPARE(errorOf(f.fill(other, 2)), QStringLiteral("cancelled"));
+    QCOMPARE(f.prompt.problems.first(), QStringLiteral("1 wrong PIN was entered since the last right one."));
+    f.prompt.problems.clear();
     f.prompt.answers = {WrongPin, Pin};
     QCOMPARE(errorOf(f.fill(f.handleFor(Example))), QStringLiteral("locked"));
+    QCOMPARE(f.prompt.problems, QStringList{QStringLiteral("2 wrong PINs were entered since the last right one. "
+                                                           "One more wrong PIN locks the vault.")});
     QCOMPARE(f.prompt.answers.size(), 1);
     QCOMPARE(f.hello.prompts, 0);
     QVERIFY(!f.session.store() && !f.session.held() && !f.session.windowOpen() && !f.store->isOpen());
+
+    // The lock gives three new tries, but is no right PIN.
+    QString error;
+    QVERIFY(f.store->open(Password, false, error));
+    f.session.windowUnlocked(f.store.get());
+    f.prompt.problems.clear();
+    f.prompt.answers = {Pin};
+    QCOMPARE(errorOf(f.fill(f.handleFor(Example))), QStringLiteral("no error"));
+    QCOMPARE(f.prompt.problems, QStringList{QStringLiteral("3 wrong PINs were entered since the last right one.")});
+    f.prompt.problems.clear();
+    f.prompt.answers = {Pin};
+    QCOMPARE(errorOf(f.fill(f.handleFor(Example))), QStringLiteral("no error"));
+    QCOMPARE(f.prompt.problems, QStringList{QString()});
 }
 
 void TestBrowserBroker::needsHelloOrTheMasterPassword()
@@ -1036,6 +1378,22 @@ void TestBrowserBroker::generatesAPassword()
         QVERIFY(one.contains(QRegularExpression(QString::fromLatin1(kind))));
     }
     QVERIFY(f.send(generate).value(QStringLiteral("password")).toString() != one);
+    // A field that takes fewer characters gets fewer, of the same kinds.
+    const auto sized = [](const QJsonValue& length) {
+        return Fixture::request(QStringLiteral("generate"), {{QStringLiteral("maxLength"), length}});
+    };
+    for (const auto& [most, size] : {std::pair{12, 12}, {16, 16}, {20, 20}, {64, 20}, {1000000, 20}}) {
+        const auto password = f.send(sized(most)).value(QStringLiteral("password")).toString();
+        QCOMPARE(password.size(), size);
+        for (const auto* kind : {"[a-z]", "[A-Z]", "[0-9]", "[^a-zA-Z0-9]"}) {
+            QVERIFY(password.contains(QRegularExpression(QString::fromLatin1(kind))));
+        }
+    }
+    QCOMPARE(errorOf(f.send(sized(11))), QStringLiteral("tooShort"));
+    QCOMPARE(errorOf(f.send(sized(0))), QStringLiteral("tooShort"));
+    for (const auto& bad : {QJsonValue(-1), QJsonValue(16.5), QJsonValue(QStringLiteral("16")), QJsonValue()}) {
+        QCOMPARE(errorOf(f.send(sized(bad))), QStringLiteral("badRequest"));
+    }
     QVERIFY(f.prompt.asked.isEmpty());
     QCOMPARE(errorOf(f.send(Fixture::request(QStringLiteral("generate"), {{QStringLiteral("token"), QStringLiteral("eHh4")}}))),
              QStringLiteral("notPaired"));
@@ -1200,7 +1558,7 @@ void TestBrowserBroker::checksAPassword()
     QCOMPARE(resultOf(f.send(checkOf(user, wrong))), QStringLiteral("changed"));
     QCOMPARE(resultOf(f.send(checkOf(user, Value.toUpper()))), QStringLiteral("changed"));
     QCOMPARE(resultOf(f.send(checkOf(QStringLiteral("someone else"), Value))), QStringLiteral("new"));
-    QCOMPARE(resultOf(f.send(checkOf({}, Value))), QStringLiteral("new"));
+    QCOMPARE(resultOf(f.send(checkOf({}, Value, QStringLiteral("https://example.org")))), QStringLiteral("new"));
     QCOMPARE(resultOf(f.send(checkOf(user, Value, QStringLiteral("https://example.org")))), QStringLiteral("new"));
     // Another host of the domain is the same login.
     QCOMPARE(resultOf(f.send(checkOf(user, QStringLiteral("dummy shop value"), QStringLiteral("https://shop.example.com")))),
@@ -1809,6 +2167,22 @@ void TestBrowserBroker::showsThePrompt()
         QVERIFY(shows(dialog, QStringLiteral("Password of the 2FA item")));
     });
     QVERIFY(!prompt.ownPassword(request, {}));
+
+    // Nothing of a long text is cut off, as when a browser connects.
+    QString cut = QStringLiteral("not shown");
+    during([&](QDialog* dialog) {
+        cut.clear();
+        for (const auto* label : dialog->findChildren<QLabel*>()) {
+            if (label->height() < label->heightForWidth(label->width())) {
+                cut = label->text();
+            }
+        }
+        dialog->reject();
+    });
+    QVERIFY(!prompt.masterPassword(QStringLiteral("Only continue if you just clicked Connect in the browser.\n%1")
+                                       .arg(QStringLiteral("This browser can then see your user names. ").repeated(6)),
+                                   {}));
+    QCOMPARE(cut, QString());
 
     for (int kind = 0; kind < 3; ++kind) {
         QPointer<QDialog> open;

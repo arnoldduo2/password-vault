@@ -177,6 +177,11 @@ void VaultSession::notifyAccessChanged()
     emit accessChanged();
 }
 
+void VaultSession::notifyBrowsersChanged()
+{
+    emit browsersChanged();
+}
+
 void VaultSession::startTime()
 {
     m_lastTick = clock();

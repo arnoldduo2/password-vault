@@ -77,6 +77,19 @@ private:
         QVector<CatalogRecord> records;
         // Of this very host; else they are of other hosts of the domain.
         bool sameHost = false;
+        // The page gave no user name, so it can be any of them, or none.
+        bool unnamed = false;
+    };
+    // The last filled password of an item with its own password, which a check can't read. It counts only for the value
+    // it was read from.
+    struct Filled
+    {
+        QByteArray salt;
+        QByteArray hash;
+        QUuid payloadId;
+        QByteArray payloadDigest;
+        // Of the browser that got it.
+        QString token;
     };
 
     // How often `check` was wrong about one login.
@@ -93,7 +106,7 @@ private:
     Outcome find(quint64 client, const QJsonObject& request);
     Outcome fill(quint64 client, const QJsonObject& request);
     Outcome code(quint64 client, const QJsonObject& request);
-    static Outcome generate();
+    static Outcome generate(const QJsonObject& request);
     // The 2FA item of a login.
     std::optional<CatalogRecord> seedOf(const QUuid& login) const;
     // Reads the value of an item, and asks for its own password when it has one. An error comes without a value.
@@ -106,11 +119,15 @@ private:
     bool isPaired(const QString& token) const;
     // Whether the browser of the running request was removed in Settings since it asked.
     bool activeRemoved() const;
-    // Those of the same host, or else those of other hosts of the domain.
+    // Those of the same host, or else those of other hosts of the domain. Without a user name all of the same host.
     Known knownLogins(const QJsonObject& request) const;
-    // Whether there is nothing to choose: one login of this very host.
+    // Whether there is nothing to choose: one login of this very host with the user name of the page.
     static bool isOne(const Known& known);
-    // Offers the known logins for an update, and a new login unless there is one for this host.
+    // Whether a new login can be saved beside the known ones: there is none with this user name for this host.
+    static bool canAdd(const Known& known);
+    // The password last filled for this item, null when none is known.
+    const Filled* filledOf(const CatalogRecord& record) const;
+    // Offers the known logins for an update, and a new login where that is possible.
     Outcome choose(quint64 client, const QJsonObject& request, const Known& known);
     QString newHandle(const Handle& handle);
     // Both store `value` in one step with the record, or change nothing. They return the error to reply with.
@@ -135,13 +152,18 @@ private:
     QHash<QString, Handle> m_handles;
     // By record: a check of several counts for each of them; forgotten at the next unlock.
     QHash<QUuid, Guesses> m_guesses;
+    // By record. In memory only, and forgotten when everything locks.
+    QHash<QUuid, Filled> m_filled;
     // The client whose request is being approved: one at a time.
     std::optional<quint64> m_active;
     // Empty for `pair`.
     QString m_activeToken;
     bool m_activeLeft = false;
     quint64 m_epoch = 0;
+    // Towards the lock, which starts it again.
     int m_wrongPins = 0;
+    // Since the last right one, to tell the user of tries that were not theirs.
+    int m_wrongSinceRight = 0;
 };
 } // namespace ProjectVault
 

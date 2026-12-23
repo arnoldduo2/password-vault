@@ -68,6 +68,8 @@ public:
     void notifyRecordsChanged();
     // Tells that the PIN, the paired browsers or the excluded sites changed, on either side.
     void notifyAccessChanged();
+    // Tells that other browsers are registered now.
+    void notifyBrowsersChanged();
 
     // Whether the window shows a dialog or is in the middle of a change, so that nothing else may write.
     std::function<bool()> windowBusy;
@@ -88,6 +90,7 @@ signals:
     void epochChanged();
     void recordsChanged();
     void accessChanged();
+    void browsersChanged();
     // The window locks itself and hands its catalog over at once.
     void lockRequested();
 
