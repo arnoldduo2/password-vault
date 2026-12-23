@@ -50,6 +50,8 @@ public:
 
     // The catalog the browser may use, open; null when it may not.
     CatalogStore* store() const;
+    // The same, but also in an open window after the time is over: only to tell which browsers are paired.
+    const CatalogStore* catalog() const;
     // Whether the window is unlocked, which it can be after the time is over.
     bool windowOpen() const;
     // Changes whenever the catalog is handed over, closed or opened: a result read before that is not for use.
@@ -71,6 +73,7 @@ signals:
     void enabledChanged(bool on);
     // Whether the browser may use the vault, so whether store() gives one.
     void stateChanged(bool unlocked);
+    void epochChanged();
     void recordsChanged();
     // The window locks itself and hands its catalog over at once.
     void lockRequested();

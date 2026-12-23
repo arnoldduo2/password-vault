@@ -5,11 +5,14 @@
 #include "ProjectVaultWidget.h"
 #include "BackupService.h"
 #include "BridgeServer.h"
-#include "BrowserRegistration.h"
+#include "BrowserBroker.h"
+#include "BrowserPrompt.h"
+#include "HelloProtection.h"
 #include "RunningInstance.h"
 #include "UpdateInstaller.h"
 #include "UpdateService.h"
 #include "VaultFonts.h"
+#include "VaultSession.h"
 #include "core/Bootstrap.h"
 #include "crypto/Crypto.h"
 
@@ -25,48 +28,6 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
-
-namespace
-{
-// Temporary, for the trial of plan Task 1 in real browsers; the broker of Task 6 replaces it. It registers the browsers,
-// always answers "locked" and shows the window on "unlock". It never touches the vault.
-std::unique_ptr<ProjectVault::BridgeServer> startBrowserTrial(QWidget& window)
-{
-    using namespace ProjectVault;
-    const auto bridge = QCoreApplication::applicationDirPath() + QStringLiteral("/vaultwerk-bridge.exe");
-    for (const auto browser : {Browser::Chrome, Browser::Edge, Browser::Brave}) {
-        QString error;
-        if (!registerBrowser(browser, bridge, error)) {
-            QMessageBox::warning(&window, QObject::tr("Vaultwerk"), error);
-        }
-    }
-    auto server = std::make_unique<BridgeServer>(
-        [](quint32 pid) { return isNeighbour(pid, QStringLiteral("vaultwerk-bridge.exe")); });
-    auto* pipe = server.get();
-    QObject::connect(pipe, &BridgeServer::received, &window, [pipe, &window](quint64 client, const QJsonObject& request) {
-        const auto type = request.value(QStringLiteral("type")).toString();
-        QJsonObject reply{{QStringLiteral("v"), BridgeVersion},
-                          {QStringLiteral("id"), request.value(QStringLiteral("id"))},
-                          {QStringLiteral("ok"), true}};
-        if (type == QStringLiteral("status")) {
-            reply.insert(QStringLiteral("state"), QStringLiteral("locked"));
-            reply.insert(QStringLiteral("paired"), false);
-        } else if (type == QStringLiteral("unlock")) {
-            window.setWindowState(window.windowState() & ~Qt::WindowMinimized);
-            window.show();
-            window.raise();
-            window.activateWindow();
-        } else {
-            reply = errorReply(request, QStringLiteral("notPaired"));
-        }
-        pipe->reply(client, reply);
-    });
-    if (!server->listen(bridgePipeName())) {
-        QMessageBox::warning(&window, QObject::tr("Vaultwerk"), QObject::tr("The browser connection could not be started."));
-    }
-    return server;
-}
-} // namespace
 
 int main(int argc, char* argv[])
 {
@@ -103,9 +64,6 @@ int main(int argc, char* argv[])
                                            QObject::tr("Open a separate local vault directory."),
                                            QObject::tr("absolute path"));
     parser.addOption(dataDirectory);
-    const QCommandLineOption browserTrial(QStringLiteral("browser-trial"),
-                                          QStringLiteral("Temporary: register the browsers and answer the extension."));
-    parser.addOption(browserTrial);
     parser.process(app);
     const auto directory = parser.isSet(dataDirectory) ? parser.value(dataDirectory)
                                                        : QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
@@ -140,7 +98,27 @@ int main(int argc, char* argv[])
                          &ProjectVault::ProjectVaultWidget::bringForward);
         window.show();
         window.startUpdates();
-        const auto trial = parser.isSet(browserTrial) ? startBrowserTrial(window) : nullptr;
+
+        // The browser connection. Until the vault has a Vaultwerk PIN every request is answered with "locked".
+        const auto hello = ProjectVault::createWindowsHelloProvider();
+        ProjectVault::BrowserPromptWindow prompt;
+        ProjectVault::BrowserBroker broker(window.session(), *hello, prompt);
+        broker.showWindow = [&window] { window.bringForward(); };
+        ProjectVault::BridgeServer server(
+            [](quint32 pid) { return ProjectVault::isNeighbour(pid, QStringLiteral("vaultwerk-bridge.exe")); });
+        QObject::connect(&server, &ProjectVault::BridgeServer::received, &broker,
+                         [&broker, &server](quint64 client, const QJsonObject& request) {
+                             broker.handle(client, request,
+                                           [&server, client](const QJsonObject& reply) { server.reply(client, reply); });
+                         });
+        QObject::connect(&server, &ProjectVault::BridgeServer::left, &broker, &ProjectVault::BrowserBroker::clientLeft);
+        QObject::connect(&window.session(), &ProjectVault::VaultSession::stateChanged, &server, [&server](bool unlocked) {
+            server.broadcast({{QStringLiteral("v"), ProjectVault::BridgeVersion},
+                              {QStringLiteral("event"), QStringLiteral("state")},
+                              {QStringLiteral("state"), unlocked ? QStringLiteral("unlocked") : QStringLiteral("locked")}});
+        });
+        // Fails when a Vaultwerk with another data directory has the connection; this one then does without.
+        server.listen(ProjectVault::bridgePipeName());
         result = app.exec();
         installer = window.takePendingInstaller();
     }

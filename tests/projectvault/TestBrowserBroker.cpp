@@ -1,0 +1,795 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-only
+ */
+
+#include "FakeHello.h"
+#include "projectvault/BridgeProtocol.h"
+#include "projectvault/BrowserAccess.h"
+#include "projectvault/BrowserBroker.h"
+#include "projectvault/BrowserPrompt.h"
+#include "projectvault/CatalogStore.h"
+#include "projectvault/ItemTypes.h"
+#include "projectvault/PayloadStore.h"
+#include "projectvault/VaultSession.h"
+#include "crypto/Crypto.h"
+#include "keys/CompositeKey.h"
+#include "keys/PasswordKey.h"
+
+#include <QApplication>
+#include <QDialog>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QLabel>
+#include <QLineEdit>
+#include <QPushButton>
+#include <QTemporaryDir>
+#include <QTest>
+#include <QTimer>
+
+using namespace ProjectVault;
+
+namespace
+{
+const auto Password = QStringLiteral("dummy-broker-password");
+const auto OwnPassword = QStringLiteral("dummy-broker-own-password");
+const auto Pin = QStringLiteral("402718");
+const auto WrongPin = QStringLiteral("402719");
+const auto Origin = QStringLiteral("https://login.example.com");
+const QByteArray Token("dummy-pairing-token-0123456789ab");
+
+// Answers from a list, and notes what was asked in which order.
+class FakePrompt final : public BrowserPrompt
+{
+public:
+    std::optional<QString> pin(const ApprovalRequest& request, const QString& problem) override
+    {
+        last = request;
+        return next(QStringLiteral("pin"), problem);
+    }
+    std::optional<QString> masterPassword(const QString& reason, const QString& problem) override
+    {
+        lastReason = reason;
+        return next(QStringLiteral("master"), problem);
+    }
+    std::optional<QString> ownPassword(const ApprovalRequest& request, const QString& problem) override
+    {
+        last = request;
+        return next(QStringLiteral("own"), problem);
+    }
+    void dismiss() override
+    {
+        ++dismissals;
+        dismissed = true;
+    }
+
+    // An empty list cancels, and so does being dismissed while asking.
+    QStringList answers;
+    QStringList asked;
+    QStringList problems;
+    ApprovalRequest last;
+    QString lastReason;
+    std::function<void()> onAsk;
+    int dismissals = 0;
+    bool dismissed = false;
+
+private:
+    std::optional<QString> next(const QString& kind, const QString& problem)
+    {
+        asked.append(kind);
+        problems.append(problem);
+        dismissed = false;
+        if (onAsk) {
+            // Once, so that a request it makes does not run it again.
+            std::exchange(onAsk, {})();
+        }
+        if (dismissed || answers.isEmpty()) {
+            return std::nullopt;
+        }
+        return answers.takeFirst();
+    }
+};
+
+struct Fixture
+{
+    Fixture()
+        : store(std::make_unique<CatalogStore>(directory.filePath(QStringLiteral("catalog.kdbx"))))
+        , broker(session, hello, prompt)
+    {
+        hello.hasKey = true;
+        hello.onPrompt = [this] {
+            prompt.asked.append(QStringLiteral("hello"));
+            if (onHello) {
+                std::exchange(onHello, {})();
+            }
+        };
+        broker.showWindow = [this] { ++shown; };
+        QObject::connect(&session, &VaultSession::lockRequested, &context, [this] { lockWindow(); });
+        QString error;
+        if (!store->open(Password, true, error)) {
+            qFatal("Broker fixture: %s", qPrintable(error));
+        }
+        auto access = withPin({}, Pin);
+        if (!access || !store->saveBrowserAccess(withBrowser(*access, QStringLiteral("Test"), Token), error)) {
+            qFatal("Broker PIN fixture: %s", qPrintable(error));
+        }
+        session.setEnabled(true);
+        session.windowUnlocked(store.get());
+    }
+
+    QUuid add(const QString& name, const QString& url, const QString& username, const QString& value, bool own = false)
+    {
+        CatalogRecord record;
+        record.id = QUuid::createUuid();
+        record.name = name;
+        record.type = TypeName::Password;
+        record.isAccount = true;
+        record.consoleUrl = url;
+        record.username = username;
+        return addValue(record, value, own);
+    }
+    QUuid addValue(CatalogRecord record, const QString& value, bool own = false)
+    {
+        QString error;
+        record.hasPayload = true;
+        record.payloadShared = !own;
+        record.protection = own ? QStringLiteral("Independent vault") : QStringLiteral("Standard");
+        const auto directoryOf = store->payloadDirectory();
+        QVector<CatalogRecord> records{record};
+        if (own) {
+            auto key = QSharedPointer<CompositeKey>::create();
+            key->addKey(QSharedPointer<PasswordKey>::create(OwnPassword));
+            if (!writePayloadPassword(directoryOf, payloadForRecord(record), key, value, false)
+                || !store->addRecords(records, error)) {
+                qFatal("Broker own item fixture: %s", qPrintable(error));
+            }
+            return record.id;
+        }
+        const auto vault = store->sharedVault();
+        const auto staged = stageSharedPassword(directoryOf, vault, payloadForRecord(record).entryId,
+                                                store->keyFor(Password), value, false);
+        if (!staged || !store->addRecords(records, error, &*staged)) {
+            qFatal("Broker item fixture: %s", qPrintable(error));
+        }
+        return record.id;
+    }
+
+    void lockWindow()
+    {
+        auto next = std::make_unique<CatalogStore>(store->path());
+        std::swap(next, store);
+        session.windowLocked(std::move(next));
+    }
+
+    QJsonObject send(QJsonObject request, quint64 client = 1)
+    {
+        request.insert(QStringLiteral("v"), BridgeVersion);
+        request.insert(QStringLiteral("id"), ++lastId);
+        QJsonObject answer;
+        int answers = 0;
+        broker.handle(client, request, [&](const QJsonObject& reply) {
+            answer = reply;
+            ++answers;
+        });
+        if (answers != 1 || answer.value(QStringLiteral("id")).toInt() != request.value(QStringLiteral("id")).toInt()
+            || answer.value(QStringLiteral("v")).toInt() != BridgeVersion) {
+            qFatal("A request did not get its one answer");
+        }
+        return answer;
+    }
+    static QJsonObject request(const QString& type, QJsonObject fields = {})
+    {
+        fields.insert(QStringLiteral("type"), type);
+        if (!fields.contains(QStringLiteral("token"))) {
+            fields.insert(QStringLiteral("token"), QString::fromLatin1(Token.toBase64()));
+        }
+        return fields;
+    }
+    QJsonArray find(const QString& origin = Origin, quint64 client = 1, int tab = 7)
+    {
+        const auto reply = send(request(QStringLiteral("find"), {{QStringLiteral("origin"), origin}, {QStringLiteral("tab"), tab}}),
+                                client);
+        if (!reply.value(QStringLiteral("ok")).toBool()) {
+            qFatal("find failed: %s", qPrintable(reply.value(QStringLiteral("error")).toString()));
+        }
+        return reply.value(QStringLiteral("accounts")).toArray();
+    }
+    QString handleFor(const QString& name)
+    {
+        for (const auto& account : find()) {
+            if (account.toObject().value(QStringLiteral("name")).toString() == name) {
+                return account.toObject().value(QStringLiteral("handle")).toString();
+            }
+        }
+        qFatal("Account not offered: %s", qPrintable(name));
+        return {};
+    }
+    QJsonObject fill(const QString& handle, quint64 client = 1)
+    {
+        return send(request(QStringLiteral("fill"), {{QStringLiteral("handle"), handle}}), client);
+    }
+
+    QTemporaryDir directory;
+    VaultSession session;
+    std::unique_ptr<CatalogStore> store;
+    FakeHello hello;
+    FakePrompt prompt;
+    BrowserBroker broker;
+    QObject context;
+    std::function<void()> onHello;
+    int shown = 0;
+    int lastId = 0;
+};
+
+QString errorOf(const QJsonObject& reply)
+{
+    if (reply.value(QStringLiteral("ok")).toBool()) {
+        return QStringLiteral("no error");
+    }
+    // A refusal carries nothing but v, ok, error and the id, if there was one.
+    return reply.size() == (reply.contains(QStringLiteral("id")) ? 4 : 3) ? reply.value(QStringLiteral("error")).toString() : QStringLiteral("extra fields");
+}
+
+const auto Example = QStringLiteral("Example");
+const auto Value = QStringLiteral("dummy example value");
+} // namespace
+
+class TestBrowserBroker : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void refusesMalformedRequests();
+    void needsATokenOfAPairedBrowser();
+    void tellsItsStatus();
+    void pairsWithTheMasterPassword();
+    void listsLoginsOfTheSite();
+    void fillsAfterPinAndHello();
+    void usesAHandleOnce();
+    void countsWrongPins();
+    void needsHelloOrTheMasterPassword();
+    void asksForTheOwnPassword();
+    void stopsWhenLocked();
+    void unlocksThroughTheWindow();
+    void approvesOneRequestAtATime();
+    void showsThePrompt();
+};
+
+void TestBrowserBroker::refusesMalformedRequests()
+{
+    Fixture f;
+    const auto refused = [&f](QJsonObject request) {
+        QString error;
+        f.broker.handle(1, request, [&error](const QJsonObject& reply) { error = errorOf(reply); });
+        return error == QStringLiteral("badRequest");
+    };
+    auto good = Fixture::request(QStringLiteral("status"));
+    good.insert(QStringLiteral("v"), 1);
+    good.insert(QStringLiteral("id"), 1);
+    QVERIFY(!refused(good));
+    for (const auto& [field, value] : QList<std::pair<QString, QJsonValue>>{
+             {QStringLiteral("v"), 2}, {QStringLiteral("v"), QStringLiteral("1")}, {QStringLiteral("v"), QJsonValue::Undefined},
+             {QStringLiteral("id"), QStringLiteral("1")}, {QStringLiteral("id"), 1.5}, {QStringLiteral("id"), QJsonValue::Undefined},
+             {QStringLiteral("type"), QStringLiteral("other")}, {QStringLiteral("type"), 1},
+             {QStringLiteral("type"), QJsonValue::Undefined}}) {
+        auto bad = good;
+        bad.insert(field, value);
+        QVERIFY2(refused(bad), qPrintable(field));
+    }
+    const auto send = [&f](const QString& type, const QJsonObject& fields) {
+        return errorOf(f.send(Fixture::request(type, fields)));
+    };
+    const auto bad = QStringLiteral("badRequest");
+    const auto find = QStringLiteral("find");
+    const auto origin = QStringLiteral("origin");
+    const auto tab = QStringLiteral("tab");
+    QCOMPARE(send(find, {{tab, 1}}), bad);
+    QCOMPARE(send(find, {{origin, Origin}}), bad);
+    QCOMPARE(send(find, {{origin, Origin}, {tab, QStringLiteral("1")}}), bad);
+    QCOMPARE(send(find, {{origin, 5}, {tab, 1}}), bad);
+    QCOMPARE(send(find, {{origin, QStringLiteral("http://login.example.com")}, {tab, 1}}), bad);
+    QCOMPARE(send(QStringLiteral("fill"), {}), bad);
+    QCOMPARE(send(QStringLiteral("fill"), {{QStringLiteral("handle"), 1}}), bad);
+    QCOMPARE(send(QStringLiteral("pair"), {}), bad);
+    QCOMPARE(send(QStringLiteral("pair"), {{QStringLiteral("browser"), QStringLiteral("  ")}}), bad);
+    QCOMPARE(send(QStringLiteral("pair"), {{QStringLiteral("browser"), QString(101, QLatin1Char('x'))}}), bad);
+    QVERIFY(f.prompt.asked.isEmpty());
+}
+
+void TestBrowserBroker::needsATokenOfAPairedBrowser()
+{
+    Fixture f;
+    f.add(Example, Origin, QStringLiteral("user"), Value);
+    const auto handle = f.handleFor(Example);
+    for (const auto& token : {QJsonValue(), QJsonValue(QString()), QJsonValue(5), QJsonValue(QStringLiteral("eHh4"))}) {
+        const auto type = [&token](const QString& name, QJsonObject fields) {
+            fields.insert(QStringLiteral("token"), token);
+            return Fixture::request(name, fields);
+        };
+        const auto notPaired = QStringLiteral("notPaired");
+        QCOMPARE(errorOf(f.send(type(QStringLiteral("find"), {{QStringLiteral("origin"), Origin}, {QStringLiteral("tab"), 1}}))),
+                 notPaired);
+        QCOMPARE(errorOf(f.send(type(QStringLiteral("fill"), {{QStringLiteral("handle"), handle}}))), notPaired);
+        QCOMPARE(errorOf(f.send(type(QStringLiteral("unlock"), {}))), notPaired);
+        QCOMPARE(errorOf(f.send(type(QStringLiteral("status"), {}))), QStringLiteral("no error"));
+        QCOMPARE(errorOf(f.send(type(QStringLiteral("launch"), {}))), QStringLiteral("no error"));
+    }
+    QVERIFY(f.prompt.asked.isEmpty() && f.shown == 0);
+    // Forgetting the browser ends its access at once.
+    QString error;
+    const auto id = QUuid(f.store->browserAccess().value(QStringLiteral("browsers")).toArray().first().toObject()
+                              .value(QStringLiteral("id")).toString());
+    QVERIFY(f.store->saveBrowserAccess(withoutBrowser(f.store->browserAccess(), id), error));
+    QCOMPARE(errorOf(f.fill(handle)), QStringLiteral("notPaired"));
+}
+
+void TestBrowserBroker::tellsItsStatus()
+{
+    Fixture f;
+    auto reply = f.send(Fixture::request(QStringLiteral("status")));
+    QCOMPARE(reply.value(QStringLiteral("state")).toString(), QStringLiteral("unlocked"));
+    QCOMPARE(reply.value(QStringLiteral("paired")).toBool(), true);
+    reply = f.send({{QStringLiteral("type"), QStringLiteral("status")}});
+    QCOMPARE(reply.value(QStringLiteral("paired")), QJsonValue(false));
+    // The window locks; the browser's use goes on.
+    f.lockWindow();
+    reply = f.send(Fixture::request(QStringLiteral("status")));
+    QCOMPARE(reply.value(QStringLiteral("state")).toString(), QStringLiteral("unlocked"));
+    f.session.lockAll();
+    reply = f.send(Fixture::request(QStringLiteral("status")));
+    QCOMPARE(reply.value(QStringLiteral("state")).toString(), QStringLiteral("locked"));
+    QVERIFY(!reply.contains(QStringLiteral("paired")));
+    QCOMPARE(errorOf(f.send(Fixture::request(QStringLiteral("find"), {{QStringLiteral("origin"), Origin},
+                                                                       {QStringLiteral("tab"), 1}}))),
+             QStringLiteral("locked"));
+}
+
+void TestBrowserBroker::pairsWithTheMasterPassword()
+{
+    Fixture f;
+    f.hello.hasKey = false;
+    const QJsonObject pair{{QStringLiteral("type"), QStringLiteral("pair")}, {QStringLiteral("browser"), QStringLiteral("Edge")}};
+    const auto browsers = [&f] { return f.store->browserAccess().value(QStringLiteral("browsers")).toArray(); };
+    QCOMPARE(errorOf(f.send(pair)), QStringLiteral("cancelled"));
+    QCOMPARE(f.prompt.asked, QStringList{QStringLiteral("master")});
+    QVERIFY(f.prompt.lastReason.contains(QStringLiteral("Edge")));
+    QCOMPARE(browsers().size(), 1);
+
+    f.prompt.answers = {Pin, QStringLiteral("dummy-wrong-password"), Password};
+    f.prompt.asked.clear();
+    f.prompt.problems.clear();
+    const auto reply = f.send(pair);
+    QCOMPARE(f.prompt.asked, (QStringList{QStringLiteral("master"), QStringLiteral("master"), QStringLiteral("master"),
+                                          QStringLiteral("hello")}));
+    QVERIFY(f.prompt.problems.first().isEmpty() && !f.prompt.problems.at(1).isEmpty());
+    const auto token = reply.value(QStringLiteral("token")).toString();
+    QCOMPARE(QByteArray::fromBase64(token.toLatin1()).size(), 32);
+    QCOMPARE(browsers().size(), 2);
+    // Later fills need the Windows Hello key this made.
+    QVERIFY(f.hello.hasKey);
+    const auto status = f.send({{QStringLiteral("type"), QStringLiteral("status")}, {QStringLiteral("token"), token}});
+    QVERIFY(status.value(QStringLiteral("paired")).toBool());
+
+    f.prompt.answers = {Password};
+    f.hello.cancel = true;
+    QCOMPARE(errorOf(f.send(pair)), QStringLiteral("cancelled"));
+    f.hello.cancel = false;
+    f.prompt.answers = {Password};
+    f.prompt.onAsk = [&f] { f.session.lockAll(); };
+    QCOMPARE(errorOf(f.send(pair)), QStringLiteral("locked"));
+    f.prompt.answers = {Password};
+    QCOMPARE(errorOf(f.send(pair)), QStringLiteral("locked"));
+    QString error;
+    QVERIFY(f.store->open(Password, false, error));
+    QCOMPARE(browsers().size(), 2);
+    f.session.windowUnlocked(f.store.get());
+    f.session.windowBusy = [] { return true; };
+    QCOMPARE(errorOf(f.send(pair)), QStringLiteral("busy"));
+}
+
+void TestBrowserBroker::listsLoginsOfTheSite()
+{
+    Fixture f;
+    const auto seedValue = QStringLiteral("dummy seed value");
+    f.add(QStringLiteral("A shop"), QStringLiteral("https://shop.example.com/login"), QStringLiteral("shopper"), Value);
+    const auto id = f.add(QStringLiteral("Z login"), Origin, QStringLiteral("user"), Value);
+    f.add(QStringLiteral("Elsewhere"), QStringLiteral("https://example.org"), QStringLiteral("other"), Value);
+    f.add(QStringLiteral("Look-alike"), QStringLiteral("https://login.example.com.evil.test"), QStringLiteral("other"), Value);
+    CatalogRecord seed;
+    seed.id = QUuid::createUuid();
+    seed.name = QStringLiteral("Seed");
+    seed.type = TypeName::OtpSeed;
+    seed.linkedId = id;
+    seed.consoleUrl = Origin;
+    f.addValue(seed, seedValue);
+    CatalogRecord empty;
+    empty.name = QStringLiteral("No password");
+    empty.type = TypeName::Password;
+    empty.isAccount = true;
+    empty.consoleUrl = Origin;
+    QString error;
+    QVERIFY(f.store->saveRecord(empty, error));
+
+    const auto accounts = f.find();
+    QCOMPARE(accounts.size(), 2);
+    const auto first = accounts.at(0).toObject();
+    QCOMPARE(first.value(QStringLiteral("name")).toString(), QStringLiteral("Z login"));
+    QCOMPARE(first.value(QStringLiteral("username")).toString(), QStringLiteral("user"));
+    QCOMPARE(first.value(QStringLiteral("host")).toString(), QStringLiteral("login.example.com"));
+    QCOMPARE(first.value(QStringLiteral("sameHost")), QJsonValue(true));
+    QCOMPARE(first.value(QStringLiteral("hasCode")), QJsonValue(true));
+    const auto second = accounts.at(1).toObject();
+    QCOMPARE(second.value(QStringLiteral("name")).toString(), QStringLiteral("A shop"));
+    QCOMPARE(second.value(QStringLiteral("host")).toString(), QStringLiteral("shop.example.com"));
+    QCOMPARE(second.value(QStringLiteral("sameHost")), QJsonValue(false));
+    QCOMPARE(second.value(QStringLiteral("hasCode")), QJsonValue(false));
+    QVERIFY(first.value(QStringLiteral("handle")).toString() != second.value(QStringLiteral("handle")).toString());
+    const auto sent = QJsonDocument(accounts).toJson();
+    QVERIFY(!sent.contains(Value.toUtf8()) && !sent.contains(seedValue.toUtf8())
+            && !sent.contains(id.toByteArray(QUuid::WithoutBraces)));
+    QVERIFY(f.find(QStringLiteral("https://unknown.test")).isEmpty());
+    QVERIFY(f.prompt.asked.isEmpty());
+
+    // Behind a locked window too.
+    f.lockWindow();
+    QCOMPARE(f.find().size(), 2);
+}
+
+void TestBrowserBroker::fillsAfterPinAndHello()
+{
+    Fixture f;
+    f.add(Example, Origin, QStringLiteral("user"), Value);
+    f.add(QStringLiteral("Other host"), QStringLiteral("https://shop.example.com"), QStringLiteral("shopper"),
+          QStringLiteral("dummy other value"));
+    f.prompt.answers = {Pin};
+    auto reply = f.fill(f.handleFor(Example));
+    QCOMPARE(errorOf(reply), QStringLiteral("no error"));
+    QCOMPARE(reply.value(QStringLiteral("username")).toString(), QStringLiteral("user"));
+    QCOMPARE(reply.value(QStringLiteral("password")).toString(), Value);
+    QCOMPARE(f.prompt.asked, (QStringList{QStringLiteral("pin"), QStringLiteral("hello")}));
+    QCOMPARE(f.prompt.last.site, QStringLiteral("login.example.com"));
+    QCOMPARE(f.prompt.last.storedSite, QStringLiteral("login.example.com"));
+    QCOMPARE(f.prompt.last.account, QStringLiteral("user"));
+    QVERIFY(!f.prompt.last.needsOwnPassword);
+
+    // Every fill is approved on its own, also behind a locked window.
+    f.lockWindow();
+    f.prompt.answers = {Pin};
+    f.prompt.asked.clear();
+    reply = f.fill(f.handleFor(QStringLiteral("Other host")));
+    QCOMPARE(reply.value(QStringLiteral("password")).toString(), QStringLiteral("dummy other value"));
+    QCOMPARE(f.prompt.asked, (QStringList{QStringLiteral("pin"), QStringLiteral("hello")}));
+    QCOMPARE(f.prompt.last.storedSite, QStringLiteral("shop.example.com"));
+    QVERIFY(f.session.held()->isSealed());
+
+    QCOMPARE(errorOf(f.fill(f.handleFor(Example))), QStringLiteral("cancelled"));
+}
+
+void TestBrowserBroker::usesAHandleOnce()
+{
+    Fixture f;
+    const auto id = f.add(Example, Origin, QStringLiteral("user"), Value);
+    const auto expired = QStringLiteral("expired");
+    auto handle = f.handleFor(Example);
+    // Another client can neither use it nor use it up.
+    QCOMPARE(errorOf(f.fill(handle, 2)), expired);
+    f.prompt.answers = {Pin};
+    QCOMPARE(errorOf(f.fill(handle)), QStringLiteral("no error"));
+    f.prompt.answers = {Pin};
+    QCOMPARE(errorOf(f.fill(handle)), expired);
+    QCOMPARE(errorOf(f.fill(QStringLiteral("made up"))), expired);
+
+    // Also after a cancelled approval.
+    handle = f.handleFor(Example);
+    f.prompt.answers.clear();
+    QCOMPARE(errorOf(f.fill(handle)), QStringLiteral("cancelled"));
+    f.prompt.answers = {Pin};
+    QCOMPARE(errorOf(f.fill(handle)), expired);
+
+    f.broker.handleMs = 1;
+    handle = f.handleFor(Example);
+    QTest::qWait(20);
+    QCOMPARE(errorOf(f.fill(handle)), expired);
+    f.broker.handleMs = 60000;
+
+    // A newer list for the tab, a client that left, and a lock each end it.
+    handle = f.handleFor(Example);
+    f.find();
+    QCOMPARE(errorOf(f.fill(handle)), expired);
+    handle = f.handleFor(Example);
+    f.find(Origin, 1, 8);
+    f.broker.clientLeft(2);
+    f.prompt.answers = {Pin};
+    QCOMPARE(errorOf(f.fill(handle)), QStringLiteral("no error"));
+    handle = f.handleFor(Example);
+    f.broker.clientLeft(1);
+    QCOMPARE(errorOf(f.fill(handle)), expired);
+
+    // The login was moved to another site meanwhile.
+    handle = f.handleFor(Example);
+    QString error;
+    auto record = f.store->records().first();
+    QCOMPARE(record.id, id);
+    record.consoleUrl = QStringLiteral("https://example.org");
+    QVERIFY(f.store->saveRecord(record, error));
+    f.prompt.asked.clear();
+    QCOMPARE(errorOf(f.fill(handle)), expired);
+    record.consoleUrl = Origin;
+    QVERIFY(f.store->saveRecord(record, error));
+    handle = f.handleFor(Example);
+    f.session.lockAll();
+    QCOMPARE(errorOf(f.fill(handle)), QStringLiteral("locked"));
+    QVERIFY(f.store->open(Password, false, error));
+    f.session.windowUnlocked(f.store.get());
+    QCOMPARE(errorOf(f.fill(handle)), expired);
+    QVERIFY(f.prompt.asked.isEmpty());
+}
+
+void TestBrowserBroker::countsWrongPins()
+{
+    Fixture f;
+    f.add(Example, Origin, QStringLiteral("user"), Value);
+    f.prompt.answers = {WrongPin, WrongPin, Pin};
+    QCOMPARE(errorOf(f.fill(f.handleFor(Example))), QStringLiteral("no error"));
+    // The right one started the count again.
+    f.prompt.answers = {WrongPin, WrongPin, Pin};
+    QCOMPARE(errorOf(f.fill(f.handleFor(Example))), QStringLiteral("no error"));
+    QVERIFY(f.session.store());
+
+    // Cancelling and another browser do not.
+    f.prompt.answers = {WrongPin};
+    f.prompt.asked.clear();
+    f.hello.prompts = 0;
+    QCOMPARE(errorOf(f.fill(f.handleFor(Example))), QStringLiteral("cancelled"));
+    f.prompt.answers = {WrongPin};
+    const auto other = f.find(Origin, 2).first().toObject().value(QStringLiteral("handle")).toString();
+    QCOMPARE(errorOf(f.fill(other, 2)), QStringLiteral("cancelled"));
+    f.prompt.answers = {WrongPin, Pin};
+    QCOMPARE(errorOf(f.fill(f.handleFor(Example))), QStringLiteral("locked"));
+    QCOMPARE(f.prompt.answers.size(), 1);
+    QCOMPARE(f.hello.prompts, 0);
+    QVERIFY(!f.session.store() && !f.session.held() && !f.session.windowOpen() && !f.store->isOpen());
+}
+
+void TestBrowserBroker::needsHelloOrTheMasterPassword()
+{
+    Fixture f;
+    f.add(Example, QStringLiteral("https://shop.example.com"), QStringLiteral("user"), Value);
+    f.hello.cancel = true;
+    f.prompt.answers = {Pin};
+    QCOMPARE(errorOf(f.fill(f.handleFor(Example))), QStringLiteral("cancelled"));
+    f.hello.cancel = false;
+
+    f.hello.reason = QStringLiteral("not set up");
+    f.prompt.asked.clear();
+    f.prompt.answers = {Pin, Password};
+    const auto reply = f.fill(f.handleFor(Example));
+    QCOMPARE(reply.value(QStringLiteral("password")).toString(), Value);
+    QCOMPARE(f.prompt.asked, (QStringList{QStringLiteral("master"), QStringLiteral("master")}));
+    // It says as much as the PIN prompt does.
+    for (const auto* part : {"login.example.com", "shop.example.com", "user"}) {
+        QVERIFY(f.prompt.lastReason.contains(QString::fromLatin1(part)));
+    }
+    f.prompt.answers = {QStringLiteral("dummy-wrong-password")};
+    QCOMPARE(errorOf(f.fill(f.handleFor(Example))), QStringLiteral("cancelled"));
+    // The vault behind a locked window knows its password too.
+    f.lockWindow();
+    f.prompt.answers = {QStringLiteral("dummy-wrong-password"), Password};
+    QCOMPARE(errorOf(f.fill(f.handleFor(Example))), QStringLiteral("no error"));
+    QVERIFY(f.prompt.answers.isEmpty());
+}
+
+void TestBrowserBroker::asksForTheOwnPassword()
+{
+    Fixture f;
+    f.add(Example, Origin, QStringLiteral("user"), Value, true);
+    f.prompt.answers = {Pin, Password, OwnPassword};
+    const auto reply = f.fill(f.handleFor(Example));
+    QCOMPARE(reply.value(QStringLiteral("password")).toString(), Value);
+    QCOMPARE(f.prompt.asked, (QStringList{QStringLiteral("pin"), QStringLiteral("hello"), QStringLiteral("own"),
+                                          QStringLiteral("own")}));
+    QVERIFY(f.prompt.last.needsOwnPassword);
+    QVERIFY(!f.prompt.problems.last().isEmpty());
+    f.prompt.answers = {Pin};
+    QCOMPARE(errorOf(f.fill(f.handleFor(Example))), QStringLiteral("cancelled"));
+}
+
+void TestBrowserBroker::stopsWhenLocked()
+{
+    Fixture f;
+    f.add(Example, Origin, QStringLiteral("user"), Value);
+    f.add(QStringLiteral("Own"), Origin, QStringLiteral("own"), Value, true);
+    const auto locked = QStringLiteral("locked");
+    const auto reopen = [&f] {
+        QString error;
+        if (!f.store->open(Password, false, error)) {
+            qFatal("Reopening failed: %s", qPrintable(error));
+        }
+        f.session.windowUnlocked(f.store.get());
+    };
+    const auto lock = [&f] { f.session.lockAll(); };
+
+    // During the PIN: the prompt closes as well.
+    auto handle = f.handleFor(Example);
+    f.prompt.answers = {Pin};
+    f.prompt.onAsk = lock;
+    QCOMPARE(errorOf(f.fill(handle)), locked);
+    QVERIFY(f.prompt.dismissals > 0);
+    QVERIFY(!f.store->isOpen());
+    reopen();
+
+    // During Windows Hello, which then succeeds.
+    handle = f.handleFor(Example);
+    f.prompt.answers = {Pin};
+    f.onHello = lock;
+    QCOMPARE(errorOf(f.fill(handle)), locked);
+    reopen();
+
+    // During the read.
+    handle = f.handleFor(Example);
+    f.prompt.answers = {Pin};
+    f.onHello = [&f, lock] { QTimer::singleShot(0, &f.context, lock); };
+    QCOMPARE(errorOf(f.fill(handle)), locked);
+    QVERIFY(!f.store->isOpen());
+    reopen();
+
+    // During the item's own password, and while that is read.
+    for (const bool reading : {false, true}) {
+        handle = f.handleFor(QStringLiteral("Own"));
+        f.prompt.answers = {Pin, OwnPassword};
+        f.onHello = [&f, lock, reading] {
+            f.prompt.onAsk = [&f, lock, reading] {
+                if (reading) {
+                    QTimer::singleShot(0, &f.context, lock);
+                } else {
+                    lock();
+                }
+            };
+        };
+        QCOMPARE(errorOf(f.fill(handle)), locked);
+        reopen();
+    }
+
+    // The window locking alone also ends an approval, but not the browser's use.
+    handle = f.handleFor(Example);
+    f.prompt.answers = {Pin};
+    f.prompt.onAsk = [&f] { f.lockWindow(); };
+    QCOMPARE(errorOf(f.fill(handle)), locked);
+    f.prompt.answers = {Pin};
+    QCOMPARE(errorOf(f.fill(f.handleFor(Example))), QStringLiteral("no error"));
+}
+
+void TestBrowserBroker::unlocksThroughTheWindow()
+{
+    Fixture f;
+    const auto unlock = Fixture::request(QStringLiteral("unlock"));
+    QCOMPARE(errorOf(f.send(unlock)), QStringLiteral("no error"));
+    QCOMPARE(f.shown, 0);
+    f.session.lockAll();
+    QCOMPARE(errorOf(f.send(unlock)), QStringLiteral("no error"));
+    QCOMPARE(f.shown, 1);
+    QVERIFY(f.prompt.asked.isEmpty());
+    QVERIFY(!f.session.store());
+
+    // The window is open, but the browser's time is over.
+    QString error;
+    QVERIFY(f.store->open(Password, false, error));
+    f.session.limitMs = 1;
+    f.session.windowUnlocked(f.store.get());
+    QTRY_VERIFY(!f.session.store());
+    f.session.limitMs = 60 * 60 * 1000;
+    QCOMPARE(errorOf(f.send(Fixture::request(QStringLiteral("unlock"), {{QStringLiteral("token"), QStringLiteral("eHh4")}}))),
+             QStringLiteral("notPaired"));
+    QCOMPARE(errorOf(f.send(unlock)), QStringLiteral("cancelled"));
+    f.prompt.answers = {QStringLiteral("dummy-wrong-password"), Password};
+    QCOMPARE(errorOf(f.send(unlock)), QStringLiteral("no error"));
+    QCOMPARE(f.prompt.asked, (QStringList{QStringLiteral("master"), QStringLiteral("master"), QStringLiteral("master")}));
+    QCOMPARE(f.session.store(), f.store.get());
+    QCOMPARE(f.shown, 1);
+}
+
+void TestBrowserBroker::approvesOneRequestAtATime()
+{
+    Fixture f;
+    f.add(Example, Origin, QStringLiteral("user"), Value);
+    auto handle = f.handleFor(Example);
+    const auto second = f.find(Origin, 2).first().toObject().value(QStringLiteral("handle")).toString();
+    f.prompt.answers = {Pin};
+    QString during;
+    QString pairing;
+    int listed = 0;
+    f.prompt.onAsk = [&] {
+        during = errorOf(f.fill(second, 2));
+        pairing = errorOf(f.send({{QStringLiteral("type"), QStringLiteral("pair")},
+                                  {QStringLiteral("browser"), QStringLiteral("Edge")}}, 2));
+        // What needs no approval still works.
+        listed = f.find(Origin, 2, 9).size();
+        f.broker.clientLeft(3);
+    };
+    QCOMPARE(errorOf(f.fill(handle)), QStringLiteral("no error"));
+    QCOMPARE(during, QStringLiteral("busy"));
+    QCOMPARE(pairing, QStringLiteral("busy"));
+    QCOMPARE(listed, 1);
+    // A refused request keeps its handle.
+    f.prompt.answers = {Pin};
+    QCOMPARE(errorOf(f.fill(second, 2)), QStringLiteral("no error"));
+
+    // The browser closes while the prompt is open, or during Windows Hello.
+    handle = f.handleFor(Example);
+    f.prompt.answers = {Pin};
+    f.prompt.dismissals = 0;
+    f.prompt.onAsk = [&f] { f.broker.clientLeft(1); };
+    QCOMPARE(errorOf(f.fill(handle)), QStringLiteral("cancelled"));
+    QCOMPARE(f.prompt.dismissals, 1);
+    handle = f.handleFor(Example);
+    f.prompt.answers = {Pin};
+    f.onHello = [&f] { f.broker.clientLeft(1); };
+    QCOMPARE(errorOf(f.fill(handle)), QStringLiteral("cancelled"));
+    f.prompt.answers = {Pin};
+    QCOMPARE(errorOf(f.fill(f.handleFor(Example))), QStringLiteral("no error"));
+}
+
+void TestBrowserBroker::showsThePrompt()
+{
+    BrowserPromptWindow prompt;
+    const auto during = [](const std::function<void(QDialog*)>& action) {
+        QTimer::singleShot(0, qApp, [action] {
+            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            if (!dialog) {
+                qFatal("The prompt did not open");
+            }
+            action(dialog);
+        });
+    };
+    const auto shows = [](QDialog* dialog, const QString& text) {
+        const auto labels = dialog->findChildren<QLabel*>();
+        return std::any_of(labels.cbegin(), labels.cend(),
+                           [&text](const QLabel* label) { return label->text().contains(text); });
+    };
+    ApprovalRequest request{QStringLiteral("login.example.com"), QStringLiteral("shop.example.com"), QStringLiteral("<b>user"), false};
+    const auto other = QStringLiteral("Saved for shop.example.com, this page is login.example.com.");
+    during([&](QDialog* dialog) {
+        auto* input = dialog->findChild<QLineEdit*>();
+        QCOMPARE(dialog->windowTitle(), QStringLiteral("Fill a login"));
+        QVERIFY(dialog->windowFlags() & Qt::WindowStaysOnTopHint);
+        QVERIFY(shows(dialog, other) && shows(dialog, QStringLiteral("login.example.com")) && shows(dialog, request.account));
+        QVERIFY(!dialog->findChild<QLabel*>(QStringLiteral("promptProblem")));
+        QCOMPARE(input->echoMode(), QLineEdit::Password);
+        QTest::keyClicks(input, Pin);
+        QTest::keyClick(input, Qt::Key_Return);
+    });
+    QCOMPARE(prompt.pin(request, {}).value_or(QString()), Pin);
+
+    request.storedSite = request.site;
+    during([&](QDialog* dialog) {
+        QVERIFY(!shows(dialog, QStringLiteral("Saved for")));
+        QVERIFY(shows(dialog, QStringLiteral("wrong once")));
+        QTest::keyClicks(dialog->findChild<QLineEdit*>(), Pin);
+        QTest::keyClick(dialog, Qt::Key_Escape);
+    });
+    QVERIFY(!prompt.pin(request, QStringLiteral("wrong once")));
+
+    for (int kind = 0; kind < 3; ++kind) {
+        QPointer<QDialog> open;
+        during([&](QDialog* dialog) {
+            open = dialog;
+            dialog->findChild<QLineEdit*>()->setText(Pin);
+            prompt.dismiss();
+        });
+        QVERIFY(!(kind == 0   ? prompt.pin(request, {})
+                  : kind == 1 ? prompt.masterPassword(QStringLiteral("reason"), {})
+                              : prompt.ownPassword(request, {})));
+        QVERIFY(!open);
+    }
+    prompt.dismiss();
+}
+
+int main(int argc, char* argv[])
+{
+    QApplication app(argc, argv);
+    if (!Crypto::init()) {
+        return 1;
+    }
+    TestBrowserBroker test;
+    return QTest::qExec(&test, argc, argv);
+}
+#include "TestBrowserBroker.moc"

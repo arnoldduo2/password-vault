@@ -103,6 +103,11 @@ CatalogStore* VaultSession::store() const
     return store && store->isOpen() ? store : nullptr;
 }
 
+const CatalogStore* VaultSession::catalog() const
+{
+    return m_enabled && windowOpen() ? m_window : store();
+}
+
 bool VaultSession::windowOpen() const
 {
     return m_window && m_window->isOpen();
@@ -162,5 +167,6 @@ void VaultSession::changed()
         m_wasUnlocked = unlocked;
         emit stateChanged(unlocked);
     }
+    emit epochChanged();
 }
 } // namespace ProjectVault

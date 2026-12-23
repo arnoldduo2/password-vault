@@ -278,6 +278,10 @@ if(WIN32)
     add_unit_test(NAME testprojectvaultsession
             SOURCES projectvault/TestVaultSession.cpp
             LIBS vaultwerk_ui Qt6::Test)
+    add_unit_test(NAME testprojectvaultbroker
+            SOURCES projectvault/TestBrowserBroker.cpp
+            LIBS vaultwerk_ui Qt6::Test)
+    set_property(TEST testprojectvaultbroker APPEND PROPERTY ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     add_unit_test(NAME testprojectvaultupdate
             SOURCES projectvault/TestUpdate.cpp ../src/projectvault/UpdateSigning.cpp
             LIBS vaultwerk_ui Qt6::Test)

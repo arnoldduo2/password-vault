@@ -129,6 +129,8 @@ private slots:
     void limitsWhatItWrites();
     void disconnectsAnUntrustedProgram();
     void repliesOnlyToTheClient();
+    void readsOnWhileARequestIsAnswered();
+    void leavesATakenPipeAlone();
     void disconnectsAClientThatSendsGarbage();
     void helperAnswersWithoutVaultwerk();
     void helperRefusesAnotherServer();
@@ -257,6 +259,58 @@ void TestBridge::repliesOnlyToTheClient()
     server.reply(first, answer);
     server.close();
     QTRY_COMPARE(two.state(), QLocalSocket::UnconnectedState);
+}
+
+// A request can show a dialog, and what the same browser sends meanwhile must still arrive.
+void TestBridge::readsOnWhileARequestIsAnswered()
+{
+    BridgeServer server([](quint32) { return true; });
+    const auto name = testPipe();
+    QVERIFY(server.listen(name));
+    QLocalSocket client;
+    QSignalSpy left(&server, &BridgeServer::left);
+    int during = 0;
+    int received = 0;
+    bool leftDuring = false;
+    connect(&server, &BridgeServer::received, this, [&](quint64, const QJsonObject&) {
+        if (++received == 2) {
+            client.write(frame(request(3, QStringLiteral("find"))));
+            during = QTest::qWaitFor([&received] { return received == 3; }, 2000) ? received : 0;
+            client.disconnectFromServer();
+            leftDuring = QTest::qWaitFor([&left] { return left.count() == 1; }, 2000);
+        }
+    });
+    client.connectToServer(name);
+    client.write(frame(request(1, QStringLiteral("status"))));
+    QTRY_COMPARE(received, 1);
+    client.write(frame(request(2, QStringLiteral("fill"))));
+    QTRY_VERIFY(received >= 2);
+    QTRY_COMPARE(during, 3);
+    QVERIFY(leftDuring);
+}
+
+// Two Vaultwerk processes with different data directories use the same name: the first one keeps it.
+void TestBridge::leavesATakenPipeAlone()
+{
+    const auto name = testPipe();
+    BridgeServer first([](quint32) { return true; });
+    BridgeServer second([](quint32) { return true; });
+    QSignalSpy received(&first, &BridgeServer::received);
+    QSignalSpy misled(&second, &BridgeServer::received);
+    QVERIFY(first.listen(name));
+    QVERIFY(!second.listen(name));
+    for (int i = 0; i < 3; ++i) {
+        QLocalSocket client;
+        client.connectToServer(name);
+        client.write(frame(request(i, QStringLiteral("status"))));
+        QTRY_COMPARE(received.count(), i + 1);
+    }
+    second.close();
+    QVERIFY(!second.listen(name));
+    QCOMPARE(misled.count(), 0);
+    // Once it is free, the other one can have it.
+    first.close();
+    QVERIFY(second.listen(name));
 }
 
 void TestBridge::disconnectsAClientThatSendsGarbage()

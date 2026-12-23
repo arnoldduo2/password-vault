@@ -28,13 +28,4 @@ element("unlock").addEventListener("click", async () => {
   }
 });
 
-// Temporary, see worker.js.
-element("arm").addEventListener("click", async () => {
-  await chrome.storage.session.set({ openPopupTrial: "armed" });
-  window.close();
-});
-const { openPopupTrial } = await chrome.storage.session.get("openPopupTrial");
-element("trial").textContent = openPopupTrial ?? "not run";
-await chrome.action.setBadgeText({ text: "" });
-
 await refresh();

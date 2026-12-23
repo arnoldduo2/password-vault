@@ -32,12 +32,34 @@ BridgeServer::~BridgeServer()
 
 bool BridgeServer::listen(const QString& name)
 {
-    return !name.isEmpty() && m_server.listen(name);
+    if (name.isEmpty() || m_nameTaken) {
+        return false;
+    }
+    // Windows lets a second server listen on the same name and shares the clients out, so the name is claimed first.
+    const auto claim = QStringLiteral("Global\\") + name;
+    m_nameTaken = CreateMutexW(nullptr, FALSE, reinterpret_cast<const wchar_t*>(claim.utf16()));
+    if (!m_nameTaken) {
+        return false;
+    }
+    if (GetLastError() == ERROR_ALREADY_EXISTS || !m_server.listen(name)) {
+        releaseName();
+        return false;
+    }
+    return true;
+}
+
+void BridgeServer::releaseName()
+{
+    if (m_nameTaken) {
+        CloseHandle(m_nameTaken);
+        m_nameTaken = nullptr;
+    }
 }
 
 void BridgeServer::close()
 {
     m_server.close();
+    releaseName();
     const auto ids = m_clients.keys();
     for (const auto id : ids) {
         drop(id);
@@ -56,7 +78,8 @@ void BridgeServer::accept()
         const auto id = ++m_lastId;
         socket->setParent(this);
         m_clients.insert(id, {socket, {}});
-        connect(socket, &QLocalSocket::readyRead, this, [this, id] { read(id); });
+        // Queued: a receiver can show a dialog, and the socket reports nothing new until this signal has returned.
+        connect(socket, &QLocalSocket::readyRead, this, [this, id] { read(id); }, Qt::QueuedConnection);
         connect(socket, &QLocalSocket::disconnected, this, [this, id] { drop(id); });
         // What arrived before the signals were connected; later, so that a receiver never runs inside accept().
         QMetaObject::invokeMethod(this, [this, id] { read(id); }, Qt::QueuedConnection);
@@ -108,6 +131,8 @@ void BridgeServer::reply(quint64 client, const QJsonObject& message)
     }
     socket->write(bytes);
     socket->flush();
+    // It can hold a password.
+    bytes.fill(0);
 }
 
 void BridgeServer::broadcast(const QJsonObject& message)

@@ -27,6 +27,7 @@ public:
     explicit BridgeServer(std::function<bool(quint32 pid)> trusted, QObject* parent = nullptr);
     ~BridgeServer() override;
 
+    // False also when another server has the name, which keeps it.
     bool listen(const QString& name);
     void close();
     // Does nothing when the client is gone.
@@ -46,9 +47,12 @@ private:
     void accept();
     void read(quint64 id);
     void drop(quint64 id);
+    void releaseName();
 
     std::function<bool(quint32)> m_trusted;
     QLocalServer m_server;
+    // A Windows handle, held while the name is this server's.
+    void* m_nameTaken = nullptr;
     QHash<quint64, Client> m_clients;
     quint64 m_lastId = 0;
 };

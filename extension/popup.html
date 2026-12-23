@@ -10,7 +10,6 @@
       h1 { margin: 0 0 8px; font-size: 16px; }
       p { margin: 0 0 12px; overflow-wrap: anywhere; }
       button { width: 100%; margin-bottom: 8px; padding: 8px; font: inherit; }
-      section { border-top: 1px solid GrayText; padding-top: 12px; }
     </style>
   </head>
   <body>
@@ -18,11 +17,6 @@
     <p id="status" role="status">Checking the connection.</p>
     <button id="launch" type="button" hidden>Start Vaultwerk</button>
     <button id="unlock" type="button" hidden>Unlock Vaultwerk</button>
-    <!-- Temporary, see worker.js. -->
-    <section>
-      <p>Trial: <span id="trial">not run</span></p>
-      <button id="arm" type="button">Open this after the next page load</button>
-    </section>
     <script type="module" src="popup.js"></script>
   </body>
 </html>
