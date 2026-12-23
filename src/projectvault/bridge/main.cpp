@@ -15,6 +15,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+// After windows.h, which it needs.
+#include <aclapi.h>
 
 #include <string>
 #include <thread>
@@ -25,6 +27,33 @@ using namespace ProjectVault;
 namespace
 {
 const auto Vaultwerk = QStringLiteral("vaultwerk.exe");
+
+// Passwords pass through this process. The same as Bootstrap::createWindowsDACL() does for the application, which brings
+// parts of the vault along: other programs of this user may only wait for it, see what it is and end it.
+bool protectProcess()
+{
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        return false;
+    }
+    alignas(TOKEN_USER) BYTE user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    DWORD size = sizeof(user);
+    const bool known = GetTokenInformation(token, TokenUser, user, size, &size);
+    CloseHandle(token);
+    BYTE owner[SECURITY_MAX_SID_SIZE];
+    size = sizeof(owner);
+    alignas(ACL) BYTE list[sizeof(ACL) + 2 * (sizeof(ACCESS_ALLOWED_ACE) + SECURITY_MAX_SID_SIZE)];
+    auto* acl = reinterpret_cast<ACL*>(list);
+    return known && CreateWellKnownSid(WinCreatorOwnerRightsSid, nullptr, owner, &size)
+           && InitializeAcl(acl, sizeof(list), ACL_REVISION)
+           && AddAccessAllowedAce(acl, ACL_REVISION, SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                                  reinterpret_cast<TOKEN_USER*>(user)->User.Sid)
+           // The owner of a process could otherwise change this list.
+           && AddAccessAllowedAce(acl, ACL_REVISION, READ_CONTROL, owner)
+           && SetSecurityInfo(GetCurrentProcess(), SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, acl,
+                              nullptr)
+                  == ERROR_SUCCESS;
+}
 
 // Ends at once. A normal exit can wait for the other thread, which is blocked reading standard input.
 [[noreturn]] void leave()
@@ -173,6 +202,15 @@ private:
 
 int main(int argc, char* argv[])
 {
+    // Before anything else, as in the application. A debug build stays open to the debugger there too.
+#ifdef QT_NO_DEBUG
+    if (!protectProcess()) {
+        qWarning("The process could not be protected.");
+    }
+#endif
+    // No DLL is loaded from the folder the browser started this in.
+    SetDllDirectoryW(L"");
+    SetSearchPathMode(BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE);
     QCoreApplication app(argc, argv);
     Relay relay;
     std::thread([&relay, &app] {

@@ -20,6 +20,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <iterator>
 #include <string>
 
 namespace ProjectVault
@@ -117,9 +118,47 @@ bool registerBrowser(Browser browser, const QString& bridgePath, QString& error,
 void unregisterBrowser(Browser browser, const QString& root)
 {
     RegDeleteTreeW(HKEY_CURRENT_USER, registryKey(browser, root).c_str());
-    if (std::none_of(std::begin(AllBrowsers), std::end(AllBrowsers),
-                     [&root](Browser other) { return isRegistered(other, root); })) {
+    if (registeredBrowsers(root).isEmpty()) {
         QFile::remove(manifestPath());
     }
+}
+
+QVector<Browser> registeredBrowsers(const QString& root)
+{
+    QVector<Browser> found;
+    std::copy_if(std::begin(AllBrowsers), std::end(AllBrowsers), std::back_inserter(found),
+                 [&root](Browser browser) { return isRegistered(browser, root); });
+    return found;
+}
+
+bool changeRegistration(const QVector<Browser>& browsers,
+                        const QString& bridgePath,
+                        const std::function<bool(QString&)>& save,
+                        QString& error,
+                        const QString& root)
+{
+    const auto content = [] {
+        QFile file(manifestPath());
+        return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+    };
+    const auto before = registeredBrowsers(root);
+    const auto manifest = content();
+    const bool done = std::all_of(browsers.cbegin(), browsers.cend(),
+                                  [&](Browser browser) { return registerBrowser(browser, bridgePath, error, root); })
+                      && save(error);
+    // The ones to go: those no longer chosen, or after a failure the new ones.
+    const auto& stay = done ? browsers : before;
+    for (const auto browser : AllBrowsers) {
+        if (!stay.contains(browser)) {
+            unregisterBrowser(browser, root);
+        }
+    }
+    if (!done && !before.isEmpty() && !manifest.isEmpty() && content() != manifest) {
+        QSaveFile file(manifestPath());
+        if (file.open(QIODevice::WriteOnly) && file.write(manifest) == manifest.size()) {
+            file.commit();
+        }
+    }
+    return done;
 }
 } // namespace ProjectVault

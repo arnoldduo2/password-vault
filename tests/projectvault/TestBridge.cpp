@@ -25,6 +25,13 @@
 #include <QUuid>
 #include <QtEndian>
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+// After windows.h, which it needs.
+#include <sddl.h>
+
 using namespace ProjectVault;
 
 namespace
@@ -447,6 +454,21 @@ void TestBridge::helperAnswersWithoutVaultwerk()
     QVERIFY(helper.process().waitForStarted());
     QCOMPARE(helper.error(7, QStringLiteral("status")), QStringLiteral("notRunning"));
     QCOMPARE(helper.error(8, QStringLiteral("fill")), QStringLiteral("notRunning"));
+#ifdef QT_NO_DEBUG
+    // Passwords pass through it, so other programs of this user can't read its memory. Vaultwerk still sees what it is.
+    const auto pid = static_cast<DWORD>(helper.process().processId());
+    const auto opens = [pid](DWORD access) {
+        const HANDLE process = OpenProcess(access, FALSE, pid);
+        if (process) {
+            CloseHandle(process);
+        }
+        return process != nullptr;
+    };
+    QVERIFY(opens(PROCESS_QUERY_LIMITED_INFORMATION));
+    QVERIFY(!opens(PROCESS_VM_READ));
+    QVERIFY(!opens(PROCESS_DUP_HANDLE));
+    QVERIFY(!opens(WRITE_DAC));
+#endif
     helper.process().closeWriteChannel();
     QTRY_COMPARE_WITH_TIMEOUT(helper.process().state(), QProcess::NotRunning, 1000);
 
@@ -581,8 +603,59 @@ void TestBridge::repairsTheRegistration()
     repairRegistration(here, root);
     QCOMPARE(content(), hostManifest(here));
 
-    unregisterBrowser(Browser::Chrome, root);
-    QVERIFY(!isRegistered(Browser::Chrome, root));
+    // Another choice: the chosen browsers only, and on a failure exactly what was there.
+    const auto registered = [&root] {
+        QStringList names;
+        for (const auto browser : registeredBrowsers(root)) {
+            names.append(browserName(browser));
+        }
+        return names.join(QLatin1Char(' '));
+    };
+    const auto works = [](QString&) { return true; };
+    QVERIFY(changeRegistration({Browser::Chrome, Browser::Edge}, old, works, error, root));
+    QCOMPARE(registered(), QStringLiteral("Chrome Edge"));
+    const auto fails = [](QString& why) {
+        why = QStringLiteral("dummy reason");
+        return false;
+    };
+    QVERIFY(!changeRegistration({Browser::Edge, Browser::Brave}, here, fails, error, root));
+    QCOMPARE(error, QStringLiteral("dummy reason"));
+    QCOMPARE(registered(), QStringLiteral("Chrome Edge"));
+    QCOMPARE(content(), hostManifest(old));
+    // Windows refuses the second one: its key can only be read.
+    const auto brave = (root + QStringLiteral("\\BraveSoftware")).toStdWString();
+    QCOMPARE(RegDeleteTreeW(HKEY_CURRENT_USER, brave.c_str()), ERROR_SUCCESS);
+    const auto allow = [&brave](const wchar_t* access) {
+        HKEY key = nullptr;
+        PSECURITY_DESCRIPTOR descriptor = nullptr;
+        const bool done =
+            RegCreateKeyExW(HKEY_CURRENT_USER, brave.c_str(), 0, nullptr, 0, WRITE_DAC, nullptr, &key, nullptr)
+                == ERROR_SUCCESS
+            && ConvertStringSecurityDescriptorToSecurityDescriptorW(access, SDDL_REVISION_1, &descriptor, nullptr)
+            && RegSetKeySecurity(key, DACL_SECURITY_INFORMATION, descriptor) == ERROR_SUCCESS;
+        LocalFree(descriptor);
+        RegCloseKey(key);
+        return done;
+    };
+    QVERIFY(allow(L"D:P(A;;KRWD;;;WD)"));
+    bool saved = false;
+    const auto notes = [&saved](QString&) { return saved = true; };
+    QVERIFY(!changeRegistration({Browser::Edge, Browser::Brave}, here, notes, error, root));
+    QVERIFY(!saved && error.contains(QStringLiteral("could not be registered")));
+    QCOMPARE(registered(), QStringLiteral("Chrome Edge"));
+    QCOMPARE(content(), hostManifest(old));
+    QVERIFY(changeRegistration({Browser::Edge}, here, notes, error, root));
+    QVERIFY(saved);
+    QCOMPARE(registered(), QStringLiteral("Edge"));
+    QCOMPARE(content(), hostManifest(here));
+
+    unregisterBrowser(Browser::Edge, root);
+    QVERIFY(!isRegistered(Browser::Edge, root));
+    // Nothing registered before, and nothing after a failure.
+    QVERIFY(!changeRegistration({Browser::Chrome}, here, fails, error, root));
+    QCOMPARE(registered(), QString());
+    QVERIFY(!QFile::exists(manifest));
+    QVERIFY(allow(L"D:P(A;;KA;;;WD)"));
     QSettings(QStringLiteral("HKEY_CURRENT_USER\\Software"), QSettings::NativeFormat).remove(root.section(QLatin1Char('\\'), 1));
 }
 
