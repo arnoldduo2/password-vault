@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-const { test, expect, openList } = require("./helpers.js");
+const { test, expect, inContentScript, openList } = require("./helpers.js");
 
 const SITE = "https://www.example.test";
 const HOST = "www.example.test";
@@ -554,11 +554,242 @@ for (const [what, run, title] of [
   });
 }
 
-test("a sign-up that is refused is not offered: its form comes again", async ({ browserApp }) => {
+// --- A sign-up or change whose form comes again: nobody can tell whether it worked ---
+
+const UNSURE = "Save it only if the website accepted it.";
+
+for (const [what, run, title] of [
+  ["a changed password whose form is loaded again", (page) => changePassword(page, `${SITE}/change.html?to=/change.html`), UPDATE_TITLE],
+  ["a changed password whose form is emptied", (page) => changePassword(page, `${SITE}/change.html?stay`), UPDATE_TITLE],
+  ["a sign-up whose form is loaded again", (page) => signUp(page, `${SITE}/signup.html?to=/signup.html`), SAVE_TITLE],
+]) {
+  test(`${what} waits quietly`, async ({ browserApp }) => {
+    const page = await start(browserApp, { records: title === UPDATE_TITLE ? [WORK] : [] });
+    await run(page);
+    const popup = await quietPrompt(browserApp);
+    await expect(popup.getByRole("heading")).toHaveText(title);
+    await expect(popup.locator("#note")).toHaveText(UNSURE);
+    await popup.locator("#main").click();
+    await expect.poll(() => saves(browserApp)).toEqual([{ username: "arnold@mail.test", password: TYPED }]);
+  });
+}
+
+test("a choice of logins doesn't open the popup for an unsure password", async ({ browserApp }) => {
+  const page = await start(browserApp, { records: [WORK, { ...WORK, name: "Second" }] });
+  await changePassword(page, `${SITE}/change.html?to=/change.html`);
+  const popup = await quietPrompt(browserApp);
+  await expect(popup.locator("#choices")).toContainText("Second");
+  await expect(popup.locator("#note")).toHaveText(UNSURE);
+});
+
+for (const query of ["to=/change.html", "stay"]) {
+  test(`a refused change that is corrected is offered once (${query})`, async ({ browserApp }) => {
+    const page = await start(browserApp, { records: [WORK] });
+    await page.goto(`${SITE}/change.html?${query}`);
+    const send = async (password) => {
+      await page.locator("#old").fill(WORK.password);
+      await page.locator("#pass").fill(password);
+      await page.locator("#again").fill(password);
+      await page.getByRole("button", { name: "Change password" }).click();
+    };
+    await send("made-up-weak-0");
+    await expect.poll(() => badge(browserApp), { timeout: 15_000 }).toBe("1");
+    await send(TYPED);
+    await expect.poll(() => browserApp.sent("check"), { timeout: 15_000 }).toHaveLength(2);
+    await expect.poll(() => badge(browserApp)).toBe("1");
+    const popup = await browserApp.openPopup();
+    await button(popup, "Update password").click();
+    await expect.poll(() => saves(browserApp)).toEqual([{ username: "arnold@mail.test", password: TYPED }]);
+    await button(popup, "Close").click();
+    await expect(popup.locator("#connection")).toBeVisible();
+  });
+}
+
+test("a sign-up that a site has not answered after 60 seconds waits quietly", async ({ browserApp }) => {
   const page = await start(browserApp);
-  await signUp(page, `${SITE}/signup.html?to=/signup.html`);
+  await signUp(page, `${SITE}/signup.html?stay`);
+  await page.waitForTimeout(1000);
+  await inContentScript(browserApp, page, `{
+    const now = performance.now.bind(performance);
+    performance.now = () => now() + 60_000;
+  }`);
+  const popup = await quietPrompt(browserApp);
+  await expect(popup.locator("#note")).toHaveText(UNSURE);
+});
+
+// --- A tab in the background, where the browser slows the page's timers down ---
+
+for (const [address, isQuiet] of [["app.html?then=login", false], ["signup.html?stay", true]]) {
+  test(`a sign-up is not lost when the page is too slow to report it (${address})`, async ({ browserApp }) => {
+    const page = await start(browserApp, { clock: true });
+    await page.goto(`${SITE}/${address}`);
+    await inContentScript(browserApp, page, "globalThis.setInterval = () => 0");
+    await page.locator("#user").fill("arnold@mail.test");
+    await page.locator("#pass").fill(TYPED);
+    await page.locator("#again").fill(TYPED);
+    await page.getByRole("button", { name: "Create account" }).click();
+    await page.waitForTimeout(1000);
+    await browserApp.fake(() => fake.advance(66_000));
+    const popup = await (isQuiet ? quietPrompt : prompt)(browserApp);
+    await expect(button(popup, "Save")).toBeVisible();
+  });
+}
+
+test("a page that can't be asked at first is asked once more", async ({ browserApp }) => {
+  const page = await start(browserApp);
+  await browserApp.fake(() => {
+    const send = chrome.tabs.sendMessage.bind(chrome.tabs);
+    globalThis.asked = 0;
+    chrome.tabs.sendMessage = (tab, message, ...rest) =>
+      message.type === "asksPassword" && ++globalThis.asked === 1
+        ? Promise.reject(new Error("Could not establish connection."))
+        : send(tab, message, ...rest);
+  });
+  await signIn(page, `${SITE}/login.html?to=/login.html`);
   await expectNothing(browserApp, page);
+  await expect.poll(() => browserApp.fake(() => globalThis.asked)).toBe(2);
+  await page.waitForTimeout(500);
   expect(await browserApp.sent("check")).toHaveLength(0);
+});
+
+// --- A login form the user closes ---
+
+for (const [what, leave] of [
+  ["closes the dialog", (page) => page.locator("#close").click()],
+  ["presses Escape", (page) => page.keyboard.press("Escape")],
+  ["opens the page for a forgotten password", (page) => page.locator("#forgot").click()],
+]) {
+  test(`a refused login is not offered when the user ${what}`, async ({ browserApp }) => {
+    const page = await start(browserApp);
+    await page.goto(`${SITE}/app.html?then=fail`);
+    await page.locator("#user").fill("arnold@mail.test");
+    await page.locator("#pass").fill(TYPED);
+    await page.locator("#go").click();
+    await page.waitForTimeout(2000);
+    await leave(page);
+    await expect(page.locator("#pass")).toHaveCount(0);
+    await expectNothing(browserApp, page);
+    expect(await browserApp.sent("check")).toHaveLength(0);
+  });
+}
+
+for (const [then, where, click] of [
+  ["slow", "beside the form", (page) => page.mouse.click(600, 400)],
+  ["slow", "in a field", (page) => page.locator("#user").click()],
+  ["slowlock", "on a button while the form is locked", (page) => page.locator("#show").click()],
+]) {
+  test(`a login that works is offered, also after a click ${where}`, async ({ browserApp }) => {
+    const page = await start(browserApp);
+    await page.goto(`${SITE}/app.html?then=${then}`);
+    await page.locator("#user").fill("arnold@mail.test");
+    await page.locator("#pass").fill(TYPED);
+    await page.locator("#go").click();
+    await page.waitForTimeout(4500);
+    await click(page);
+    await expect(page.locator("#view")).toHaveText("Signed in.");
+    await prompt(browserApp);
+  });
+}
+
+test("a double click on the button is not taken for closing the form", async ({ browserApp }) => {
+  const page = await start(browserApp);
+  await page.goto(`${SITE}/app.html?then=gone`);
+  await page.locator("#user").fill("arnold@mail.test");
+  await page.locator("#pass").fill(TYPED);
+  await page.locator("#go").dblclick();
+  await prompt(browserApp);
+});
+
+// --- Limits ---
+
+// A page that sends made-up logins with each click on its button.
+async function flood(page, count) {
+  await page.goto(`${SITE}/plain.html`);
+  await page.evaluate((each) => {
+    let sent = 0;
+    document.body.innerHTML = `<button id="flood" type="button">Play</button>`;
+    document.getElementById("flood").onclick = () => {
+      for (let i = 0; i < each; ++i) {
+        const form = document.createElement("form");
+        // Every other one is a sign-up, which a login after it does not make look refused.
+        const password = `<input type="password" value="made-up-${++sent}">`;
+        form.innerHTML = `<input name="username" value="user-${sent}">${password}${sent % 2 ? password : ""}`;
+        form.onsubmit = (event) => event.preventDefault();
+        document.body.append(form);
+        form.requestSubmit();
+        form.remove();
+      }
+    };
+  }, count);
+}
+
+test("one click counts for one submission", async ({ browserApp }) => {
+  const page = await start(browserApp);
+  await flood(page, 5);
+  await page.locator("#flood").click();
+  await expect.poll(() => browserApp.sent("check"), { timeout: 15_000 }).toHaveLength(1);
+  await page.waitForTimeout(4000);
+  expect(await browserApp.sent("check")).toHaveLength(1);
+});
+
+test("one site has 3 offers at most, and one message for all others", async ({ browserApp }) => {
+  const page = await start(browserApp);
+  await browserApp.fake(() => {
+    chrome.action.openPopup = () => Promise.reject(new Error("Could not find an active browser window."));
+  });
+  await flood(page, 1);
+  for (let i = 0; i < 9; ++i) {
+    await page.locator("#flood").click();
+  }
+  await expect.poll(() => badge(browserApp), { timeout: 15_000 }).toBe("4");
+  await page.waitForTimeout(4000);
+  expect(await badge(browserApp)).toBe("4");
+  expect(await browserApp.sent("check")).toHaveLength(3);
+});
+
+test("a message goes away by itself and does not keep the worker awake", async ({ browserApp }) => {
+  const page = await start(browserApp, { clock: true });
+  await browserApp.fake(() => {
+    chrome.action.openPopup = () => Promise.reject(new Error("Could not find an active browser window."));
+    const info = chrome.runtime.getPlatformInfo.bind(chrome.runtime);
+    globalThis.calls = 0;
+    chrome.runtime.getPlatformInfo = () => {
+      ++globalThis.calls;
+      return info();
+    };
+  });
+  await signIn(page);
+  await expect(page.getByRole("heading")).toHaveText("Welcome");
+  await page.waitForTimeout(500);
+  await browserApp.fake(() => fake.advance(3000));
+  await expect.poll(() => browserApp.sent("check")).toHaveLength(1);
+  // Past the 5 minutes of the user name too.
+  await browserApp.fake(() => fake.advance(301_000));
+  expect(await badge(browserApp)).toBe("1");
+  expect(await browserApp.fake(() => globalThis.calls)).toBeGreaterThan(0);
+  await browserApp.fake(() => {
+    globalThis.calls = 0;
+    return fake.advance(120_000);
+  });
+  expect(await browserApp.fake(() => globalThis.calls)).toBe(0);
+  expect(await badge(browserApp)).toBe("1");
+  await browserApp.fake(() => fake.advance(181_000));
+  expect(await badge(browserApp)).toBe("");
+});
+
+test("after an unlock the waiting passwords are asked about one after the other", async ({ browserApp }) => {
+  const page = await start(browserApp, { state: "locked", checkMs: 300 });
+  await signIn(page);
+  await expect.poll(() => badge(browserApp), { timeout: 15_000 }).toBe("1");
+  await signIn(page, undefined, "duo@mail.test", "made-up-second-8");
+  await expect.poll(() => badge(browserApp), { timeout: 15_000 }).toBe("2");
+  const popup = await browserApp.openPopup();
+  await browserApp.fake(() => fake.emit("unlocked"));
+  await expect(button(popup, "Save")).toBeEnabled();
+  await button(popup, "Not now").click();
+  await expect(popup.getByLabel("Username")).toHaveValue("duo@mail.test");
+  await expect(button(popup, "Save")).toBeEnabled();
+  await expect(popup.locator("#note")).toHaveText("");
 });
 
 // --- Sites that take their time without loading a page ---

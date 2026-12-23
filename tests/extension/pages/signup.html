@@ -2,7 +2,8 @@
 <html lang="en">
   <head><meta charset="utf-8"><title>Create an account</title></head>
   <body>
-    <!-- ?to=<page> is what the server answers with, ?max=<number> the longest password it takes. -->
+    <!-- ?to=<page> is what the server answers with, ?max=<number> the longest password it takes. ?unnamed has no user
+         name, ?login has a login form too, ?stay loads no page and changes nothing. -->
     <form id="register" method="post" action="/post?to=/welcome.html">
       <p><label>Email <input id="user" name="email" type="email"></label></p>
       <p><label>Password <input id="pass" name="password" type="password"></label></p>
@@ -14,6 +15,19 @@
       document.getElementById("register").action = `/post?to=${wanted.get("to") ?? "/welcome.html"}`;
       if (wanted.has("max")) {
         document.getElementById("pass").maxLength = Number(wanted.get("max"));
+      }
+      if (wanted.has("unnamed")) {
+        document.getElementById("user").remove();
+      }
+      if (wanted.has("stay")) {
+        document.getElementById("register").addEventListener("submit", (event) => event.preventDefault());
+      }
+      if (wanted.has("login")) {
+        document.body.insertAdjacentHTML("beforeend", `
+          <form method="post" action="/post?to=/welcome.html">
+            <input id="known" name="username"><input id="secret" type="password" autocomplete="current-password">
+            <button>Sign in</button>
+          </form>`);
       }
     </script>
   </body>

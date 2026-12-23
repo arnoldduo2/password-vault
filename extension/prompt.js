@@ -17,7 +17,8 @@ const NOTES = {
   unlocking: () => "Unlock Vaultwerk. The password is saved after that.",
 };
 const FINAL_BUTTONS = { later: "Close" };
-const SAVE_TITLE = "Save this password to Vaultwerk?";
+const UNSURE = "Save it only if the website accepted it.";
+const SAVE_TITLE ="Save this password to Vaultwerk?";
 const updateTitle = ({ username, host }) => `Update password for ${username || host}?`;
 
 // By phase: the title, a note, whether the user name can be changed, and the buttons with what they ask for.
@@ -97,7 +98,8 @@ export function showPrompt(next, callback) {
   const { title, note = "", named, main, second, silent, final } = PHASES[view.phase](view);
   element("title").textContent = title;
   element("site").textContent = view.host;
-  element("note").textContent = view.note ? (NOTES[view.note]?.(view) ?? errorText(view.note)) : note;
+  const said = view.note ? (NOTES[view.note]?.(view) ?? errorText(view.note)) : note;
+  element("note").textContent = view.unsure && !silent && !final ? `${said} ${UNSURE}`.trim() : said;
   // The same prompt with another note keeps what the user has typed or picked.
   const what = JSON.stringify([view.id, view.phase, view.accounts]);
   if (what === shown) {

@@ -318,6 +318,45 @@ test("a made password stays when a form without a user name is sent on the same 
   await expect.poll(() => badge(browserApp), { timeout: 15_000 }).toBe("2");
 });
 
+test("a made password without a user name stays when another form without one is sent", async ({ browserApp }) => {
+  await browserApp.start();
+  const page = await browserApp.page(`${SITE}/signup.html?unnamed`);
+  const list = await openList(page);
+  await list.getByRole("button", { name: "Use a strong password" }).click();
+  await expect(page.locator("#again")).toHaveValue(/made-up/);
+  await page.goto(`${SITE}/change.html?unnamed`);
+  await page.locator("#old").fill("made-up-old-1");
+  await page.locator("#pass").fill("made-up-other-2");
+  await page.locator("#again").fill("made-up-other-2");
+  await page.getByRole("button", { name: "Change password" }).click();
+  await expect.poll(() => browserApp.sent("check"), { timeout: 15_000 }).toHaveLength(1);
+  await expect.poll(() => badge(browserApp)).toBe("2");
+});
+
+test("a made password stays when somebody else signs in on the same page", async ({ browserApp }) => {
+  await browserApp.start();
+  const page = await browserApp.page("about:blank");
+  await useStrongPassword(page, `${SITE}/signup.html?login`);
+  await page.locator("#known").fill("duo@mail.test");
+  await page.locator("#secret").fill("made-up-other-2");
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect.poll(() => browserApp.sent("check"), { timeout: 15_000 }).toHaveLength(1);
+  await expect.poll(() => badge(browserApp)).toBe("2");
+});
+
+test("a made password gets the user name of the step before", async ({ browserApp }) => {
+  await browserApp.start();
+  const page = await browserApp.page(`${SITE}/username.html`);
+  await page.locator("input").first().fill("arnold@mail.test");
+  await page.locator("input").first().press("Enter");
+  await page.waitForTimeout(500);
+  await page.goto(`${SITE}/signup.html?unnamed`);
+  const list = await openList(page);
+  await list.getByRole("button", { name: "Use a strong password" }).click();
+  await expect(page.locator("#again")).toHaveValue(/made-up/);
+  await expect((await browserApp.openPopup()).getByLabel("Username")).toHaveValue("arnold@mail.test");
+});
+
 test("a made password is offered when its page has gone without a submission", async ({ browserApp }) => {
   await browserApp.start({ clock: true });
   const page = await browserApp.page("about:blank");

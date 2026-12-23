@@ -29,6 +29,8 @@ const fake = {
   silent: [],
   handleMs: 2 * 60 * 1000,
   codeMs: 60 * 1000,
+  // How long a `check` takes. Anything else that needs the vault is `busy` meanwhile.
+  checkMs: 0,
   ...globalThis.fakeSetup,
 
   requests: [],
@@ -291,6 +293,11 @@ async function outcomeOf(port, request) {
     return code(port, request);
   }
   if (type === "check") {
+    if (fake.checkMs > 0) {
+      fake.active = { client: port, settle() {} };
+      await new Promise((resolve) => setTimeout(resolve, fake.checkMs));
+      fake.active = null;
+    }
     return check(port, request);
   }
   if (fake.windowBusy) {

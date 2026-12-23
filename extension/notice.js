@@ -11,6 +11,7 @@
   const LOOK_MS = 500;
   // A site can take a form away while it works, and show it again when the login was refused.
   const GONE_MS = 3000;
+  const DISMISS_MS = 1000;
   const WATCH_MS = 60 * 1000;
   // A click on a button and the submission that follows it are one.
   const SAME_MS = 1000;
@@ -20,7 +21,8 @@
   const OTHER_BUTTON = /show|hide|reveal|forg[oe]t|reset|cancel|back|clear|close|resend|generate/i;
 
   // The submitted login that is not decided yet:
-  // { kind, username, password, field, port, timer, since, goneSince, moved, leaving }.
+  // { kind, username, password, field, port, timer, since, goneSince, emptiedSince, dismissed, moved, leaving }.
+  // `dismissed`: when the user last did something that can close the form.
   let pending = null;
 
   const typedPassword = (form) => form.newPassword ?? form.password;
@@ -83,42 +85,88 @@
     }
   }
 
-  // Whether the page asks for the same again, also with fields it has locked while it works. After a login any form with
-  // a password means that it failed. A sign-up or change often ends on the login form, so there only the same kind does.
-  function asksAgain(kind) {
+  // The forms that ask for the same again. After a login that is any form with a password. A sign-up or change often ends
+  // on the login form, so there it is only the same kind. `counts`: isThere also takes fields the site has locked while
+  // it works.
+  function formsAgain(kind, counts) {
     lookForRoots();
-    return findForms(document, isThere).some((form) => (kind === "login" ? typedPassword(form) : form.kind === kind));
+    return findForms(document, counts).filter((form) => (kind === "login" ? typedPassword(form) : form.kind === kind));
   }
 
-  function decide(gone) {
+  const asksAgain = (kind) => formsAgain(kind, isThere).length > 0;
+
+  // `outcome`: "worked", "refused", or "unclear".
+  function decide(outcome) {
     const { port, timer } = pending;
     clearInterval(timer);
     pending = null;
-    port.postMessage({ gone });
+    port.postMessage({ outcome });
   }
 
+  // The form is still there, or the user has put it away. A login has failed then. After a sign-up or change some sites
+  // show the same form again although it worked.
+  const giveUp = () => decide(pending.kind === "login" ? "refused" : "unclear");
+
   function look() {
-    const { kind, password, field, since, leaving } = pending;
+    const { kind, password, field, since, leaving, dismissed } = pending;
     const now = performance.now();
     const isLast = now - since >= WATCH_MS;
+    const again = formsAgain(kind, isThere);
     // A form can look like another kind while its button says "Please wait".
-    const isThereYet = asksAgain(kind) || (!isLast && isThere(field) && field.value === password);
-    if (isThereYet) {
+    if (again.length > 0 || (!isLast && isThere(field) && field.value === password)) {
       pending.goneSince = null;
-      if (isLast) {
-        decide(false);
+      const isEmptied = kind !== "login" && again.length > 0 && again.every((form) => typedPassword(form).value === "");
+      pending.emptiedSince = isEmptied ? (pending.emptiedSince ?? now) : null;
+      if (isLast || (isEmptied && !leaving && now - pending.emptiedSince >= GONE_MS)) {
+        giveUp();
       }
+      return;
+    }
+    if (pending.goneSince === null && now - dismissed <= DISMISS_MS + 100) {
+      giveUp();
       return;
     }
     pending.goneSince ??= now;
     // With another page on its way, that page decides: the worker sees that the port closes.
     if (isLast || (!leaving && now - pending.goneSince >= GONE_MS)) {
-      decide(true);
+      decide("worked");
+    }
+  }
+
+  // Whether a click can close the form or open another in its place. Others, such as one in a field or on the empty page
+  // while the user waits, say nothing.
+  function canDismiss(event) {
+    const path = event.composedPath();
+    const [target] = path;
+    if (!(target instanceof Element) || target.closest("label, select, textarea")) {
+      return false;
+    }
+    if (path.some((node) => isButton(node) || (node instanceof Element && node.matches("a, [role=link], [role=tab]")))) {
+      return true;
+    }
+    if (target.localName === "input") {
+      return false;
+    }
+    const dialog = pending.field.closest("dialog, [role=dialog], [role=alertdialog], [aria-modal=true]");
+    // Beside the dialog; or something that is made to look like a button.
+    return (dialog && (target === dialog || !path.includes(dialog))) || getComputedStyle(target).cursor === "pointer";
+  }
+
+  // The user does something while the form can be used, so the site is probably not working on it any more. If the form
+  // goes away right after that, the user has put it away.
+  function noteDismissal(event) {
+    const submission = pending;
+    if (!submission || !event.isTrusted || (event.type === "keydown" ? event.key !== "Escape" : !canDismiss(event))) {
+      return;
+    }
+    if (formsAgain(submission.kind, isShown).length > 0) {
+      submission.dismissed = performance.now();
+      setTimeout(() => pending === submission && look(), DISMISS_MS);
     }
   }
 
   // A page can submit a form by itself, and the browser calls that event trusted too. So the user must have clicked or
-  // pressed a key not long before.
+  // pressed a key not long before, and each time counts for one submission.
   let lastAction = -Infinity;
   function act(event) {
     if (event.isTrusted) {
@@ -147,12 +195,21 @@
     }
     const { kind } = form;
     const since = performance.now();
+    lastAction = -Infinity;
     if (pending) {
       if (pending.username === username && pending.password === password && since - pending.since < SAME_MS) {
+        pending.dismissed = -Infinity;
         return;
       }
-      // The one before this has failed, unless this is the login after a sign-up.
-      decide(!asksAgain(pending.kind));
+      if (!asksAgain(pending.kind)) {
+        // This is the login after a sign-up, for example.
+        decide("worked");
+      } else if (pending.kind === kind) {
+        // The user corrects it.
+        decide("refused");
+      } else {
+        giveUp();
+      }
     }
     let port;
     try {
@@ -169,7 +226,7 @@
     });
     pending = {
       kind, username, password, field: typedPassword(form), port, timer: setInterval(look, LOOK_MS), since,
-      goneSince: null, moved: false, leaving: false,
+      goneSince: null, emptiedSince: null, dismissed: -Infinity, moved: false, leaving: false,
     };
     port.postMessage({ kind, username, password });
   }
@@ -177,6 +234,10 @@
   // First, so that a click or key counts for its own event too.
   for (const type of ["pointerdown", "keydown", "click"]) {
     addEventListener(type, act, true);
+  }
+  // Before a click is taken for a submission: that one is not about the submission before it.
+  for (const type of ["click", "keydown"]) {
+    addEventListener(type, noteDismissal, true);
   }
   addEventListener("submit", notice, true);
   addEventListener("click", notice, true);
@@ -191,9 +252,9 @@
     if (!pending) {
       return;
     }
-    if (pending.kind === "login" && !pending.moved && asksAgain("login")) {
-      // The user gives up and leaves.
-      decide(false);
+    if (!pending.moved && asksAgain(pending.kind)) {
+      // The user leaves.
+      giveUp();
     } else {
       pending.leaving = true;
     }

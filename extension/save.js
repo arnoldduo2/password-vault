@@ -19,26 +19,32 @@ const HELD_MS = 60 * 1000;
 const MAX_USERNAME = 1024;
 const KINDS = ["login", "signup", "change"];
 const AWAKE_MS = 20 * 1000;
+const MESSAGE_MS = 5 * 60 * 1000;
 const MAX_OFFERS = 10;
+const MAX_OF_SITE = 3;
+const OUTCOMES = ["worked", "refused", "unclear"];
 
 // User names by tab and origin, from the first step of a login or from a fill: { username, timer }.
 const usernames = new Map();
 // Submitted, and not known yet whether it worked.
 const pending = new Set();
 // What the prompt is about, the first one now:
-// { id, page, username, password, phase, note, accounts, canAdd, made, wanted, asked, answered, quiet, timer }.
+// { id, page, username, password, phase, note, accounts, canAdd, made, unsure, wanted, asked, answered, quiet, timer }.
 // `phase` is "held" for a made password whose form is not sent yet, "checking", "new", "changed", "choose", "locked",
 // "notRunning", "retry", "saving", or "message" at the end.
-// `made`: by Vaultwerk. `wanted`: the user has said to save it, and only the lock is in the way. `asked`: the user knows
+// `made`: by Vaultwerk. `unsure`: the website may have refused it. `wanted`: the user has said to save it, and only the lock is in the way. `asked`: the user knows
 // of it. `answered`: and has pressed a button. `quiet`: only the badge tells of it.
 let offers = [];
 let changed = () => {};
 
 // --- Staying awake ---
 
+// Not decided yet. A message only waits to be read, so it neither takes a place nor keeps the worker awake.
+const isOpen = ({ phase }) => phase !== "message";
+
 let awake = null;
 function stayAwake() {
-  const needed = usernames.size + pending.size + offers.length > 0;
+  const needed = usernames.size + pending.size > 0 || offers.some(isOpen);
   if (needed && awake === null) {
     // The browser stops an idle worker after 30 seconds, unless it calls the browser now and then.
     awake = setInterval(() => chrome.runtime.getPlatformInfo(), AWAKE_MS);
@@ -80,9 +86,18 @@ async function asksAgain(page, kind, target) {
   const tooLong = new Promise((resolve) => {
     limit = setTimeout(() => resolve(true), ANSWER_MS);
   });
+  const answer = () => chrome.tabs.sendMessage(page.tab, { type: "asksPassword", kind }, target);
+  const answerLater = async () => {
+    if (target.documentId !== undefined) {
+      // That document will not come back.
+      return false;
+    }
+    // One page can be gone before the next has its script.
+    await new Promise((resolve) => setTimeout(resolve, SETTLE_MS));
+    return answer();
+  };
   try {
-    const answer = chrome.tabs.sendMessage(page.tab, { type: "asksPassword", kind }, target);
-    return (await Promise.race([answer, tooLong])) === true;
+    return (await Promise.race([answer().catch(answerLater), tooLong])) === true;
   } catch {
     return false;
   } finally {
@@ -90,8 +105,16 @@ async function asksAgain(page, kind, target) {
   }
 }
 
-// The page's script opens a port when a form is submitted. It says whether the form went away; or else the port closes
-// because the page did.
+// The same as an outcome. Many sites show the form for a sign-up or change again although it worked.
+async function outcomeOf(page, kind) {
+  if (!(await asksAgain(page, kind, { frameId: page.frame }))) {
+    return "worked";
+  }
+  return kind === "login" ? "refused" : "unclear";
+}
+
+// The page's script opens a port when a form is submitted. It says what became of it; or else the port closes because
+// the page did.
 export function serveSubmission(port) {
   const page = pageOf(port.sender);
   const submission = { tab: page.tab, login: null };
@@ -100,22 +123,24 @@ export function serveSubmission(port) {
   stayAwake();
   let decided = false;
 
-  const decide = async (worked) => {
+  const decide = async (find) => {
     if (decided) {
       return;
     }
     decided = true;
     clearTimeout(limit);
     const { login } = submission;
-    if (login && (await allowed) && (await worked())) {
-      offer(page, login);
+    const outcome = login && (await allowed) ? await find(login.kind) : "refused";
+    if (outcome !== "refused") {
+      offer(page, login, outcome === "unclear");
     }
     submission.login = null;
     pending.delete(submission);
     stayAwake();
   };
   const limit = setTimeout(() => {
-    decide(() => false);
+    // In a tab in the background the browser slows the timers of the page down, but it still answers.
+    decide((kind) => outcomeOf(page, kind));
     port.disconnect();
   }, SUBMISSION_MS);
 
@@ -124,18 +149,17 @@ export function serveSubmission(port) {
       const username = message.username || (usernames.get(keyOf(page))?.username ?? "");
       const kind = KINDS.includes(message.kind) ? message.kind : "login";
       submission.login = { kind, username, password: message.password };
-    } else if (typeof message?.gone === "boolean") {
-      decide(() => message.gone);
+    } else if (OUTCOMES.includes(message?.outcome)) {
+      decide(() => message.outcome);
       port.disconnect();
     }
   });
-  port.onDisconnect.addListener(() => {
-    const kind = submission.login?.kind;
-    decide(async () => {
+  port.onDisconnect.addListener(() =>
+    decide(async (kind) => {
       await new Promise((resolve) => setTimeout(resolve, SETTLE_MS));
-      return !(await asksAgain(page, kind, { frameId: page.frame }));
-    });
-  });
+      return outcomeOf(page, kind);
+    }),
+  );
 }
 
 const isSameName = (one, other) => one.trim().toLowerCase() === other.trim().toLowerCase();
@@ -145,23 +169,26 @@ function replaces(next, old) {
   if (!isLive(old) || old.phase === "saving" || keyOf(old.page) !== keyOf(next.page)) {
     return false;
   }
-  if (old.phase === "held" && old.page.document === next.page.document) {
-    // The user has changed the made password in the form, or asked for another.
+  const isEitherUnnamed = old.username === "" || next.username === "";
+  if (old.password === next.password && isEitherUnnamed) {
     return true;
   }
-  return (
-    (old.password === next.password && (old.username === "" || next.username === "")) ||
-    isSameName(old.username, next.username) ||
-    // Nobody but this worker knows a made password.
-    (next.username === "" && !old.made)
-  );
+  if (!old.made) {
+    return next.username === "" || isSameName(old.username, next.username);
+  }
+  // Nobody but this worker knows a made password, so without a name only its own form can show that it is outdated: the
+  // user has changed it there, or asked for another.
+  return isEitherUnnamed
+    ? old.phase === "held" && old.page.document === next.page.document && (next.made || next.kind === "signup")
+    : isSameName(old.username, next.username);
 }
 
 // Puts a password with the others. Null when there are too many, which the user is told.
-function add(page, { username, password }, made) {
+function add(page, { kind, username, password }, { made = false, unsure = false }) {
   const one = {
     id: crypto.randomUUID(),
     page,
+    kind,
     username,
     password,
     phase: "checking",
@@ -169,10 +196,11 @@ function add(page, { username, password }, made) {
     accounts: [],
     canAdd: false,
     made,
+    unsure,
     wanted: false,
     asked: false,
     answered: false,
-    quiet: false,
+    quiet: unsure,
     timer: null,
   };
   for (const old of offers.filter((other) => replaces(one, other))) {
@@ -183,7 +211,9 @@ function add(page, { username, password }, made) {
     }
     drop(old);
   }
-  const hasRoom = offers.length < MAX_OFFERS;
+  const others = offers.filter(isOpen);
+  const hasRoom =
+    others.length < MAX_OFFERS && others.filter((other) => keyOf(other.page) === keyOf(page)).length < MAX_OF_SITE;
   offers.push(one);
   if (!hasRoom) {
     finish(one, "notSaved", true);
@@ -200,8 +230,19 @@ function consider(one) {
   check(one);
 }
 
-function offer(page, login) {
-  const one = add(page, login, false);
+function offer(page, login, unsure) {
+  const made = offers.find(
+    (one) => isLive(one) && one.made && one.password === login.password && keyOf(one.page) === keyOf(page),
+  );
+  if (made && unsure) {
+    // It waits already.
+    made.unsure = true;
+    made.quiet = !made.answered;
+    made.username ||= login.username;
+    update();
+    return;
+  }
+  const one = add(page, login, { unsure });
   if (one) {
     consider(one);
   }
@@ -210,8 +251,9 @@ function offer(page, login) {
 // A password Vaultwerk has just made for a form in this page. It waits, on the badge only, until that form is sent.
 // Vaultwerk is not asked about it yet: it counts its answers.
 export function holdPassword(page, username, password) {
-  const name = typeof username === "string" ? username.slice(0, MAX_USERNAME) : "";
-  const one = add(page, { username: name, password }, true);
+  const said = typeof username === "string" ? username.slice(0, MAX_USERNAME) : "";
+  const name = said || (usernames.get(keyOf(page))?.username ?? "");
+  const one = add(page, { kind: "signup", username: name, password }, { made: true });
   if (one) {
     one.asked = true;
     one.phase = "held";
@@ -260,6 +302,12 @@ function finish(one, note, isNews) {
   one.asked = true;
   one.phase = "message";
   one.note = note;
+  one.timer = setTimeout(() => drop(one), MESSAGE_MS);
+  // The same is not said twice about a site.
+  const isRepeated = (other) =>
+    other !== one && !isOpen(other) && other.note === note && other.page.origin === one.page.origin;
+  offers = offers.filter((other) => !isRepeated(other));
+  stayAwake();
   update();
   if (isNews && !one.quiet) {
     open();
@@ -301,12 +349,26 @@ function giveUp(one) {
   }
 }
 
+// Vaultwerk answers one question about passwords at a time and calls itself busy meanwhile.
+let turn = Promise.resolve();
+function inTurn(task) {
+  turn = turn.then(task).catch(() => {});
+  return turn;
+}
+
 // Asks Vaultwerk what is known about the login.
-async function check(one) {
-  const { page, username, password, wanted } = one;
+function check(one) {
   one.phase = "checking";
   one.note = "";
   update();
+  return inTurn(() => checkNow(one));
+}
+
+async function checkNow(one) {
+  if (!isLive(one)) {
+    return;
+  }
+  const { page, username, password, wanted } = one;
   const reply = await ask("check", { origin: page.origin, username, password });
   if (!isLive(one)) {
     return;
@@ -317,10 +379,10 @@ async function check(one) {
       drop(one);
     } else if (result === "choose") {
       // A page of one host must not bring up by itself what is saved for another.
-      one.quiet = !one.answered && accounts.every(({ sameHost }) => !sameHost);
+      one.quiet ||= !one.answered && accounts.every(({ sameHost }) => !sameHost);
       showChoice(one, reply);
     } else if (wanted) {
-      save(one, {});
+      await saveNow(one, {});
     } else {
       // The user asked for a made password, so it is offered on a site to leave alone too.
       present(one, result === "never" ? "new" : result);
@@ -345,8 +407,22 @@ function showChoice(one, { accounts, canAdd }, note = "") {
 }
 
 // `choice`: "new", the number of one of the accounts, or nothing.
-async function save(one, { choice }) {
+function save(one, { choice }) {
   const before = one.phase;
+  one.phase = "saving";
+  one.note = "";
+  update();
+  return inTurn(() => saveNow(one, { choice, before }));
+}
+
+async function saveNow(one, { choice, before = one.phase }) {
+  if (!isLive(one)) {
+    if (offers.includes(one)) {
+      // The 5 minutes were over before its turn came.
+      finish(one, "notSaved", true);
+    }
+    return;
+  }
   const fields = { origin: one.page.origin, username: one.username, password: one.password };
   if (choice === "new") {
     fields.asNew = true;
@@ -411,9 +487,10 @@ async function open() {
   }
 }
 
-// Those the user has to be asked about, or has answered. One that still waits for its form comes last.
-const visible = () =>
-  offers.filter(({ asked }) => asked).sort((one, other) => (one.phase === "held") - (other.phase === "held"));
+// Those the user has to be asked about, or has answered. Those that may have been refused come later, and one that still
+// waits for its form comes last.
+const rank = ({ phase, unsure }) => (phase === "held" ? 2 : unsure ? 1 : 0);
+const visible = () => offers.filter(({ asked }) => asked).sort((one, other) => rank(one) - rank(other));
 
 function update() {
   const { length } = visible();
@@ -431,6 +508,7 @@ export function promptView() {
     id: one.id,
     phase: one.phase,
     note: one.note,
+    unsure: one.unsure,
     host: new URL(one.page.origin).host,
     username: one.username,
     canAdd: one.canAdd,
