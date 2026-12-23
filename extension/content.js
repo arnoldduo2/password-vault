@@ -9,6 +9,7 @@
   const MARK = 24;
   const LIST = { width: 320, height: 264 };
   const SCAN_MS = 250;
+  const ROOTS_MS = 2000;
   const POINTER_EVENTS = ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "dblclick"];
 
   // What a mark is for, by what its list is asked for.
@@ -20,7 +21,7 @@
   };
 
   let forms = [];
-  // By input: { host, wants }.
+  // By input: { host, wants, after }. `after`: the last field of a split code, which the mark is put behind.
   const marks = new Map();
   // The open list: { host, id, form, input }.
   let list = null;
@@ -115,9 +116,22 @@
     return null;
   }
 
+  // Fields for one digit are too small to have it inside. Null when the last one is covered.
+  function placeBehind(field) {
+    const box = field.getBoundingClientRect();
+    const middle = { left: box.left + box.width / 2, top: box.top + box.height / 2 };
+    const above = field.getRootNode().elementsFromPoint(middle.left, middle.top).find((element) => !isOurs(element));
+    if (above !== field) {
+      return null;
+    }
+    return box.right + 4 + MARK <= innerWidth
+      ? { left: box.right + 4, top: middle.top - MARK / 2 }
+      : { left: box.right - MARK, top: box.bottom + 4 };
+  }
+
   function placeAll() {
-    for (const [input, { host }] of marks) {
-      const spot = isShown(input) ? placeForMark(input) : null;
+    for (const [input, { host, after }] of marks) {
+      const spot = !isShown(input) ? null : after ? placeBehind(after) : placeForMark(input);
       if (spot) {
         place(host, spot.left, spot.top);
       }
@@ -155,8 +169,8 @@
   }
 
   // The fields of a form that get a mark, with what each list is asked for.
-  function markedFields({ kind, username, password, newPassword, code }) {
-    const fields = [[code, "code"]];
+  function markedFields({ kind, username, password, newPassword, codes }) {
+    const fields = [[codes[0], "code"]];
     if (kind === "login" || kind === "username") {
       fields.push([username, kind], [password, kind]);
     } else if (kind === "signup") {
@@ -165,10 +179,30 @@
     return fields.filter(([input]) => input);
   }
 
-  function scan() {
-    const roots = [];
-    forms = findForms(document, roots);
-    roots.forEach(observe);
+  // Shadow roots are looked for only after something was added, and not again within ROOTS_MS: it takes a look at every
+  // element of the page. `now`: at once, for something the user does.
+  let newElements = true;
+  let lookedAt = -Infinity;
+  let looking = null;
+  function observeRoots(now) {
+    const wait = now ? 0 : lookedAt + ROOTS_MS - performance.now();
+    if (wait > 0) {
+      looking ??= setTimeout(() => {
+        looking = null;
+        scanSoon();
+      }, wait);
+      return;
+    }
+    newElements = false;
+    lookedAt = performance.now();
+    lookForRoots().forEach(observe);
+  }
+
+  function scan(now = false) {
+    if (now || newElements) {
+      observeRoots(now);
+    }
+    forms = findForms(document);
     const wanted = new Map(forms.flatMap(markedFields));
     for (const [input, { host, wants }] of marks) {
       if (wanted.get(input) !== wants || !host.isConnected) {
@@ -183,6 +217,11 @@
         layerFor(input).append(host);
       }
     }
+    for (const { codes } of forms) {
+      if (codes.length > 0) {
+        marks.get(codes[0]).after = codes.length > 1 ? codes.at(-1) : null;
+      }
+    }
     placeAll();
   }
 
@@ -191,6 +230,11 @@
     // Our own marks and list are changes to the page as well.
     if (changes?.every(({ target, addedNodes, removedNodes }) =>
       isOurs(target) || (addedNodes.length + removedNodes.length > 0 && [...addedNodes, ...removedNodes].every(isOurs)))) {
+      return;
+    }
+    newElements ||= Boolean(changes?.some(({ addedNodes }) => [...addedNodes].some((node) => node instanceof Element)));
+    // A hidden tab is looked at when it is shown.
+    if (document.hidden) {
       return;
     }
     scanning ??= setTimeout(() => {
@@ -214,15 +258,24 @@
     }
   }
 
-  async function openList(input) {
+  // The longest password the fields for a new one take, or undefined when they don't say.
+  function maxLengthOf({ newPassword, repeated }) {
+    const limits = [newPassword, repeated].filter((field) => field?.maxLength >= 0).map(({ maxLength }) => maxLength);
+    return limits.length > 0 ? Math.min(...limits) : undefined;
+  }
+
+  async function openList(field) {
     closeList();
+    // Any field of a split code stands for the first.
+    const input = forms.find(({ codes }) => codes.includes(field))?.codes[0] ?? field;
     const wantsOf = (form) => new Map(markedFields(form)).get(input);
     const form = forms.find(wantsOf);
     if (!form) {
       return;
     }
     const turn = ++opening;
-    const reply = await send({ type: "open", wants: wantsOf(form) });
+    const wants = wantsOf(form);
+    const reply = await send({ type: "open", wants, ...(wants === "password" && { maxLength: maxLengthOf(form) }) });
     if (turn !== opening || !reply?.list || !input.isConnected) {
       return;
     }
@@ -244,11 +297,11 @@
 
   // The form as it is now: a page that draws itself again has new fields for the same form.
   function currentForm(form) {
-    const fields = [form.username, form.password, form.newPassword, form.repeated, form.code].filter(Boolean);
+    const fields = [form.username, form.password, form.newPassword, form.repeated, ...form.codes].filter(Boolean);
     if (fields.every(isShown)) {
       return form;
     }
-    scan();
+    scan(true);
     const same = forms.filter(({ kind }) => kind === form.kind);
     return same.length === 1 ? same[0] : null;
   }
@@ -258,19 +311,32 @@
       return;
     }
     const { form } = list;
-    const values = await send({ type: "take", list: id });
+    // Whose the new password is going to be, as far as the page says yet.
+    const values = await send({ type: "take", list: id, username: form.username?.value.trim() || form.account });
     if (!values || list?.id !== id) {
       return;
     }
     closeList();
     const { username, password, newPassword, code } = values;
-    for (const [field, value] of Object.entries({ username, password, newPassword, repeated: newPassword, code })) {
-      const input = value && currentForm(form)?.[field];
-      if (input) {
-        fillField(input, value);
-        // Lets the page draw itself again before the next field.
-        await new Promise((resolve) => setTimeout(resolve, 50));
+    for (const [field, value] of Object.entries({ username, password, newPassword, repeated: newPassword })) {
+      await fillNext(form, (now) => now[field], value);
+    }
+    if (code?.length === form.codes.length) {
+      for (const [index, digit] of [...code].entries()) {
+        await fillNext(form, ({ codes }) => codes[index], digit);
       }
+    } else {
+      await fillNext(form, ({ codes }) => codes[0], code);
+    }
+  }
+
+  async function fillNext(form, fieldOf, value) {
+    const now = value && currentForm(form);
+    const input = now && fieldOf(now);
+    if (input) {
+      fillField(input, value);
+      // Lets the page draw itself again before the next field.
+      await new Promise((resolve) => setTimeout(resolve, 50));
     }
   }
 
@@ -313,7 +379,7 @@
     } else if (message.type === "close" && list?.id === message.list) {
       closeList(true);
     } else if (message.type === "show" && document.hasFocus()) {
-      scan();
+      scan(true);
       openList(focusedField());
     }
   });
@@ -325,10 +391,15 @@
     addEventListener(type, onPointer, true);
   }
   function start() {
+    const scanIfShown = () => !document.hidden && scan(true);
     observe(document);
-    scan();
+    scanIfShown();
+    document.addEventListener("visibilitychange", scanIfShown);
     // A custom element can get its shadow root without any change that the observer sees.
-    addEventListener("focusin", () => scanSoon(), true);
+    addEventListener("focusin", (event) => {
+      newElements ||= event.composedPath().some(({ shadowRoot }) => shadowRoot && !observed.has(shadowRoot));
+      scanSoon();
+    }, true);
     addEventListener("scroll", placeSoon, { capture: true, passive: true });
     addEventListener("resize", placeSoon);
     // Animations and late styles move fields without an event.

@@ -9,7 +9,7 @@
 
 import { launch, unlock } from "./connection.js";
 import { isOwnPage, isSamePage, isWholeSite, pageOf } from "./pages.js";
-import { rememberUsername } from "./save.js";
+import { holdPassword, rememberUsername } from "./save.js";
 import { onState } from "./transport.js";
 import { ask } from "./vault.js";
 
@@ -18,7 +18,7 @@ const TAKE_MS = 5 * 1000;
 // As long as Vaultwerk knows a handle. Within the first minute it gives the code without asking again.
 const CODE_MS = 2 * 60 * 1000;
 
-// By name: { page, wants, port, accounts, busy, values }. `wants`: "login", "username", "code" or "password".
+// By name: { page, wants, maxLength, port, accounts, busy, values }. `wants`: "login", "username", "code" or "password".
 const lists = new Map();
 // By tab: the account that was filled last, with the handle for its code: { origin, account, timer }.
 const codes = new Map();
@@ -137,26 +137,32 @@ async function choose(name, index) {
 }
 
 async function suggest(name) {
-  const { wants, busy } = lists.get(name);
+  const { wants, busy, maxLength } = lists.get(name);
   if (wants === "password" && !busy) {
-    await fetchValues(name, "generate", {}, "making", ({ password }) => ({ newPassword: password }));
+    const fields = maxLength === undefined ? {} : { maxLength };
+    await fetchValues(name, "generate", fields, "making", ({ password }) => ({ newPassword: password }));
   }
 }
 
 // --- From the page's script ---
 
-export async function openList(sender, wants) {
+// `maxLength`: of the field for a new password, if it has one.
+export async function openList(sender, { wants, maxLength }) {
   const page = pageOf(sender);
   if (!page || !["login", "username", "code", "password"].includes(wants) || !(await isWholeSite(page))) {
     return null;
   }
   const name = crypto.randomUUID();
-  lists.set(name, { page, wants, port: null, accounts: [], busy: false, values: null });
+  lists.set(name, {
+    page, wants, maxLength: Number.isSafeInteger(maxLength) && maxLength >= 0 ? maxLength : undefined, port: null,
+    accounts: [], busy: false, values: null,
+  });
   setTimeout(() => !lists.get(name)?.port && lists.delete(name), CLAIM_MS);
   return { list: name };
 }
 
-export async function takeLogin(sender, name) {
+// `username`: what the form with the new password says so far.
+export async function takeLogin(sender, { list: name, username }) {
   const list = lists.get(name);
   const page = pageOf(sender);
   if (!list?.values || !isSamePage(page, list.page) || !(await isWholeSite(page)) || lists.get(name) !== list) {
@@ -165,9 +171,13 @@ export async function takeLogin(sender, name) {
   const { values } = list;
   lists.delete(name);
   list.values = null;
-  if (values?.username !== undefined) {
+  if (values.username !== undefined) {
     // For a page that later asks for the password, or a new one, without saying whose it is.
     rememberUsername(page, values.username);
+  }
+  if (values.newPassword !== undefined) {
+    // Nobody else knows it, so it must not depend on the form being noticed.
+    holdPassword(page, username, values.newPassword);
   }
   return values;
 }
@@ -218,9 +228,14 @@ export function serveList(port) {
 export const isList = (sender) => isOwnPage(sender, "list.html", true);
 
 // The handles are gone after a lock, and there are new ones after an unlock.
-onState(() => {
+onState((state) => {
   [...codes.keys()].forEach(forgetCode);
-  for (const name of lists.keys()) {
-    load(name);
+  for (const [name, list] of lists) {
+    if (state === "locked" || state === "unlocked") {
+      load(name);
+    } else if (!list.busy && list.wants !== "password") {
+      // The helper is gone. Asking at once would start it again, over and over if it can't stay.
+      show(list, { state });
+    }
   }
 });

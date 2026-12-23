@@ -22,6 +22,10 @@ const updateTitle = ({ username, host }) => `Update password for ${username || h
 
 // By phase: the title, a note, whether the user name can be changed, and the buttons with what they ask for.
 const PHASES = {
+  held: () => ({
+    title: SAVE_TITLE, note: "Vaultwerk made it for this site. It asks again when you have sent the form.", named: true,
+    main: ["Save", { do: "save" }],
+  }),
   new: () => ({ title: SAVE_TITLE, named: true, main: ["Save", { do: "save" }] }),
   changed: (view) => ({ title: updateTitle(view), main: ["Update password", { do: "save" }] }),
   choose: (view) => {
@@ -106,8 +110,9 @@ export function showPrompt(next, callback) {
   element("choices").hidden = !isChoice;
   element("choices").replaceChildren(element("question"));
   if (isChoice) {
-    element("question").textContent =
-      view.accounts.length > 1 ? "Saved logins with this user name" : "Saved login with this user name";
+    // Without a user name any login of the site can be meant.
+    const which = view.username ? "with this user name" : "for this site";
+    element("question").textContent = `${view.accounts.length > 1 ? "Saved logins" : "Saved login"} ${which}`;
     view.accounts.forEach((account, index) => addChoice(account, index, view.accounts.length === 1));
   }
   actions = { main, second };

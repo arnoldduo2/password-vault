@@ -8,8 +8,9 @@ const isAllowedPage =
   location.protocol === "https:" &&
   [...location.ancestorOrigins].every((origin) => origin === location.origin);
 
-const { findForms, fillField, isShown } = (() => {
+const { findForms, lookForRoots, fillField, isShown, isThere } = (() => {
   const TEXT_TYPES = new Set(["text", "email", "tel", "url", ""]);
+  const BOX_TYPES = new Set(["number", "password"]);
   const PASSWORD_NAME = /pass(?!age|port|enger|ive)|pwd|contrase|kennwort|senha/i;
   const USERNAME_NAME = /user|login|log_?on|identifier|account.?name|member.?id/i;
   const LOGIN_CONTEXT = /log.?in|log.?on|sign.?in|auth|session/i;
@@ -24,7 +25,13 @@ const { findForms, fillField, isShown } = (() => {
   const hints = (input) => (input.getAttribute("autocomplete") ?? "").toLowerCase().split(/\s+/);
   const names = (input) => `${input.name} ${input.id}`;
 
+  // One of several fields for a single character each.
+  const isBox = (input) => input.maxLength === 1;
+
   function isPassword(input) {
+    if (isBox(input)) {
+      return false;
+    }
     if (input.type === "password") {
       seenPasswords.add(input);
       return true;
@@ -45,24 +52,45 @@ const { findForms, fillField, isShown } = (() => {
     );
   }
 
-  // Those that ask for a one-time code: they say so, or the page has just one field for 6 digits.
-  function codesIn(shown) {
-    const said = shown.filter((input) => hints(input).includes("one-time-code"));
-    const digits = shown.filter(takesSixDigits);
-    const [only] = digits;
-    return said.length === 0 && digits.length === 1 && !isPassword(only) && !OTHER_NUMBER.test(names(only))
-      ? [only]
-      : said;
+  const saysCode = (input) => hints(input).includes("one-time-code");
+
+  // 6 to 8 fields in a row, one for each digit of a code. The first often takes a whole code as well, for pasting.
+  function splitCodesIn(shown) {
+    const rows = [[]];
+    for (const input of shown) {
+      const [first] = rows.at(-1);
+      const fits = (TEXT_TYPES.has(input.type) || BOX_TYPES.has(input.type)) && (isBox(input) || saysCode(input));
+      if (!fits || (first && (first.form !== input.form || first.getRootNode() !== input.getRootNode()))) {
+        rows.push([]);
+      }
+      if (fits) {
+        rows.at(-1).push(input);
+      }
+    }
+    return rows.filter(({ length }) => length >= 6 && length <= 8);
   }
 
-  // Whether the user can see and use it. Decoys against robots are hidden in one of these ways.
-  function isShown(input) {
-    if (!input.isConnected || input.disabled || input.readOnly) {
+  // The fields that ask for a one-time code, each a list, as a code can be split: they say so, or they are a row for
+  // single digits, or the page has just one field for 6 digits.
+  function codesIn(shown) {
+    const split = splitCodesIn(shown);
+    const said = shown.filter((input) => saysCode(input) && !split.flat().includes(input)).map((input) => [input]);
+    if (split.length + said.length > 0) {
+      return [...split, ...said];
+    }
+    const digits = shown.filter(takesSixDigits);
+    const [only] = digits;
+    return digits.length === 1 && !isPassword(only) && !OTHER_NUMBER.test(names(only)) ? [[only]] : [];
+  }
+
+  // Whether the user can see it. Decoys against robots are hidden in one of these ways.
+  function isThere(input) {
+    if (!input.isConnected) {
       return false;
     }
     const box = input.getBoundingClientRect();
     return (
-      box.width >= 40 &&
+      box.width >= (isBox(input) || saysCode(input) ? 16 : 40) &&
       box.height >= 8 &&
       box.right + scrollX > 0 &&
       box.bottom + scrollY > 0 &&
@@ -70,18 +98,26 @@ const { findForms, fillField, isShown } = (() => {
     );
   }
 
-  // All inputs in page order, those in open shadow roots included. `roots` collects the shadow roots.
-  function inputsIn(root, roots, found = []) {
-    for (const element of root.querySelectorAll("*")) {
-      if (element.localName === "input") {
-        found.push(element);
-      } else if (element.shadowRoot) {
-        roots?.push(element.shadowRoot);
-        inputsIn(element.shadowRoot, roots, found);
-      }
-    }
-    return found;
+  // ... and use it.
+  const isShown = (input) => !input.disabled && !input.readOnly && isThere(input);
+
+  // The open shadow roots in the page, as they were at the last look: only a look at every element finds them.
+  let shadowRoots = [];
+  function rootsIn(root) {
+    return [...root.querySelectorAll("*")]
+      .filter((element) => element.shadowRoot)
+      .flatMap(({ shadowRoot }) => [shadowRoot, ...rootsIn(shadowRoot)]);
   }
+  function lookForRoots() {
+    shadowRoots = rootsIn(document);
+    return shadowRoots;
+  }
+
+  // All inputs, in page order within the document and each shadow root.
+  const inputsIn = (root) => [
+    ...root.getElementsByTagName("input"),
+    ...shadowRoots.filter(({ host }) => host.isConnected).flatMap((shadow) => [...shadow.querySelectorAll("input")]),
+  ];
 
   // The part of the page an input belongs to: its form, or else the smallest part with another field in it.
   function groupOf(input, fields) {
@@ -121,17 +157,21 @@ const { findForms, fillField, isShown } = (() => {
     return { kind: "login", password: passwords[0], newPassword: null, repeated: null };
   }
 
-  // [{ kind: "login" | "username" | "signup" | "change" | "code", username, password, newPassword, repeated, code,
-  // account }]. `account` is a user name the page itself states in a field that is not shown. A "code" form has nothing
-  // but the field for a one-time code.
-  function findForms(root, roots) {
-    const inputs = inputsIn(root, roots);
-    const shown = inputs.filter(isShown);
+  // [{ kind: "login" | "username" | "signup" | "change" | "code", username, password, newPassword, repeated, codes,
+  // account }]. `account` is a user name the page itself states in a field that is not shown. `codes` are the fields for
+  // a one-time code: none, one, or one for each digit; a "code" form has nothing else. `counts` says which fields do:
+  // those the user can use, or with isThere also those a site has locked while it works. Only shadow roots that
+  // lookForRoots() has found are searched.
+  function findForms(root, counts = isShown) {
+    const inputs = inputsIn(root);
+    const shown = inputs.filter(counts);
     const passwords = shown.filter(isPassword);
     const codes = codesIn(shown);
     const texts = shown.filter(
-      (input) => TEXT_TYPES.has(input.type) && !passwords.includes(input) && !codes.includes(input),
+      (input) =>
+        TEXT_TYPES.has(input.type) && !isBox(input) && !passwords.includes(input) && !codes.flat().includes(input),
     );
+    const codesOf = (form) => codes.find(([input]) => input.form === form) ?? [];
     const fields = [...passwords, ...texts];
 
     const groups = new Map();
@@ -160,7 +200,7 @@ const { findForms, fillField, isShown } = (() => {
       forms.push({
         ...sortPasswords(members, contextOf(group)),
         username,
-        code: codes.find((input) => input.form === form) ?? null,
+        codes: codesOf(form),
         account: stated?.value ?? "",
       });
     }
@@ -173,13 +213,13 @@ const { findForms, fillField, isShown } = (() => {
         texts.find((input) => input.type === "email" && isLogin(input));
       if (username) {
         forms.push({
-          kind: "username", username, password: null, newPassword: null, repeated: null, code: null, account: "",
+          kind: "username", username, password: null, newPassword: null, repeated: null, codes: [], account: "",
         });
       }
     }
-    if (codes.length > 0 && !forms.some(({ code }) => code)) {
+    if (codes.length > 0 && !forms.some((form) => form.codes.length > 0)) {
       forms.push({
-        kind: "code", username: null, password: null, newPassword: null, repeated: null, code: codes[0], account: "",
+        kind: "code", username: null, password: null, newPassword: null, repeated: null, codes: codes[0], account: "",
       });
     }
     return forms;
@@ -195,5 +235,5 @@ const { findForms, fillField, isShown } = (() => {
     input.dispatchEvent(new Event("change", { bubbles: true }));
   }
 
-  return { findForms, fillField, isShown };
+  return { findForms, lookForRoots, fillField, isShown, isThere };
 })();

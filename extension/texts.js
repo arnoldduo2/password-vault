@@ -16,6 +16,7 @@ const TEXTS = {
   ownVault: "Store this password in Vaultwerk itself.",
   startFailed: "Vaultwerk could not be started.",
   timeout: "Vaultwerk did not answer.",
+  tooShort: "This site takes only short passwords, so Vaultwerk can't make a strong one. Choose one yourself.",
 };
 
 export const errorText = (error) => TEXTS[error] ?? "Vaultwerk could not do this. Try again.";

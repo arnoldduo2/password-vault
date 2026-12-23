@@ -2,12 +2,20 @@
 <html lang="en">
   <head><meta charset="utf-8"><title>Change your password</title></head>
   <body>
+    <!-- ?to=<page> is what the server answers with, ?unnamed leaves out whose password it is. -->
     <form method="post" action="/post?to=/welcome.html">
-      <input name="user" type="text" autocomplete="username" value="arnold@mail.test" style="display: none">
+      <input id="stated" name="user" type="text" autocomplete="username" value="arnold@mail.test" style="display: none">
       <p><label>Current password <input id="old" type="password"></label></p>
       <p><label>New password <input id="pass" type="password"></label></p>
       <p><label>Repeat it <input id="again" type="password"></label></p>
       <button>Change password</button>
     </form>
+    <script>
+      const wanted = new URLSearchParams(location.search);
+      document.querySelector("form").action = `/post?to=${wanted.get("to") ?? "/welcome.html"}`;
+      if (wanted.has("unnamed")) {
+        document.getElementById("stated").remove();
+      }
+    </script>
   </body>
 </html>

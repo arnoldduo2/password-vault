@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-const { test, expect } = require("./helpers.js");
+const { test, expect, openList } = require("./helpers.js");
 
 const SITE = "https://www.example.test";
 const HOST = "www.example.test";
@@ -12,11 +12,27 @@ const FORUM = { name: "Forum", username: "arnold@mail.test", address: "https://f
 const SAVE_TITLE = "Save this password to Vaultwerk?";
 const UPDATE_TITLE = "Update password for arnold@mail.test?";
 
-async function signIn(page, address = `${SITE}/login.html`, username = "arnold@mail.test") {
+async function signIn(page, address = `${SITE}/login.html`, username = "arnold@mail.test", password = TYPED) {
   await page.goto(address);
   await page.locator("#user").fill(username);
-  await page.locator("#pass").fill(TYPED);
+  await page.locator("#pass").fill(password);
   await page.getByRole("button", { name: "Sign in" }).click();
+}
+
+async function signUp(page, address = `${SITE}/signup.html`) {
+  await page.goto(address);
+  await page.locator("#user").fill("arnold@mail.test");
+  await page.locator("#pass").fill(TYPED);
+  await page.locator("#again").fill(TYPED);
+  await page.getByRole("button", { name: "Create account" }).click();
+}
+
+async function changePassword(page, address = `${SITE}/change.html`) {
+  await page.goto(address);
+  await page.locator("#old").fill(WORK.password);
+  await page.locator("#pass").fill(TYPED);
+  await page.locator("#again").fill(TYPED);
+  await page.getByRole("button", { name: "Change password" }).click();
 }
 
 const start = async (app, setup) => {
@@ -27,6 +43,15 @@ const start = async (app, setup) => {
 // The prompt, after the toolbar popup has opened by itself.
 async function prompt(app) {
   await expect.poll(() => app.toolbarPopup(), { timeout: 15_000 }).toMatch(/password/i);
+  return app.openPopup();
+}
+
+const badge = (app) => app.fake(() => chrome.action.getBadgeText({}));
+
+// The same, where only the badge says so until the user opens the popup.
+async function quietPrompt(app) {
+  await expect.poll(() => badge(app), { timeout: 15_000 }).toBe("1");
+  expect(await app.toolbarPopup()).toBeNull();
   return app.openPopup();
 }
 
@@ -236,7 +261,7 @@ test("the user name of the first step is forgotten after 5 minutes, and on anoth
 test("one login of another host: save as new, or update it", async ({ browserApp }) => {
   const page = await start(browserApp, { records: [SHOP] });
   await signIn(page);
-  let popup = await prompt(browserApp);
+  const popup = await quietPrompt(browserApp);
   await expect(popup.getByRole("button")).toHaveText([
     "Save as a new login", "Update the saved one", "Not now", "Never here",
   ]);
@@ -251,7 +276,7 @@ test("one login of another host: save as new, or update it", async ({ browserApp
 test("one login of another host is updated with its handle", async ({ browserApp }) => {
   const page = await start(browserApp, { records: [SHOP] });
   await signIn(page);
-  const popup = await prompt(browserApp);
+  const popup = await quietPrompt(browserApp);
   await button(popup, "Update the saved one").click();
   await expect(popup.locator("#note")).toHaveText("Password updated in Vaultwerk.");
   const [save] = await saves(browserApp);
@@ -262,7 +287,7 @@ test("one login of another host is updated with its handle", async ({ browserApp
 test("with several saved logins the user picks one first", async ({ browserApp }) => {
   const page = await start(browserApp, { records: [SHOP, FORUM] });
   await signIn(page);
-  const popup = await prompt(browserApp);
+  const popup = await quietPrompt(browserApp);
   await expect(button(popup, "Save as a new login")).toBeEnabled();
   await expect(button(popup, "Update the saved one")).toBeDisabled();
   await popup.getByRole("radio", { name: /Forum/ }).check();
@@ -284,7 +309,7 @@ test("several logins of this host can only be updated", async ({ browserApp }) =
 test("closing the prompt saves nothing, and it can be opened again", async ({ browserApp }) => {
   const page = await start(browserApp, { records: [SHOP] });
   await signIn(page);
-  let popup = await prompt(browserApp);
+  let popup = await quietPrompt(browserApp);
   await expect(button(popup, "Save as a new login")).toBeEnabled();
   await popup.close();
   expect(await browserApp.sent("save")).toHaveLength(0);
@@ -312,7 +337,7 @@ test("a save that is answered with a choice shows it and keeps the password", as
 test("a choice that took too long is offered again", async ({ browserApp }) => {
   const page = await start(browserApp, { records: [SHOP] });
   await signIn(page);
-  const popup = await prompt(browserApp);
+  const popup = await quietPrompt(browserApp);
   await browserApp.fake(() => fake.handles.clear());
   await button(popup, "Update the saved one").click();
   await expect(popup.locator("#note")).toHaveText("That took too long. Try again.");
@@ -419,7 +444,7 @@ test("busy keeps the password for another try", async ({ browserApp }) => {
 test("a choice can be tried again right after a cancelled PIN", async ({ browserApp }) => {
   const page = await start(browserApp, { records: [SHOP], approval: "cancelled" });
   await signIn(page);
-  const popup = await prompt(browserApp);
+  const popup = await quietPrompt(browserApp);
   await button(popup, "Update the saved one").click();
   await expect(popup.locator("#note")).toHaveText("Cancelled in Vaultwerk.");
   await browserApp.fake(() => (fake.approval = "ok"));
@@ -510,6 +535,200 @@ test("a badge stands in where the popup can't open", async ({ browserApp }) => {
   const popup = await browserApp.openPopup();
   await button(popup, "Save").click();
   await expect(popup.locator("#note")).toHaveText("Saved in Vaultwerk.");
+});
+
+// --- A sign-up or change that ends on a login form ---
+
+for (const [what, run, title] of [
+  ["a sign-up that ends on a login page", (page) => signUp(page, `${SITE}/signup.html?to=/login.html`), SAVE_TITLE],
+  ["a sign-up that turns into a login form", (page) => signUp(page, `${SITE}/app.html?then=login`), SAVE_TITLE],
+  ["a changed password that ends on a login page", (page) => changePassword(page, `${SITE}/change.html?to=/login.html`), UPDATE_TITLE],
+]) {
+  test(`${what} is offered`, async ({ browserApp }) => {
+    const page = await start(browserApp, { records: title === UPDATE_TITLE ? [WORK] : [] });
+    await run(page);
+    const popup = await prompt(browserApp);
+    await expect(popup.getByRole("heading")).toHaveText(title);
+    await popup.locator("#main").click();
+    await expect.poll(() => saves(browserApp)).toEqual([{ username: "arnold@mail.test", password: TYPED }]);
+  });
+}
+
+test("a sign-up that is refused is not offered: its form comes again", async ({ browserApp }) => {
+  const page = await start(browserApp);
+  await signUp(page, `${SITE}/signup.html?to=/signup.html`);
+  await expectNothing(browserApp, page);
+  expect(await browserApp.sent("check")).toHaveLength(0);
+});
+
+// --- Sites that take their time without loading a page ---
+
+test("a login without a page load that works after 5 seconds is offered", async ({ browserApp }) => {
+  const page = await start(browserApp);
+  await page.goto(`${SITE}/app.html?then=slow`);
+  await page.locator("#user").fill("arnold@mail.test");
+  await page.locator("#pass").fill(TYPED);
+  await page.locator("#go").click();
+  const popup = await prompt(browserApp);
+  await expect(page.locator("#view")).toHaveText("Signed in.");
+  await expect(popup.getByLabel("Username")).toHaveValue("arnold@mail.test");
+});
+
+test("a login that works after 5 seconds and then loads a page is offered", async ({ browserApp }) => {
+  const page = await start(browserApp);
+  await page.goto(`${SITE}/app.html?then=slowload`);
+  await page.locator("#user").fill("arnold@mail.test");
+  await page.locator("#pass").fill(TYPED);
+  await page.locator("#go").click();
+  const popup = await prompt(browserApp);
+  await expect(popup.getByLabel("Username")).toHaveValue("arnold@mail.test");
+});
+
+test("a login that failed is not offered when the user follows a link", async ({ browserApp }) => {
+  const page = await start(browserApp);
+  await page.goto(`${SITE}/app.html?then=fail`);
+  await page.locator("#user").fill("arnold@mail.test");
+  await page.locator("#pass").fill(TYPED);
+  await page.locator("#go").click();
+  await page.waitForTimeout(2000);
+  await page.locator("#help").click();
+  await expect(page.getByRole("heading")).toHaveText("Welcome");
+  await expectNothing(browserApp, page);
+  expect(await browserApp.sent("check")).toHaveLength(0);
+});
+
+for (const [then, what] of [["slowfail", "after 5 seconds with its fields disabled"], ["blink", "after hiding the form"]]) {
+  test(`a login without a page load that is refused ${what} is not offered`, async ({ browserApp }) => {
+    const page = await start(browserApp);
+    await page.goto(`${SITE}/app.html?then=${then}`);
+    await page.locator("#user").fill("arnold@mail.test");
+    await page.locator("#pass").fill(TYPED);
+    await page.locator("#go").click();
+    await expect(page.locator("#view")).toContainText("Wrong password.", { timeout: 8000 });
+    await expectNothing(browserApp, page);
+    expect(await browserApp.sent("check")).toHaveLength(0);
+  });
+}
+
+// --- More than one offer ---
+
+test("two logins with different user names are both offered", async ({ browserApp }) => {
+  const page = await start(browserApp);
+  await signIn(page);
+  await expect.poll(() => badge(browserApp), { timeout: 15_000 }).toBe("1");
+  await signIn(page, undefined, "duo@mail.test", "made-up-second-8");
+  await expect.poll(() => badge(browserApp), { timeout: 15_000 }).toBe("2");
+  const popup = await browserApp.openPopup();
+  await expect(popup.getByLabel("Username")).toHaveValue("arnold@mail.test");
+  await button(popup, "Save").click();
+  await expect(popup.locator("#note")).toHaveText("Saved in Vaultwerk.");
+  await button(popup, "Close").click();
+  await expect(popup.getByLabel("Username")).toHaveValue("duo@mail.test");
+  await button(popup, "Save").click();
+  await expect.poll(() => saves(browserApp)).toEqual([
+    { username: "arnold@mail.test", password: TYPED }, { username: "duo@mail.test", password: "made-up-second-8" },
+  ]);
+});
+
+test("a second login with the same user name takes the place of the first", async ({ browserApp }) => {
+  const page = await start(browserApp);
+  await signIn(page);
+  await expect.poll(() => badge(browserApp), { timeout: 15_000 }).toBe("1");
+  await signIn(page, undefined, "Arnold@mail.test", "made-up-second-8");
+  await expect.poll(() => browserApp.sent("check"), { timeout: 15_000 }).toHaveLength(2);
+  const popup = await browserApp.openPopup();
+  await button(popup, "Save").click();
+  await expect.poll(() => saves(browserApp)).toEqual([{ username: "Arnold@mail.test", password: "made-up-second-8" }]);
+  await button(popup, "Close").click();
+  await expect(popup.locator("#connection")).toBeVisible();
+});
+
+test("an offer nobody answers says after 5 minutes that it was not saved", async ({ browserApp }) => {
+  const page = await start(browserApp, { clock: true });
+  await signIn(page);
+  await expect(page.getByRole("heading")).toHaveText("Welcome");
+  await page.waitForTimeout(500);
+  await browserApp.fake(() => fake.advance(3000));
+  const popup = await prompt(browserApp);
+  await expect(button(popup, "Save")).toBeVisible();
+  await browserApp.fake(() => fake.advance(301_000));
+  await expect(popup.locator("#note")).toHaveText(`The password for ${HOST} was not saved.`);
+  expect(await browserApp.sent("save")).toHaveLength(0);
+});
+
+// --- Vaultwerk is not there, or the connection is off ---
+
+test("a waiting password goes on when Vaultwerk was started by hand", async ({ browserApp }) => {
+  const page = await start(browserApp, { clock: true, running: false });
+  // The browser is not in front: no popup, which would ask for the status itself.
+  await browserApp.fake(() => {
+    chrome.action.openPopup = () => Promise.reject(new Error("Could not find an active browser window."));
+  });
+  await signIn(page);
+  await expect(page.getByRole("heading")).toHaveText("Welcome");
+  await page.waitForTimeout(500);
+  await browserApp.fake(() => fake.advance(3000));
+  await expect.poll(() => badge(browserApp)).toBe("1");
+  await browserApp.fake(() => {
+    fake.running = true;
+    return fake.advance(31_000);
+  });
+  await expect.poll(() => browserApp.sent("check")).toHaveLength(2);
+  await expect(button(await browserApp.openPopup(), "Save")).toBeVisible();
+});
+
+test("an answered offer says so when the connection turns out to be off", async ({ browserApp }) => {
+  const page = await start(browserApp, { state: "locked" });
+  await signIn(page);
+  const popup = await prompt(browserApp);
+  await button(popup, "Unlock and save").click();
+  await expect.poll(() => browserApp.sent("unlock")).toHaveLength(1);
+  // What is opened is a restored vault without a PIN.
+  await browserApp.fake(() => {
+    fake.hasPin = false;
+    fake.emit("locked");
+  });
+  await expect(popup.locator("#note")).toHaveText(`The password for ${HOST} was not saved.`);
+  await button(popup, "Close").click();
+  await expect(popup.locator("#status")).toContainText("Vaultwerk's Settings");
+});
+
+test("an answered offer says so when this browser was removed", async ({ browserApp }) => {
+  const page = await start(browserApp);
+  await signIn(page);
+  const popup = await prompt(browserApp);
+  await browserApp.fake(() => (fake.paired = false));
+  await button(popup, "Save").click();
+  await expect(popup.locator("#note")).toHaveText(`The password for ${HOST} was not saved.`);
+  await expect(popup.getByRole("button")).toHaveText(["Close"]);
+});
+
+// --- A page without a user name, and items with their own password ---
+
+test("a change without a user name lets the user choose among the logins of the host", async ({ browserApp }) => {
+  const page = await start(browserApp, { records: [WORK, SHOP] });
+  await changePassword(page, `${SITE}/change.html?unnamed`);
+  const popup = await prompt(browserApp);
+  await expect(popup.locator("#question")).toHaveText("Saved login for this site");
+  await expect(popup.locator("#choices")).toContainText("arnold@mail.test");
+  await expect(popup.locator("#choices")).not.toContainText("Old shop");
+  await expect(popup.getByRole("button")).toHaveText([
+    "Save as a new login", "Update the saved one", "Not now", "Never here",
+  ]);
+  await button(popup, "Update the saved one").click();
+  await expect(popup.locator("#note")).toHaveText("Password updated in Vaultwerk.");
+  expect(await saves(browserApp)).toEqual([{ username: "", password: TYPED, handle: expect.stringMatching(/^handle-/) }]);
+});
+
+test("signing in with what was filled for an item with its own password offers nothing", async ({ browserApp }) => {
+  await browserApp.start({ records: [{ ...WORK, own: true }] });
+  const page = await browserApp.page(`${SITE}/login.html`);
+  const list = await openList(page);
+  await list.getByRole("button", { name: /Work/ }).click();
+  await expect(page.locator("#pass")).toHaveValue(WORK.password);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expectNothing(browserApp, page);
+  expect(await browserApp.sent("check")).toHaveLength(1);
 });
 
 test("a click that was meant for something else does not save", async ({ browserApp }) => {

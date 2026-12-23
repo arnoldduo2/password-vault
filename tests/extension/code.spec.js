@@ -206,6 +206,145 @@ test("a sign-up gets a strong password in both fields, and it is offered for sav
   expect(await browserApp.stored()).not.toContain(made);
 });
 
+for (const [form, what] of [
+  ["split", "six fields for one digit"],
+  ["dots", "six fields that hide their digit"],
+  ["first", "a first field that also takes the whole code"],
+]) {
+  test(`a code is spread over ${what}`, async ({ browserApp }) => {
+    await browserApp.start({ records: RECORDS });
+    const page = await browserApp.page(`${SITE}/code.html?form=${form}`);
+    // One mark, beside the last field.
+    await expect(marks(page)).toHaveCount(1);
+    await expect(marks(page)).toBeVisible();
+    const last = await page.locator(".box").last().boundingBox();
+    const mark = await marks(page).boundingBox();
+    expect(mark.x).toBeGreaterThanOrEqual(last.x + last.width);
+    await page.mouse.click(mark.x + mark.width / 2, mark.y + mark.height / 2);
+    const list = await listFrame(page);
+    await list.getByRole("button", { name: /Work/ }).click();
+    const values = () => page.locator(".box").evaluateAll((boxes) => boxes.map(({ value }) => value));
+    await expect.poll(values).toEqual(["0", "4", "2", "1", "9", "5"]);
+    expect(await page.evaluate(() => window.submits)).toBe(0);
+  });
+}
+
+test("the shortcut works in any field of a split code", async ({ browserApp }) => {
+  await browserApp.start({ records: RECORDS });
+  const page = await browserApp.page(`${SITE}/code.html?form=split`);
+  await expect(marks(page)).toHaveCount(1);
+  await page.locator(".box").nth(3).focus();
+  await browserApp.fake(async () => {
+    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    await fake.showList(tab);
+  });
+  await expect((await listFrame(page)).getByRole("button")).toHaveCount(2);
+});
+
+test("a few fields for one letter are not taken for a code", async ({ browserApp }) => {
+  await browserApp.start({ records: RECORDS });
+  const page = await browserApp.page(`${SITE}/code.html?form=initials`);
+  await page.waitForTimeout(1000);
+  await expect(marks(page)).toHaveCount(0);
+});
+
+test("a strong password keeps to the length the site takes", async ({ browserApp }) => {
+  await browserApp.start();
+  const page = await browserApp.page(`${SITE}/signup.html?max=14`);
+  const list = await openList(page);
+  await list.getByRole("button", { name: "Use a strong password" }).click();
+  await expect(page.locator("#pass")).toHaveValue(/^.{14}$/);
+  expect((await browserApp.sent("generate")).map(({ maxLength }) => maxLength)).toEqual([14]);
+});
+
+test("a site that takes only short passwords is told so, without a weak one", async ({ browserApp }) => {
+  await browserApp.start();
+  const page = await browserApp.page(`${SITE}/signup.html?max=10`);
+  const list = await openList(page);
+  await list.getByRole("button", { name: "Use a strong password" }).click();
+  await expect(list.getByRole("status")).toHaveText(
+    "This site takes only short passwords, so Vaultwerk can't make a strong one. Choose one yourself.",
+  );
+  await expect(list.getByRole("button")).toHaveCount(0);
+  await expect(page.locator("#pass")).toHaveValue("");
+});
+
+test("no length is sent for a field without one", async ({ browserApp }) => {
+  await browserApp.start();
+  const page = await browserApp.page(`${SITE}/signup.html`);
+  const list = await openList(page);
+  await list.getByRole("button", { name: "Use a strong password" }).click();
+  await expect(page.locator("#pass")).toHaveValue(/made-up/);
+  expect(await browserApp.fake(() => "maxLength" in fake.sent("generate")[0])).toBe(false);
+});
+
+const badge = (app) => app.fake(() => chrome.action.getBadgeText({}));
+
+async function useStrongPassword(page, address) {
+  await page.goto(address);
+  await page.locator("#user").fill("arnold@mail.test");
+  const list = await openList(page);
+  await list.getByRole("button", { name: "Use a strong password" }).click();
+  await expect(page.locator("#again")).toHaveValue(/made-up/);
+}
+
+test("a made password waits from the moment it is filled, also when the sign-up is refused", async ({ browserApp }) => {
+  await browserApp.start();
+  const page = await browserApp.page("about:blank");
+  await useStrongPassword(page, `${SITE}/signup.html?to=/signup.html`);
+  expect(await badge(browserApp)).toBe("1");
+  expect(await browserApp.toolbarPopup()).toBeNull();
+  await page.getByRole("button", { name: "Create account" }).click();
+  await page.waitForTimeout(6000);
+  expect(await badge(browserApp)).toBe("1");
+  // Nothing was asked: Vaultwerk counts its answers.
+  expect(await browserApp.sent("check")).toHaveLength(0);
+  const popup = await browserApp.openPopup();
+  await expect(popup.getByLabel("Username")).toHaveValue("arnold@mail.test");
+  await popup.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(popup.locator("#note")).toHaveText("Saved in Vaultwerk.");
+  expect(await browserApp.fake(() => fake.records[0].password === fake.generated[0])).toBe(true);
+});
+
+test("a made password stays when a form without a user name is sent on the same site", async ({ browserApp }) => {
+  await browserApp.start();
+  const page = await browserApp.page("about:blank");
+  await useStrongPassword(page, `${SITE}/signup.html`);
+  await page.goto(`${SITE}/change.html?unnamed`);
+  await page.locator("#old").fill("made-up-old-1");
+  await page.locator("#pass").fill("made-up-other-2");
+  await page.locator("#again").fill("made-up-other-2");
+  await page.getByRole("button", { name: "Change password" }).click();
+  await expect.poll(() => badge(browserApp), { timeout: 15_000 }).toBe("2");
+});
+
+test("a made password is offered when its page has gone without a submission", async ({ browserApp }) => {
+  await browserApp.start({ clock: true });
+  const page = await browserApp.page("about:blank");
+  await useStrongPassword(page, `${SITE}/signup.html`);
+  // As long as the form is there, it only waits, however long that takes.
+  await browserApp.fake(() => fake.advance(600_000));
+  expect(await browserApp.toolbarPopup()).toBeNull();
+  expect(await badge(browserApp)).toBe("1");
+  await page.goto(`${SITE}/welcome.html`);
+  await browserApp.fake(() => fake.advance(61_000));
+  await expect.poll(() => browserApp.toolbarPopup(), { timeout: 15_000 }).toMatch(/Save this password/);
+  const popup = await browserApp.openPopup();
+  await popup.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(popup.locator("#note")).toHaveText("Saved in Vaultwerk.");
+});
+
+test("a made password that ends on a login page is offered once, with its user name", async ({ browserApp }) => {
+  await browserApp.start();
+  const page = await browserApp.page("about:blank");
+  await useStrongPassword(page, `${SITE}/signup.html?to=/login.html`);
+  await page.getByRole("button", { name: "Create account" }).click();
+  await expect.poll(() => browserApp.toolbarPopup(), { timeout: 15_000 }).toMatch(/Save this password/);
+  expect(await badge(browserApp)).toBe("1");
+  const popup = await browserApp.openPopup();
+  await expect(popup.getByLabel("Username")).toHaveValue("arnold@mail.test");
+});
+
 test("a page can't get a password or a code without the user's choice in the list", async ({ browserApp }) => {
   await browserApp.start({ records: RECORDS });
   const page = await browserApp.page(`${SITE}/signup.html`);

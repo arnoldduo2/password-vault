@@ -63,8 +63,8 @@ chrome.runtime.onConnect.addListener((port) => {
 
 // All a content script may ask for. Each looks at the sender itself.
 const PAGE_MESSAGES = {
-  open: (message, sender) => openList(sender, message.wants),
-  take: (message, sender) => takeLogin(sender, message.list),
+  open: (message, sender) => openList(sender, message),
+  take: (message, sender) => takeLogin(sender, message),
   top: (message, sender) => onTop(pageOf(sender)),
   username: (message, sender) => onUsername(sender, message.username),
 };

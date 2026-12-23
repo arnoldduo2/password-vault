@@ -2,11 +2,19 @@
 <html lang="en">
   <head><meta charset="utf-8"><title>Create an account</title></head>
   <body>
+    <!-- ?to=<page> is what the server answers with, ?max=<number> the longest password it takes. -->
     <form id="register" method="post" action="/post?to=/welcome.html">
       <p><label>Email <input id="user" name="email" type="email"></label></p>
       <p><label>Password <input id="pass" name="password" type="password"></label></p>
       <p><label>Repeat password <input id="again" name="password2" type="password"></label></p>
       <button>Create account</button>
     </form>
+    <script>
+      const wanted = new URLSearchParams(location.search);
+      document.getElementById("register").action = `/post?to=${wanted.get("to") ?? "/welcome.html"}`;
+      if (wanted.has("max")) {
+        document.getElementById("pass").maxLength = Number(wanted.get("max"));
+      }
+    </script>
   </body>
 </html>

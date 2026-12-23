@@ -342,13 +342,87 @@ test("the list works with the keyboard, and the page's own keys are left alone",
   const list = await listFrame(page);
   // Not toBeFocused(): in a frame of another process Chromium's hasFocus() stays false for Playwright.
   const focused = () => list.evaluate(() => document.activeElement.textContent);
+  await expect(list.getByRole("button")).toHaveCount(3);
+  await page.keyboard.press("ArrowDown");
   await expect.poll(focused).toContain("Personal");
   await page.keyboard.press("ArrowDown");
   await expect.poll(focused).toContain("Work");
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("ArrowUp");
+  await expect.poll(focused).toContain("Old shop");
   await page.keyboard.press("Escape");
   await noList(page);
   await expect(page.locator("#pass")).toBeFocused();
   expect(await page.evaluate(() => document.body.getBoundingClientRect().toJSON())).toEqual(before);
+});
+
+test("a key pressed as the list opens chooses nothing", async ({ browserApp }) => {
+  await browserApp.start({ records: RECORDS });
+  const page = await browserApp.page(`${SITE}/login.html`);
+  const list = await openList(page);
+  await expect(list.getByRole("button", { name: /Personal/ })).toHaveAttribute("aria-disabled", "false");
+  expect(await list.evaluate(() => document.activeElement.id)).toBe("rows");
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Space");
+  await page.waitForTimeout(300);
+  expect(await browserApp.sent("fill")).toHaveLength(0);
+  // Tab goes to the first login, which then can be chosen.
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Enter");
+  await expect(page.locator("#pass")).toHaveValue("made-up-home-2");
+});
+
+test("with a list open, a browser that is no longer registered does not try again and again", async ({ browserApp }) => {
+  await browserApp.start({ records: RECORDS });
+  const page = await browserApp.page(`${SITE}/login.html`);
+  const list = await openList(page);
+  await expect(list.getByRole("button")).toHaveCount(3);
+  await browserApp.fake(() => {
+    fake.hostMissing = true;
+    fake.leave();
+  });
+  await page.waitForTimeout(1000);
+  expect(await browserApp.fake(() => fake.connections)).toBeLessThanOrEqual(2);
+  await list.getByRole("button", { name: "Try again" }).click();
+  await expect(list.getByRole("status")).toContainText("Vaultwerk is not set up for this browser.");
+  await browserApp.fake(() => (fake.hostMissing = false));
+  await list.getByRole("button", { name: "Try again" }).click();
+  await expect(list.getByRole("button")).toHaveCount(3);
+});
+
+test("a hidden tab is left alone, and looked at when it is shown", async ({ browserApp }) => {
+  await browserApp.start({ records: RECORDS });
+  const page = await browserApp.page(`${SITE}/plain.html`);
+  // Where the content script sees it: this browser never hides a tab by itself.
+  await inContentScript(browserApp, page, `Object.defineProperty(document, "hidden", { configurable: true, value: true })`);
+  await page.evaluate(() => {
+    document.body.innerHTML = `<form><input id="user" name="user"><input id="pass" type="password"></form>`;
+  });
+  await page.waitForTimeout(1000);
+  await expect(marks(page)).toHaveCount(0);
+  await inContentScript(
+    browserApp, page, `delete document.hidden; document.dispatchEvent(new Event("visibilitychange"))`,
+  );
+  await expect(marks(page)).toHaveCount(2);
+});
+
+test("a page that changes all the time is not searched all the time", async ({ browserApp }) => {
+  await browserApp.start({ records: RECORDS });
+  const page = await browserApp.page(`${SITE}/login.html`);
+  await expect(marks(page)).toHaveCount(2);
+  await inContentScript(browserApp, page, `
+    globalThis.searches = 0;
+    const search = Document.prototype.querySelectorAll;
+    Document.prototype.querySelectorAll = function (selector) {
+      globalThis.searches += selector === "*" ? 1 : 0;
+      return search.call(this, selector);
+    };
+  `);
+  await page.evaluate(() => setInterval(() => document.body.append(document.createElement("p")), 50));
+  await page.waitForTimeout(5000);
+  const searches = await inContentScript(browserApp, page, "globalThis.searches");
+  expect(searches).toBeGreaterThan(0);
+  expect(searches).toBeLessThanOrEqual(3);
 });
 
 test("the popup says which keys show the logins", async ({ browserApp }) => {

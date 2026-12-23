@@ -24,7 +24,7 @@ const ACTIONS = {
   suggest: ["suggest", "Use a strong password"],
 };
 const NO_ACTION = [
-  "choose", "empty", "chooseCode", "emptyCode", "making", "approving", "starting", "notPaired",
+  "choose", "empty", "chooseCode", "emptyCode", "making", "approving", "starting", "notPaired", "tooShort",
 ];
 const COVERED = "The page covers this list, so it can't be used here.";
 
@@ -105,7 +105,8 @@ function show({ state, note, accounts }) {
     addButton([["name", label]], { do: action });
   }
   update();
-  rows.querySelector("button")?.focus();
+  // Not a row: a page could get the user to press Enter just when the list opens.
+  rows.focus();
 }
 
 port.onMessage.addListener(show);
@@ -119,7 +120,8 @@ addEventListener("keydown", (event) => {
   const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
   if (step) {
     const buttons = [...rows.querySelectorAll("button")];
-    const next = buttons.indexOf(document.activeElement) + step;
+    const current = buttons.indexOf(document.activeElement);
+    const next = current < 0 && step < 0 ? -1 : current + step;
     buttons[(next + buttons.length) % buttons.length]?.focus();
     event.preventDefault();
   }

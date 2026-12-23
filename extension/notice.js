@@ -8,13 +8,19 @@
     return;
   }
 
-  const SETTLE_MS = 3000;
+  const LOOK_MS = 500;
+  // A site can take a form away while it works, and show it again when the login was refused.
+  const GONE_MS = 3000;
+  const WATCH_MS = 60 * 1000;
+  // A click on a button and the submission that follows it are one.
+  const SAME_MS = 1000;
   const ACTION_MS = 30 * 1000;
   const MAX_USERNAME = 1024;
   const MAX_PASSWORD = 4096;
   const OTHER_BUTTON = /show|hide|reveal|forg[oe]t|reset|cancel|back|clear|close|resend|generate/i;
 
-  // The submitted login that is not decided yet: { username, password, port, timer, leaving }.
+  // The submitted login that is not decided yet:
+  // { kind, username, password, field, port, timer, since, goneSince, moved, leaving }.
   let pending = null;
 
   const typedPassword = (form) => form.newPassword ?? form.password;
@@ -51,6 +57,11 @@
   }
 
   function submittedForm(event) {
+    const button = event.type === "click" && event.composedPath().find(isButton);
+    if (event.type === "click" && !button) {
+      return null;
+    }
+    lookForRoots();
     const forms = findForms(document).filter(({ kind }) => kind !== "code");
     const [target] = event.composedPath();
     if (event.type === "submit") {
@@ -59,8 +70,7 @@
     if (event.type === "keydown") {
       return forms.find((form) => [form.username, form.password, form.newPassword, form.repeated].includes(target));
     }
-    const button = event.composedPath().find(isButton);
-    return button && forms.find((form) => sends(button, form));
+    return forms.find((form) => sends(button, form));
   }
 
   // --- What becomes of it ---
@@ -73,14 +83,38 @@
     }
   }
 
-  function settle() {
-    if (!pending || pending.leaving) {
-      // The site is still thinking about its answer. When the page goes, the worker sees that the port closes.
+  // Whether the page asks for the same again, also with fields it has locked while it works. After a login any form with
+  // a password means that it failed. A sign-up or change often ends on the login form, so there only the same kind does.
+  function asksAgain(kind) {
+    lookForRoots();
+    return findForms(document, isThere).some((form) => (kind === "login" ? typedPassword(form) : form.kind === kind));
+  }
+
+  function decide(gone) {
+    const { port, timer } = pending;
+    clearInterval(timer);
+    pending = null;
+    port.postMessage({ gone });
+  }
+
+  function look() {
+    const { kind, password, field, since, leaving } = pending;
+    const now = performance.now();
+    const isLast = now - since >= WATCH_MS;
+    // A form can look like another kind while its button says "Please wait".
+    const isThereYet = asksAgain(kind) || (!isLast && isThere(field) && field.value === password);
+    if (isThereYet) {
+      pending.goneSince = null;
+      if (isLast) {
+        decide(false);
+      }
       return;
     }
-    const { port } = pending;
-    pending = null;
-    port.postMessage({ gone: !findForms(document).some(typedPassword) });
+    pending.goneSince ??= now;
+    // With another page on its way, that page decides: the worker sees that the port closes.
+    if (isLast || (!leaving && now - pending.goneSince >= GONE_MS)) {
+      decide(true);
+    }
   }
 
   // A page can submit a form by itself, and the browser calls that event trusted too. So the user must have clicked or
@@ -111,30 +145,33 @@
     if (!password || password.length > MAX_PASSWORD || (form.repeated?.value && form.repeated.value !== password)) {
       return;
     }
-    // A click on the button and the submission that follows it are one.
-    if (pending?.username !== username || pending.password !== password) {
-      // The one before this can't have worked.
-      pending?.port.postMessage({ gone: false });
-      clearTimeout(pending?.timer);
-      pending = null;
-      let port;
-      try {
-        port = chrome.runtime.connect({ name: "submitted" });
-      } catch {
+    const { kind } = form;
+    const since = performance.now();
+    if (pending) {
+      if (pending.username === username && pending.password === password && since - pending.since < SAME_MS) {
         return;
       }
-      // The worker has waited long enough, or is gone.
-      port.onDisconnect.addListener(() => {
-        if (pending?.port === port) {
-          clearTimeout(pending.timer);
-          pending = null;
-        }
-      });
-      pending = { username, password, port, leaving: false };
-      port.postMessage({ username, password });
+      // The one before this has failed, unless this is the login after a sign-up.
+      decide(!asksAgain(pending.kind));
     }
-    clearTimeout(pending.timer);
-    pending.timer = setTimeout(settle, SETTLE_MS);
+    let port;
+    try {
+      port = chrome.runtime.connect({ name: "submitted" });
+    } catch {
+      return;
+    }
+    // The worker has waited long enough, or is gone.
+    port.onDisconnect.addListener(() => {
+      if (pending?.port === port) {
+        clearInterval(pending.timer);
+        pending = null;
+      }
+    });
+    pending = {
+      kind, username, password, field: typedPassword(form), port, timer: setInterval(look, LOOK_MS), since,
+      goneSince: null, moved: false, leaving: false,
+    };
+    port.postMessage({ kind, username, password });
   }
 
   // First, so that a click or key counts for its own event too.
@@ -144,21 +181,33 @@
   addEventListener("submit", notice, true);
   addEventListener("click", notice, true);
   addEventListener("keydown", (event) => event.key === "Enter" && !event.isComposing && notice(event), true);
-  // The browser has begun to load another page. That can take longer than the form is watched for.
+  // Another page is about to be loaded, by this page: not by a link or the address bar, which the user goes to.
+  navigation.addEventListener("navigate", (event) => {
+    if (pending && !event.destination.sameDocument) {
+      pending.moved = !event.userInitiated || event.formData !== null || performance.now() - pending.since < SAME_MS;
+    }
+  });
   addEventListener("beforeunload", () => {
-    if (pending) {
+    if (!pending) {
+      return;
+    }
+    if (pending.kind === "login" && !pending.moved && asksAgain("login")) {
+      // The user gives up and leaves.
+      decide(false);
+    } else {
       pending.leaving = true;
     }
   });
 
-  // The worker asks the page that came after a submission.
+  // The worker asks the page that came after a submission, or the one a made password was filled in.
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (sender.id !== chrome.runtime.id || message.type !== "asksPassword") {
       return false;
     }
-    const answer = () => sendResponse(findForms(document).some((form) => Boolean(typedPassword(form))));
+    const answer = () => sendResponse(asksAgain(message.kind));
     if (document.readyState === "loading") {
-      document.addEventListener("DOMContentLoaded", answer, { once: true });
+      // Its scripts may still have to draw the form.
+      document.addEventListener("DOMContentLoaded", () => setTimeout(answer, GONE_MS), { once: true });
       return true;
     }
     answer();

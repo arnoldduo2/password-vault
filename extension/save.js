@@ -2,16 +2,22 @@
 
 // Passwords the user has just submitted, from the page to the prompt in the popup to Vaultwerk. Worker only.
 //
-// They are kept in variables here and nowhere else, for 5 minutes at most. If the browser stops the worker they are gone
-// and nothing is saved.
+// They are kept in variables here and nowhere else, for 5 minutes at most. A password Vaultwerk has made is kept from the
+// moment it goes to the page, and those 5 minutes begin when its form is gone. If the browser stops the worker they are
+// gone and nothing is saved.
 
-import { launch, refresh, unlock, watchConnection } from "./connection.js";
+import { connectionView, launch, refresh, unlock, watchConnection } from "./connection.js";
 import { isWholeSite, pageOf } from "./pages.js";
 import { ask } from "./vault.js";
 
 const KEEP_MS = 5 * 60 * 1000;
 const SETTLE_MS = 3000;
 const ANSWER_MS = 60 * 1000;
+// A little longer than the page's script watches the form.
+const SUBMISSION_MS = 65 * 1000;
+const HELD_MS = 60 * 1000;
+const MAX_USERNAME = 1024;
+const KINDS = ["login", "signup", "change"];
 const AWAKE_MS = 20 * 1000;
 const MAX_OFFERS = 10;
 
@@ -20,9 +26,11 @@ const usernames = new Map();
 // Submitted, and not known yet whether it worked.
 const pending = new Set();
 // What the prompt is about, the first one now:
-// { id, page, username, password, phase, note, accounts, canAdd, wanted, asked }.
-// `phase` is "checking", "new", "changed", "choose", "locked", "notRunning", "retry", "saving", or "message" at the end.
-// `wanted`: the user has said to save it, and only the lock is in the way. `asked`: the user knows of it.
+// { id, page, username, password, phase, note, accounts, canAdd, made, wanted, asked, answered, quiet, timer }.
+// `phase` is "held" for a made password whose form is not sent yet, "checking", "new", "changed", "choose", "locked",
+// "notRunning", "retry", "saving", or "message" at the end.
+// `made`: by Vaultwerk. `wanted`: the user has said to save it, and only the lock is in the way. `asked`: the user knows
+// of it. `answered`: and has pressed a button. `quiet`: only the badge tells of it.
 let offers = [];
 let changed = () => {};
 
@@ -64,15 +72,16 @@ export async function onUsername(sender, username) {
 
 // --- From a submission to an offer ---
 
-// Whether the page that is in the tab now asks for a password again, as after a login that failed.
-async function asksPassword(page) {
+// Whether a page asks for the same again, as after a login that failed. `target`: the page that is in the frame now, or
+// one certain document.
+async function asksAgain(page, kind, target) {
   let limit;
   // A page that never finishes loading must not keep the password here.
   const tooLong = new Promise((resolve) => {
     limit = setTimeout(() => resolve(true), ANSWER_MS);
   });
   try {
-    const answer = chrome.tabs.sendMessage(page.tab, { type: "asksPassword" }, { frameId: page.frame });
+    const answer = chrome.tabs.sendMessage(page.tab, { type: "asksPassword", kind }, target);
     return (await Promise.race([answer, tooLong])) === true;
   } catch {
     return false;
@@ -85,7 +94,7 @@ async function asksPassword(page) {
 // because the page did.
 export function serveSubmission(port) {
   const page = pageOf(port.sender);
-  const submission = { login: null };
+  const submission = { tab: page.tab, login: null };
   const allowed = isWholeSite(page);
   pending.add(submission);
   stayAwake();
@@ -108,26 +117,48 @@ export function serveSubmission(port) {
   const limit = setTimeout(() => {
     decide(() => false);
     port.disconnect();
-  }, ANSWER_MS);
+  }, SUBMISSION_MS);
 
   port.onMessage.addListener((message) => {
     if (typeof message?.password === "string" && typeof message.username === "string" && !submission.login) {
       const username = message.username || (usernames.get(keyOf(page))?.username ?? "");
-      submission.login = { username, password: message.password };
+      const kind = KINDS.includes(message.kind) ? message.kind : "login";
+      submission.login = { kind, username, password: message.password };
     } else if (typeof message?.gone === "boolean") {
       decide(() => message.gone);
       port.disconnect();
     }
   });
-  port.onDisconnect.addListener(() =>
+  port.onDisconnect.addListener(() => {
+    const kind = submission.login?.kind;
     decide(async () => {
       await new Promise((resolve) => setTimeout(resolve, SETTLE_MS));
-      return !(await asksPassword(page));
-    }),
+      return !(await asksAgain(page, kind, { frameId: page.frame }));
+    });
+  });
+}
+
+const isSameName = (one, other) => one.trim().toLowerCase() === other.trim().toLowerCase();
+
+// Whether a new offer takes the place of one that waits. One for another user name must not make it vanish.
+function replaces(next, old) {
+  if (!isLive(old) || old.phase === "saving" || keyOf(old.page) !== keyOf(next.page)) {
+    return false;
+  }
+  if (old.phase === "held" && old.page.document === next.page.document) {
+    // The user has changed the made password in the form, or asked for another.
+    return true;
+  }
+  return (
+    (old.password === next.password && (old.username === "" || next.username === "")) ||
+    isSameName(old.username, next.username) ||
+    // Nobody but this worker knows a made password.
+    (next.username === "" && !old.made)
   );
 }
 
-function offer(page, { username, password }) {
+// Puts a password with the others. Null when there are too many, which the user is told.
+function add(page, { username, password }, made) {
   const one = {
     id: crypto.randomUUID(),
     page,
@@ -137,23 +168,79 @@ function offer(page, { username, password }) {
     note: "",
     accounts: [],
     canAdd: false,
+    made,
     wanted: false,
     asked: false,
+    answered: false,
+    quiet: false,
+    timer: null,
   };
-  // A second try on the same site replaces the first.
-  offers.filter(({ page: other, phase }) => phase !== "saving" && keyOf(other) === keyOf(page)).forEach(drop);
-  if (offers.length >= MAX_OFFERS) {
-    return;
+  for (const old of offers.filter((other) => replaces(one, other))) {
+    if (old.password === password) {
+      // The same once more, perhaps now without its user name.
+      one.made ||= old.made;
+      one.username ||= old.username;
+    }
+    drop(old);
   }
+  const hasRoom = offers.length < MAX_OFFERS;
   offers.push(one);
-  setTimeout(() => expire(one), KEEP_MS);
+  if (!hasRoom) {
+    finish(one, "notSaved", true);
+    return null;
+  }
   stayAwake();
+  return one;
+}
+
+// Asks about it, and forgets it after 5 minutes.
+function consider(one) {
+  clearTimeout(one.timer);
+  one.timer = setTimeout(() => expire(one), KEEP_MS);
   check(one);
+}
+
+function offer(page, login) {
+  const one = add(page, login, false);
+  if (one) {
+    consider(one);
+  }
+}
+
+// A password Vaultwerk has just made for a form in this page. It waits, on the badge only, until that form is sent.
+// Vaultwerk is not asked about it yet: it counts its answers.
+export function holdPassword(page, username, password) {
+  const name = typeof username === "string" ? username.slice(0, MAX_USERNAME) : "";
+  const one = add(page, { username: name, password }, true);
+  if (one) {
+    one.asked = true;
+    one.phase = "held";
+    watchHeld(one);
+    update();
+  }
+}
+
+// A form can be sent in a way that is not noticed. So once it is gone, the made password is offered in any case.
+function watchHeld(one) {
+  one.timer = setTimeout(async () => {
+    const isWaiting =
+      [...pending].some(({ tab }) => tab === one.page.tab) ||
+      (await asksAgain(one.page, "signup", { documentId: one.page.document }));
+    if (!isLive(one) || one.phase !== "held") {
+      return;
+    }
+    if (isWaiting) {
+      watchHeld(one);
+    } else {
+      consider(one);
+    }
+  }, HELD_MS);
 }
 
 const isLive = (one) => offers.includes(one) && one.password !== null;
 
 function drop(one) {
+  clearTimeout(one.timer);
   one.password = null;
   one.accounts = [];
   offers = offers.filter((other) => other !== one);
@@ -167,12 +254,14 @@ function finish(one, note, isNews) {
     drop(one);
     return;
   }
+  clearTimeout(one.timer);
   one.password = null;
   one.accounts = [];
+  one.asked = true;
   one.phase = "message";
   one.note = note;
   update();
-  if (isNews) {
+  if (isNews && !one.quiet) {
     open();
   }
 }
@@ -182,18 +271,31 @@ function present(one, phase, note = "") {
   one.phase = phase;
   one.note = note;
   update();
-  open();
+  if (!one.quiet) {
+    open();
+  }
+  if (phase === "notRunning" && connectionView().state !== "starting") {
+    // From now on somebody waits for Vaultwerk, so it is looked for again and again.
+    refresh();
+  }
 }
 
 function expire(one) {
   if (!isLive(one)) {
     return;
   }
-  if (["locked", "notRunning"].includes(one.phase) || (one.phase === "checking" && one.wanted)) {
-    finish(one, "notSaved", true);
-  } else if (one.phase === "saving") {
+  if (one.phase === "saving") {
     // Vaultwerk has it already. Whatever it answers, there is no other try.
     one.password = null;
+  } else {
+    finish(one, "notSaved", true);
+  }
+}
+
+// This browser is not connected, so nothing can come of it. Only one the user has not heard of goes without a word.
+function giveUp(one) {
+  if (one.asked || one.made) {
+    finish(one, "notSaved", true);
   } else {
     drop(one);
   }
@@ -210,14 +312,18 @@ async function check(one) {
     return;
   }
   if (reply.ok) {
-    if (reply.result === "same" || reply.result === "never") {
+    const { result, accounts } = reply;
+    if (result === "same" || (result === "never" && !one.made)) {
       drop(one);
-    } else if (reply.result === "choose") {
+    } else if (result === "choose") {
+      // A page of one host must not bring up by itself what is saved for another.
+      one.quiet = !one.answered && accounts.every(({ sameHost }) => !sameHost);
       showChoice(one, reply);
     } else if (wanted) {
       save(one, {});
     } else {
-      present(one, reply.result);
+      // The user asked for a made password, so it is offered on a site to leave alone too.
+      present(one, result === "never" ? "new" : result);
     }
   } else if (["locked", "notRunning"].includes(reply.error)) {
     present(one, reply.error);
@@ -225,7 +331,7 @@ async function check(one) {
     // Vaultwerk no longer compares, but it can still save.
     present(one, "changed", "limit");
   } else if (["notPaired", "badRequest", "hostMissing"].includes(reply.error)) {
-    drop(one);
+    giveUp(one);
   } else {
     present(one, "retry", reply.error);
   }
@@ -267,8 +373,8 @@ async function save(one, { choice }) {
     finish(one, reply.result, false);
   } else if (reply.error === "ownVault") {
     finish(one, "ownVault", true);
-  } else if (one.password === null) {
-    // The 5 minutes were over in the meantime.
+  } else if (one.password === null || reply.error === "notPaired") {
+    // The 5 minutes were over in the meantime, or this browser is no longer connected.
     finish(one, "notSaved", true);
   } else if (reply.ok) {
     showChoice(one, reply, note);
@@ -305,8 +411,9 @@ async function open() {
   }
 }
 
-// Those the user has to be asked about, or has answered.
-const visible = () => offers.filter(({ asked }) => asked);
+// Those the user has to be asked about, or has answered. One that still waits for its form comes last.
+const visible = () =>
+  offers.filter(({ asked }) => asked).sort((one, other) => (one.phase === "held") - (other.phase === "held"));
 
 function update() {
   const { length } = visible();
@@ -343,6 +450,12 @@ export function popupClosed() {
 
 const ACTIONS = {
   async save(one, { choice }) {
+    if (one.phase === "held") {
+      // What is known about it decides whether there is a choice to make first.
+      one.wanted = true;
+      consider(one);
+      return;
+    }
     const isKnown =
       choice === undefined ||
       (choice === "new" && one.canAdd) ||
@@ -378,6 +491,8 @@ const ACTIONS = {
     const reply = await ask("never", { origin: one.page.origin });
     if (reply.ok) {
       drop(one);
+    } else if (isLive(one) && reply.error === "notPaired") {
+      giveUp(one);
     } else if (isLive(one)) {
       present(one, one.phase, reply.error);
     }
@@ -394,6 +509,8 @@ export function answerPrompt(message) {
   if (typeof message.username === "string" && one.phase !== "changed" && one.phase !== "choose") {
     one.username = message.username.trim();
   }
+  one.answered = true;
+  one.quiet = false;
   ACTIONS[message.do](one, message);
 }
 
@@ -410,6 +527,8 @@ watchConnection(
         check(one);
       } else if (state === "locked" && one.phase === "notRunning") {
         present(one, "locked");
+      } else if (["off", "connect", "lockedUnpaired"].includes(state) && ["locked", "notRunning"].includes(one.phase)) {
+        giveUp(one);
       }
     }
   },
