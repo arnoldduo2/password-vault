@@ -1,31 +1,35 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-const element = (id) => document.getElementById(id);
-const ask = (type) => chrome.runtime.sendMessage({ type });
+import { errorText } from "./texts.js";
 
-async function refresh() {
-  const reply = await ask("status");
-  element("launch").hidden = reply?.error !== "notRunning";
-  element("unlock").hidden = reply?.state !== "locked";
-  if (reply?.ok) {
-    element("status").textContent = `Vaultwerk is ${reply.state}.`;
-  } else if (reply?.error === "notRunning") {
-    element("status").textContent = "Vaultwerk is not running.";
-  } else {
-    element("status").textContent = `No connection to Vaultwerk (${reply?.error ?? "no answer"}).`;
+const element = (id) => document.getElementById(id);
+
+const STATES = {
+  checking: { text: "Checking the connection." },
+  starting: { text: "Vaultwerk is starting." },
+  approving: { text: "Approve it in Vaultwerk." },
+  connected: { text: "Connected. Vaultwerk is unlocked." },
+  connect: { text: errorText("notPaired"), button: "pair" },
+  locked: { text: errorText("locked"), button: "unlock" },
+  lockedUnpaired: {
+    text: "Vaultwerk is locked. Unlock it in its own window, then connect this browser here.",
+  },
+  notRunning: { text: errorText("notRunning"), button: "launch" },
+};
+const BUTTONS = ["launch", "pair", "unlock", "refresh"];
+
+const port = chrome.runtime.connect({ name: "popup" });
+
+function showConnection({ state, note }) {
+  const { text, button } = STATES[state] ?? { text: errorText(state), button: "refresh" };
+  element("status").textContent = note ? errorText(note) : text;
+  for (const id of BUTTONS) {
+    element(id).hidden = id !== button;
   }
 }
 
-element("launch").addEventListener("click", async () => {
-  const reply = await ask("launch");
-  element("status").textContent = reply?.ok ? "Vaultwerk is starting." : "Vaultwerk could not be started.";
-});
+port.onMessage.addListener(({ connection }) => showConnection(connection));
 
-element("unlock").addEventListener("click", async () => {
-  const reply = await ask("unlock");
-  if (!reply?.ok) {
-    element("status").textContent = "Vaultwerk could not be opened.";
-  }
-});
-
-await refresh();
+for (const id of BUTTONS) {
+  element(id).addEventListener("click", () => port.postMessage({ do: id }));
+}

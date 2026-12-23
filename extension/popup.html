@@ -4,19 +4,17 @@
   <head>
     <meta charset="utf-8">
     <title>Vaultwerk</title>
-    <style>
-      :root { color-scheme: light dark; }
-      body { width: 260px; margin: 16px; font: 14px "Segoe UI", sans-serif; }
-      h1 { margin: 0 0 8px; font-size: 16px; }
-      p { margin: 0 0 12px; overflow-wrap: anywhere; }
-      button { width: 100%; margin-bottom: 8px; padding: 8px; font: inherit; }
-    </style>
+    <link rel="stylesheet" href="ui.css">
   </head>
-  <body>
-    <h1>Vaultwerk</h1>
-    <p id="status" role="status">Checking the connection.</p>
-    <button id="launch" type="button" hidden>Start Vaultwerk</button>
-    <button id="unlock" type="button" hidden>Unlock Vaultwerk</button>
+  <body class="popup">
+    <main id="connection">
+      <h1>Vaultwerk</h1>
+      <p id="status" role="status">Checking the connection.</p>
+      <button id="launch" type="button" class="main" hidden>Start Vaultwerk</button>
+      <button id="pair" type="button" class="main" hidden>Connect this browser</button>
+      <button id="unlock" type="button" class="main" hidden>Unlock Vaultwerk</button>
+      <button id="refresh" type="button" hidden>Try again</button>
+    </main>
     <script type="module" src="popup.js"></script>
   </body>
 </html>

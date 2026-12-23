@@ -32,6 +32,12 @@ out/
 # vcpkg
 vcpkg_installed*/
 
+# Extension tests
+/tests/extension/node_modules/
+/tests/extension/test-results/
+/tests/extension/playwright-report/
+/tests/extension/blob-report/
+
 # Vaultwerk update signing keys. They belong outside the repository; this is a second guard.
 *.vwkey
 *vaultwerk-update-key*
