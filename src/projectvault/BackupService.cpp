@@ -164,13 +164,14 @@ bool BackupService::save(const QString& destination,
                          const QString& recoveryPassword,
                          const CatalogStore& catalog,
                          const QDir& payloadDirectory,
-                         QString& error)
+                         QString& error,
+                         const QByteArray& snapshot)
 {
     if (destination.isEmpty() || recoveryPassword.trimmed().isEmpty() || QFileInfo::exists(destination)) {
         error = message("Choose a new backup filename and a recovery password.");
         return false;
     }
-    const auto catalogBytes = catalog.encryptedSnapshot(error);
+    const auto catalogBytes = snapshot.isEmpty() ? catalog.encryptedSnapshot(error) : snapshot;
     if (catalogBytes.isEmpty()) {
         return false;
     }

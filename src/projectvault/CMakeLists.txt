@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 
 # The one place the Vaultwerk version lives. The setup executable and the signed update manifest must match it.
-set(VAULTWERK_VERSION "1.2.0")
+set(VAULTWERK_VERSION "1.3.0")
 
 add_library(vaultwerk_ui STATIC
     AccessController.cpp
@@ -11,6 +11,7 @@ add_library(vaultwerk_ui STATIC
     BackupService.cpp
     BridgeProtocol.cpp
     BridgeServer.cpp
+    BrowserAccess.cpp
     BrowserRegistration.cpp
     CatalogStore.cpp
     CloudBackup.cpp

@@ -174,6 +174,10 @@ private:
     void backupSettings();
     void cloudBackupSettings();
     void saveBackup();
+    // `snapshot`, when not empty, is saved in place of the catalog as it is now (see BackupService::save).
+    void saveBackupOf(const QByteArray& snapshot);
+    // Right after unlocking a vault of an older version: the next save makes it unreadable for that version.
+    void offerUpgradeBackup(const QByteArray& snapshot);
     void automaticBackupSettings();
     void runAutomaticBackup();
     QString backupSettingsPath() const;

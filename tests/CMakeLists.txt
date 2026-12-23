@@ -208,6 +208,7 @@ add_unit_test(NAME testprojectvaultpayload
 
 add_unit_test(NAME testprojectvaultcatalog
         SOURCES projectvault/TestCatalogStore.cpp ../src/projectvault/Authenticator.cpp ../src/projectvault/BackupService.cpp
+                ../src/projectvault/BrowserAccess.cpp
                 ../src/projectvault/CatalogStore.cpp ../src/projectvault/ItemTypes.cpp ../src/projectvault/Navigation.cpp
                 ../src/projectvault/PayloadStore.cpp
         LIBS keepassxc_core)

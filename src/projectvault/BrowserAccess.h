@@ -1,0 +1,33 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-only
+ */
+
+#ifndef PROJECTVAULT_BROWSERACCESS_H
+#define PROJECTVAULT_BROWSERACCESS_H
+
+#include <QByteArray>
+#include <QJsonObject>
+#include <QString>
+#include <QUuid>
+
+// What the catalog keeps for the browser connection (see CatalogStore::browserAccess): the Vaultwerk PIN, the paired
+// browsers and the sites whose passwords are never saved. Data only. Each "with" function returns a changed copy and
+// leaves everything it does not know as it was.
+namespace ProjectVault
+{
+// Why `pin` can't be the Vaultwerk PIN; empty when acceptable.
+QString pinProblem(const QString& pin);
+// Stores a salted Argon2id hash. Returns an empty object when it could not be made: never save that.
+QJsonObject withPin(QJsonObject access, const QString& pin);
+bool pinMatches(const QJsonObject& access, const QString& pin);
+
+// "browsers" lists {id, name, added, token}, where token is the SHA-256 of what the browser presents.
+QJsonObject withBrowser(QJsonObject access, const QString& name, const QByteArray& token);
+QJsonObject withoutBrowser(QJsonObject access, const QUuid& id);
+bool knowsToken(const QJsonObject& access, const QByteArray& token);
+
+QJsonObject withNever(QJsonObject access, const QString& host, bool never);
+bool isNever(const QJsonObject& access, const QString& host);
+} // namespace ProjectVault
+
+#endif

@@ -18,8 +18,16 @@
 #include "projectvault/UpdateService.h"
 #include "projectvault/UpdateSigning.h"
 #include "projectvault/VaultFonts.h"
+#include "core/CustomData.h"
+#include "core/Database.h"
+#include "core/Entry.h"
+#include "core/EntryAttachments.h"
+#include "core/Group.h"
+#include "core/Metadata.h"
 #include "core/Totp.h"
 #include "crypto/Crypto.h"
+#include "format/KeePass2Reader.h"
+#include "format/KeePass2Writer.h"
 #include "keys/CompositeKey.h"
 #include "keys/PasswordKey.h"
 
@@ -3287,6 +3295,141 @@ void testSignInRequirements()
     }
 }
 
+// Reads the schema written in a catalog file; a non-empty `replacement` is written in its place, as an older version
+// would have left it.
+QString catalogSchema(const QString& path, const QString& password, const QString& replacement = {})
+{
+    const auto name = QStringLiteral("Vaultwerk.Catalog.Schema");
+    auto key = QSharedPointer<CompositeKey>::create();
+    key->addKey(QSharedPointer<PasswordKey>::create(password));
+    Database db;
+    KeePass2Reader reader;
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly) || !reader.readDatabase(&file, key, &db)) {
+        qFatal("The catalog file could not be read");
+    }
+    file.close();
+    if (!replacement.isEmpty()) {
+        db.metadata()->customData()->set(name, replacement);
+        KeePass2Writer writer;
+        if (!file.open(QIODevice::WriteOnly) || !writer.writeDatabase(&file, &db)) {
+            qFatal("The catalog file could not be written");
+        }
+    }
+    return db.metadata()->customData()->value(name);
+}
+
+// A vault from 1.2 offers a backup once per unlock, and the backup still opens in 1.2.
+void testOldVaultBackupOffer()
+{
+    QTemporaryDir directory;
+    if (!directory.isValid()) {
+        qFatal("Test directory creation failed");
+    }
+    const auto path = directory.filePath(QStringLiteral("catalog.kdbx"));
+    const auto password = QStringLiteral("dummy-old-vault-password");
+    const auto seed = ProjectVault::Authenticator::newSeed();
+    const auto code = ProjectVault::Authenticator::newRecoveryCode();
+    {
+        // The code asked at unlock is written to the catalog, so it is the first save after opening.
+        QString error;
+        const auto then = QDateTime::currentSecsSinceEpoch() - 60;
+        ProjectVault::CatalogStore store(path);
+        if (!store.open(password, true, error)
+            || !ProjectVault::Authenticator::enroll(store, seed, code, {}, currentCode(seed, then), then, error)
+            || !store.saveSignInPolicy(ProjectVault::withFactor({}, ProjectVault::GatedAction::Unlock,
+                                                                ProjectVault::Factor::Authenticator, true),
+                                       error)) {
+            qFatal("Old vault fixture failed: %s", qPrintable(error));
+        }
+    }
+    catalogSchema(path, password, QStringLiteral("4"));
+
+    ProjectVault::ProjectVaultWidget window(path);
+    window.show();
+    QApplication::processEvents();
+    const auto unlock = [&](const QString& approval, const std::function<void(QMessageBox*)>& answer) {
+        int offers = 0;
+        whenShown(modal(QStringLiteral("Save a backup first?")), [&offers, &answer](QWidget* shown) {
+            ++offers;
+            auto* box = qobject_cast<QMessageBox*>(shown);
+            if (!box->text().startsWith(QStringLiteral("Version 1.2 can't open this vault after your next change."))) {
+                qFatal("The backup offer does not say why");
+            }
+            answer(box);
+        });
+        answerPrompt(approval);
+        passwordField(window, QStringLiteral("Master key"))->setText(password);
+        button(window, QStringLiteral("Unlock vault"))->click();
+        QApplication::processEvents();
+        if (offers != 1) {
+            qFatal("A vault of an older version was not offered a backup once");
+        }
+    };
+
+    // The app can lock while the offer is open.
+    unlock(code, [&window](QMessageBox*) { lockVault(window); });
+    if (findButton(window, QStringLiteral("Lock vault"))) {
+        qFatal("The backup offer kept the vault open");
+    }
+    unlock(code, [&window](QMessageBox* box) { button(*box, QStringLiteral("Not now"))->click(); });
+    if (!findButton(window, QStringLiteral("Lock vault")) || catalogSchema(path, password) != QStringLiteral("4")) {
+        qFatal("Declining the backup did not simply open the vault");
+    }
+    lockVault(window);
+
+    const auto target = directory.filePath(QStringLiteral("before.vwbak"));
+    const auto recovery = QStringLiteral("dummy-old-vault-recovery");
+    unlock(currentCode(seed, QDateTime::currentSecsSinceEpoch()), [&](QMessageBox* box) {
+        whenShown([] { return qobject_cast<QFileDialog*>(QApplication::activeModalWidget()); }, [&](QWidget* shown) {
+            answerPrompt(password, [&recovery] {
+                answerPrompt(recovery, [&recovery] {
+                    answerPrompt(recovery, [] {
+                        whenShown(modal(QStringLiteral("Backup saved")),
+                                  [](QWidget* notice) { static_cast<QDialog*>(notice)->accept(); });
+                    });
+                });
+            });
+            auto* dialog = qobject_cast<QFileDialog*>(shown);
+            dialog->selectFile(target);
+            static_cast<QDialog*>(dialog)->accept();
+        });
+        button(*box, QStringLiteral("Save backup"))->click();
+    });
+    if (catalogSchema(path, password) != QStringLiteral("5")) {
+        qFatal("The unlock code was expected to save the catalog");
+    }
+    // Looked at from outside: restoring in this version would save the catalog as schema 5.
+    auto archiveKey = QSharedPointer<CompositeKey>::create();
+    archiveKey->addKey(QSharedPointer<PasswordKey>::create(recovery));
+    Database archive;
+    KeePass2Reader reader;
+    QFile file(target);
+    if (!file.open(QIODevice::ReadOnly) || !reader.readDatabase(&file, archiveKey, &archive)
+        || archive.rootGroup()->entries().size() != 1) {
+        qFatal("The offered backup can't be read");
+    }
+    const auto extracted = directory.filePath(QStringLiteral("extracted.kdbx"));
+    const auto bytes = archive.rootGroup()->entries().first()->attachments()->value(QStringLiteral("catalog.kdbx"));
+    QFile catalog(extracted);
+    if (!catalog.open(QIODevice::WriteOnly) || catalog.write(bytes) != bytes.size()) {
+        qFatal("The catalog in the backup could not be extracted");
+    }
+    catalog.close();
+    if (catalogSchema(extracted, password) != QStringLiteral("4")) {
+        qFatal("Version 1.2 could not open the offered backup");
+    }
+
+    // Nothing is offered again once the vault has the new schema.
+    lockVault(window);
+    answerPrompt(code);
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    button(window, QStringLiteral("Unlock vault"))->click();
+    if (!findButton(window, QStringLiteral("Lock vault")) || QApplication::activeModalWidget()) {
+        qFatal("An upgraded vault did not open quietly");
+    }
+}
+
 void saveScreenshots()
 {
     const auto target = qEnvironmentVariable("VAULTWERK_SCREENSHOT_DIR");
@@ -3438,6 +3581,7 @@ int main(int argc, char** argv)
     }
     testBundledFonts();
     testUpdateInstall();
+    testOldVaultBackupOffer();
     testUnlockPage();
     testEmptyStateGeometry();
     testLinkedItems();

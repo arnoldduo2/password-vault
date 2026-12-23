@@ -38,11 +38,7 @@ namespace ProjectVault
 namespace
 {
 const auto SchemaKey = QStringLiteral("Vaultwerk.Catalog.Schema");
-// 3 added OriginalName, 4 the payment fields. A build that only knows an older schema would drop them on its next
-// save, so it must refuse the file.
-const auto SchemaValue = QStringLiteral("4");
-const QStringList PreviousSchemaValues{QStringLiteral("2"), QStringLiteral("3")};
-const auto LegacySchemaValue = QStringLiteral("1");
+constexpr int LegacySchema = 1;
 const auto ProjectTagsKey = QStringLiteral("ProjectTags");
 const auto AppTagsKey = QStringLiteral("AppTags");
 const auto HistoryKey = QStringLiteral("History");
@@ -58,6 +54,7 @@ const auto PayloadIdKey = QStringLiteral("Vaultwerk.PayloadId");
 const auto PayloadDigestKey = QStringLiteral("Vaultwerk.PayloadSha256");
 const auto AuthenticatorKey = QStringLiteral("Vaultwerk.Authenticator");
 const auto SignInKey = QStringLiteral("Vaultwerk.SignIn");
+const auto BrowserKey = QStringLiteral("Vaultwerk.Browser");
 const auto SharedPayload = QStringLiteral("shared");
 const auto PayloadStoreKey = QStringLiteral("Vaultwerk.PayloadStore");
 // Public header data: readable before unlocking, authenticated by the file's HMAC.
@@ -321,6 +318,7 @@ bool CatalogStore::open(const QString& password, bool create, QString& error, co
     m_protectionBlob = blob;
     if (create) {
         if (write({}, error, true)) {
+            m_loadedSchema = CatalogSchema;
             return true;
         }
         close();
@@ -338,8 +336,9 @@ bool CatalogStore::open(const QString& password, bool create, QString& error, co
         close();
         return false;
     }
-    const auto schema = db.metadata()->customData()->value(SchemaKey);
-    if ((schema != SchemaValue && !PreviousSchemaValues.contains(schema) && schema != LegacySchemaValue)
+    const auto schemaText = db.metadata()->customData()->value(SchemaKey);
+    const int schema = schemaText.toInt();
+    if (schema < LegacySchema || schema > CatalogSchema || schemaText != QString::number(schema)
         || !db.rootGroup()->children().isEmpty()) {
         error = message("This file is not a supported Vaultwerk catalog.");
         close();
@@ -364,6 +363,15 @@ bool CatalogStore::open(const QString& password, bool create, QString& error, co
             return false;
         }
         m_signInPolicy = policy.object();
+    }
+    if (db.metadata()->customData()->contains(BrowserKey)) {
+        const auto access = QJsonDocument::fromJson(db.metadata()->customData()->value(BrowserKey).toUtf8());
+        if (!access.isObject()) {
+            error = message("The catalog browser settings are damaged.");
+            close();
+            return false;
+        }
+        m_browserAccess = access.object();
     }
     const auto sharedId = db.metadata()->customData()->value(SharedVaultKey);
     const auto sharedDigest = db.metadata()->customData()->value(SharedDigestKey).toLatin1();
@@ -397,7 +405,7 @@ bool CatalogStore::open(const QString& password, bool create, QString& error, co
         for (const auto& field : Fields) {
             record.*(field.second) = entry->customData()->value(field.first);
         }
-        if (schema == LegacySchemaValue) {
+        if (schema == LegacySchema) {
             // Schema 1: one project, a rotated date plus a due date, no account concept. Persisted on the next save.
             const auto project = entry->customData()->value(LegacyProjectKey).trimmed();
             record.isAccount = record.type == TypeName::Password && !record.username.isEmpty()
@@ -432,6 +440,7 @@ bool CatalogStore::open(const QString& password, bool create, QString& error, co
         ids.insert(record.id);
         m_records.append(record);
     }
+    m_loadedSchema = schema;
     return true;
 }
 
@@ -440,6 +449,8 @@ void CatalogStore::close()
     m_records.clear();
     m_authenticator = {};
     m_signInPolicy = {};
+    m_browserAccess = {};
+    m_loadedSchema = 0;
     m_shared = {};
     m_key.clear();
     m_protectionBlob.clear();
@@ -639,6 +650,31 @@ bool CatalogStore::saveSignInPolicy(const QJsonObject& policy, QString& error)
     return false;
 }
 
+const QJsonObject& CatalogStore::browserAccess() const
+{
+    return m_browserAccess;
+}
+
+bool CatalogStore::saveBrowserAccess(const QJsonObject& access, QString& error)
+{
+    if (!isOpen()) {
+        error = message("Unlock the catalog before changing the browser connection.");
+        return false;
+    }
+    const auto previous = m_browserAccess;
+    m_browserAccess = access;
+    if (write(m_records, error)) {
+        return true;
+    }
+    m_browserAccess = previous;
+    return false;
+}
+
+int CatalogStore::loadedSchema() const
+{
+    return m_loadedSchema;
+}
+
 QByteArray CatalogStore::encryptedSnapshot(QString& error) const
 {
     QFile source(m_path);
@@ -733,7 +769,7 @@ bool CatalogStore::write(const QVector<CatalogRecord>& records, QString& error, 
     // All changes are staged in memory and published only after the KDBX commit succeeds.
     Database db;
     db.metadata()->setName(QStringLiteral("Vaultwerk Catalog"));
-    db.metadata()->customData()->set(SchemaKey, SchemaValue);
+    db.metadata()->customData()->set(SchemaKey, QString::number(CatalogSchema));
     if (!m_authenticator.isEmpty()) {
         db.metadata()->customData()->set(
             AuthenticatorKey, QString::fromUtf8(QJsonDocument(m_authenticator).toJson(QJsonDocument::Compact)));
@@ -741,6 +777,10 @@ bool CatalogStore::write(const QVector<CatalogRecord>& records, QString& error, 
     if (!m_signInPolicy.isEmpty()) {
         db.metadata()->customData()->set(
             SignInKey, QString::fromUtf8(QJsonDocument(m_signInPolicy).toJson(QJsonDocument::Compact)));
+    }
+    if (!m_browserAccess.isEmpty()) {
+        db.metadata()->customData()->set(
+            BrowserKey, QString::fromUtf8(QJsonDocument(m_browserAccess).toJson(QJsonDocument::Compact)));
     }
     if (!m_shared.generation.isNull()) {
         db.metadata()->customData()->set(SharedVaultKey, m_shared.generation.toString(QUuid::WithoutBraces));

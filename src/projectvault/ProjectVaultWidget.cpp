@@ -1510,6 +1510,11 @@ void ProjectVaultWidget::runAudit()
 
 void ProjectVaultWidget::saveBackup()
 {
+    saveBackupOf({});
+}
+
+void ProjectVaultWidget::saveBackupOf(const QByteArray& snapshot)
+{
     if (!m_store->isOpen()) {
         return;
     }
@@ -1534,13 +1539,28 @@ void ProjectVaultWidget::saveBackup()
     QString error;
     if (accepted && password != confirmation) {
         error = tr("The recovery passwords did not match.");
-    } else if (accepted && BackupService::save(path, password, *m_store, m_payloadDirectory, error)) {
+    } else if (accepted && BackupService::save(path, password, *m_store, m_payloadDirectory, error, snapshot)) {
         QMessageBox::information(this, tr("Backup saved"), tr("Encrypted backup saved to %1.").arg(path));
     }
     password.fill(QChar());
     confirmation.fill(QChar());
     if (!error.isEmpty()) {
         QMessageBox::warning(this, tr("Backup failed"), error);
+    }
+}
+
+void ProjectVaultWidget::offerUpgradeBackup(const QByteArray& snapshot)
+{
+    QMessageBox box(QMessageBox::Information, tr("Save a backup first?"),
+                    tr("Version 1.2 can't open this vault after your next change. Save a backup first?"),
+                    QMessageBox::NoButton, this);
+    auto* save = box.addButton(tr("Save backup"), QMessageBox::AcceptRole);
+    box.addButton(tr("Not now"), QMessageBox::RejectRole);
+    box.setDefaultButton(save);
+    box.exec();
+    // The vault can lock while this is open.
+    if (box.clickedButton() == save && m_store->isOpen()) {
+        saveBackupOf(snapshot);
     }
 }
 
@@ -1709,8 +1729,14 @@ void ProjectVaultWidget::unlockWith(QByteArray& secret)
     const bool opened = m_store->open(m_password->text(), m_createCatalog, error, secret);
     secret.fill(0);
     if (opened) {
+        // Taken before the unlock code, which is recorded in the catalog and so already saves it in the new schema.
+        QString unread;
+        const auto older = m_store->loadedSchema() < CatalogSchema ? m_store->encryptedSnapshot(unread) : QByteArray();
         if (!factorsFor(GatedAction::Unlock).contains(Factor::Authenticator) || verifyUnlockCode(error)) {
             enterWorkspace(false);
+            if (!older.isEmpty()) {
+                offerUpgradeBackup(older);
+            }
             return;
         }
         m_store->close();

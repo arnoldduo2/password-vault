@@ -91,6 +91,11 @@ bool validConsoleUrl(const QString& value);
 QString exportFileName(const CatalogRecord& record);
 bool isProductionEnvironment(const QString& environment);
 
+// The schema every save writes. 3 added OriginalName, 4 the payment fields, 5 the browser connection and the previous
+// passwords in the value stores. A build that only knows an older schema would drop them on its next save, so it must
+// refuse the file.
+constexpr int CatalogSchema = 5;
+
 class CatalogStore
 {
 public:
@@ -136,6 +141,11 @@ public:
     // Which factors each action asks for (see SignInPolicy.h); empty until the user saves a choice.
     const QJsonObject& signInPolicy() const;
     bool saveSignInPolicy(const QJsonObject& policy, QString& error);
+    // The browser connection: PIN hash, paired browsers and excluded sites (see BrowserAccess.h).
+    const QJsonObject& browserAccess() const;
+    bool saveBrowserAccess(const QJsonObject& access, QString& error);
+    // The schema the open catalog was read with; it becomes the newest one at the next save. 0 while closed.
+    int loadedSchema() const;
     const QVector<CatalogRecord>& records() const;
     const SharedVaultReference& sharedVault() const;
     QDir payloadDirectory() const;
@@ -154,6 +164,8 @@ private:
     QVector<CatalogRecord> m_records;
     QJsonObject m_authenticator;
     QJsonObject m_signInPolicy;
+    QJsonObject m_browserAccess;
+    int m_loadedSchema = 0;
     SharedVaultReference m_shared;
 };
 } // namespace ProjectVault
