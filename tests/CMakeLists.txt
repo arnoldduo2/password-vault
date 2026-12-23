@@ -277,6 +277,14 @@ if(WIN32)
     add_unit_test(NAME testprojectvaultcloudtransfer
             SOURCES projectvault/TestCloudBackupTransfer.cpp ../src/projectvault/CloudBackupTransfer.cpp
             LIBS Qt6::Core)
+    add_unit_test(NAME testprojectvaultbridge
+            SOURCES projectvault/TestBridge.cpp ../src/projectvault/BridgeProtocol.cpp
+                    ../src/projectvault/BridgeServer.cpp ../src/projectvault/BrowserRegistration.cpp
+            LIBS Qt6::Core Qt6::Network Qt6::Test Advapi32)
+    target_include_directories(testprojectvaultbridge PRIVATE ../src)
+    target_compile_definitions(testprojectvaultbridge PRIVATE VAULTWERK_BRIDGE="$<TARGET_FILE:vaultwerk-bridge>"
+            VAULTWERK_EXTENSION="${CMAKE_SOURCE_DIR}/extension")
+    add_dependencies(testprojectvaultbridge vaultwerk-bridge)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
         set(vaultwerk_gateway_test "${CMAKE_CURRENT_SOURCE_DIR}/projectvault/test_mystorage_gateway.py")

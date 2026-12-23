@@ -1,0 +1,102 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-only
+ */
+
+#include "BrowserRegistration.h"
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QSaveFile>
+#include <QStandardPaths>
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <algorithm>
+#include <string>
+
+namespace ProjectVault
+{
+namespace
+{
+const auto HostName = QStringLiteral("com.vaultwerk.bridge");
+// Follows from "key" in extension/manifest.json.
+const auto ExtensionId = QStringLiteral("agnnphjoeifpghfioeffabcnmheopjng");
+constexpr Browser AllBrowsers[] = {Browser::Chrome, Browser::Edge, Browser::Brave};
+
+std::wstring registryKey(Browser browser, const QString& root)
+{
+    const auto vendor = browser == Browser::Chrome ? QStringLiteral("Google\\Chrome")
+                        : browser == Browser::Edge ? QStringLiteral("Microsoft\\Edge")
+                                                   : QStringLiteral("BraveSoftware\\Brave-Browser");
+    return QStringLiteral("%1\\%2\\NativeMessagingHosts\\%3").arg(root, vendor, HostName).toStdWString();
+}
+
+QString manifestPath()
+{
+    return QDir(QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation))
+        .filePath(QStringLiteral("Vaultwerk/browser/%1.json").arg(HostName));
+}
+
+bool isRegistered(Browser browser, const QString& root)
+{
+    return RegGetValueW(HKEY_CURRENT_USER, registryKey(browser, root).c_str(), nullptr, RRF_RT_REG_SZ, nullptr, nullptr,
+                        nullptr)
+           == ERROR_SUCCESS;
+}
+} // namespace
+
+QByteArray hostManifest(const QString& bridgePath)
+{
+    const QJsonObject manifest{
+        {QStringLiteral("name"), HostName},
+        {QStringLiteral("description"), QStringLiteral("Connects the Vaultwerk extension to Vaultwerk")},
+        {QStringLiteral("path"), QDir::toNativeSeparators(bridgePath)},
+        {QStringLiteral("type"), QStringLiteral("stdio")},
+        {QStringLiteral("allowed_origins"), QJsonArray{QStringLiteral("chrome-extension://%1/").arg(ExtensionId)}}};
+    return QJsonDocument(manifest).toJson();
+}
+
+bool registerBrowser(Browser browser, const QString& bridgePath, QString& error, const QString& root)
+{
+    const auto path = manifestPath();
+    const auto manifest = hostManifest(bridgePath);
+    QSaveFile file(path);
+    if (!QDir().mkpath(QFileInfo(path).absolutePath()) || !file.open(QIODevice::WriteOnly)
+        || file.write(manifest) != manifest.size() || !file.commit()) {
+        error = QCoreApplication::translate("BrowserRegistration", "The browser connection file could not be written.");
+        return false;
+    }
+    const auto value = QDir::toNativeSeparators(path).toStdWString();
+    HKEY key = nullptr;
+    bool written = RegCreateKeyExW(HKEY_CURRENT_USER, registryKey(browser, root).c_str(), 0, nullptr,
+                                   REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &key, nullptr)
+                   == ERROR_SUCCESS;
+    if (written) {
+        written = RegSetValueExW(key, nullptr, 0, REG_SZ, reinterpret_cast<const BYTE*>(value.c_str()),
+                                 static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t)))
+                  == ERROR_SUCCESS;
+        RegCloseKey(key);
+    }
+    if (!written) {
+        error = QCoreApplication::translate("BrowserRegistration", "The browser could not be registered with Windows.");
+    }
+    return written;
+}
+
+void unregisterBrowser(Browser browser, const QString& root)
+{
+    RegDeleteTreeW(HKEY_CURRENT_USER, registryKey(browser, root).c_str());
+    if (std::none_of(std::begin(AllBrowsers), std::end(AllBrowsers),
+                     [&root](Browser other) { return isRegistered(other, root); })) {
+        QFile::remove(manifestPath());
+    }
+}
+} // namespace ProjectVault

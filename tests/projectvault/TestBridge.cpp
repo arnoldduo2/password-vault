@@ -1,0 +1,413 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-only
+ */
+
+#include "projectvault/BridgeProtocol.h"
+#include "projectvault/BridgeServer.h"
+#include "projectvault/BrowserRegistration.h"
+
+#include <QCoreApplication>
+#include <QCryptographicHash>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QLocalSocket>
+#include <QProcess>
+#include <QSettings>
+#include <QSignalSpy>
+#include <QStandardPaths>
+#include <QTemporaryDir>
+#include <QTest>
+#include <QTimer>
+#include <QUuid>
+#include <QtEndian>
+
+using namespace ProjectVault;
+
+namespace
+{
+QByteArray withLength(const QByteArray& body, quint32 length)
+{
+    QByteArray bytes(4, 0);
+    qToLittleEndian(length, bytes.data());
+    return bytes + body;
+}
+
+QByteArray raw(const QByteArray& body)
+{
+    return withLength(body, static_cast<quint32>(body.size()));
+}
+
+QJsonObject request(int id, const QString& type)
+{
+    return {{QStringLiteral("v"), BridgeVersion}, {QStringLiteral("id"), id}, {QStringLiteral("type"), type}};
+}
+
+QString testPipe()
+{
+    return QStringLiteral("vaultwerk-test-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+}
+
+// A helper started as a browser does it: requests on its standard input, answers on its standard output.
+class Helper
+{
+public:
+    explicit Helper(const QString& program = QStringLiteral(VAULTWERK_BRIDGE))
+    {
+        m_process.start(program, {});
+    }
+    ~Helper()
+    {
+        m_process.kill();
+        m_process.waitForFinished();
+    }
+    QProcess& process()
+    {
+        return m_process;
+    }
+    void send(const QByteArray& bytes)
+    {
+        m_process.write(bytes);
+    }
+    std::optional<QJsonObject> next()
+    {
+        std::optional<QJsonObject> message;
+        QElapsedTimer timer;
+        timer.start();
+        while (!(message = m_reader.next()) && timer.elapsed() < 8000) {
+            QTest::qWait(10);
+            m_reader.feed(m_process.readAllStandardOutput());
+        }
+        return message;
+    }
+    QString error(int id, const QString& type)
+    {
+        send(frame(request(id, type)));
+        const auto reply = next();
+        return reply && reply->value(QStringLiteral("id")) == id && !reply->value(QStringLiteral("ok")).toBool()
+                   ? reply->value(QStringLiteral("error")).toString()
+                   : QStringLiteral("no error reply");
+    }
+
+private:
+    QProcess m_process;
+    FrameReader m_reader;
+};
+
+// A copy of this program named vaultwerk.exe stands in for the application beside a copy of the helper.
+int standInForVaultwerk()
+{
+    BridgeServer server([](quint32 pid) { return isNeighbour(pid, QStringLiteral("vaultwerk-bridge.exe")); });
+    QObject::connect(&server, &BridgeServer::received, &server, [&server](quint64 client, QJsonObject message) {
+        const auto type = message.value(QStringLiteral("type")).toString();
+        if (type == QStringLiteral("quit")) {
+            QCoreApplication::quit();
+            return;
+        }
+        message.insert(QStringLiteral("ok"), true);
+        server.reply(client, message);
+        if (type == QStringLiteral("event")) {
+            server.broadcast({{QStringLiteral("v"), BridgeVersion}, {QStringLiteral("event"), QStringLiteral("state")}});
+        }
+    });
+    QTimer::singleShot(30000, QCoreApplication::instance(), &QCoreApplication::quit);
+    return server.listen(bridgePipeName()) ? QCoreApplication::exec() : 1;
+}
+} // namespace
+
+class TestBridge : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void readsFrames();
+    void refusesBadFrames_data();
+    void refusesBadFrames();
+    void limitsWhatItWrites();
+    void disconnectsAnUntrustedProgram();
+    void repliesOnlyToTheClient();
+    void disconnectsAClientThatSendsGarbage();
+    void helperAnswersWithoutVaultwerk();
+    void helperRefusesAnotherServer();
+    void helperRelaysToItsOwnVaultwerk();
+    void registersABrowser();
+    void allowsOnlyOurExtension();
+};
+
+void TestBridge::readsFrames()
+{
+    const auto first = request(1, QStringLiteral("status"));
+    const QJsonObject second{{QStringLiteral("name"), QString::fromUtf8("M\xc3\xbcller \xe2\x82\xac")}};
+
+    FrameReader single;
+    const auto bytes = frame(first);
+    for (qsizetype i = 0; i < bytes.size(); ++i) {
+        QVERIFY(!single.next());
+        single.feed(bytes.mid(i, 1));
+    }
+    QCOMPARE(single.next().value(), first);
+    QVERIFY(!single.next());
+    QVERIFY(!single.failed());
+
+    FrameReader both;
+    both.feed(frame(first) + frame(second));
+    QCOMPARE(both.next().value(), first);
+    QCOMPARE(both.next().value(), second);
+    QVERIFY(!both.next());
+
+    FrameReader cut;
+    cut.feed(bytes.chopped(1));
+    QVERIFY(!cut.next());
+    QVERIFY(!cut.failed());
+}
+
+void TestBridge::refusesBadFrames_data()
+{
+    QTest::addColumn<QByteArray>("bytes");
+    QTest::newRow("too long") << withLength("{}", MaxFrame + 1);
+    QTest::newRow("longest length") << withLength("{}", 0xffffffff);
+    QTest::newRow("empty") << withLength({}, 0);
+    QTest::newRow("invalid UTF-8") << raw("{\"type\":\"\xff\xfe\"}");
+    QTest::newRow("array") << raw("[1]");
+    QTest::newRow("not JSON") << raw("hello");
+    QTest::newRow("two objects") << raw("{}{}");
+}
+
+void TestBridge::refusesBadFrames()
+{
+    QFETCH(QByteArray, bytes);
+    FrameReader reader;
+    reader.feed(bytes);
+    QVERIFY(!reader.next());
+    QVERIFY(reader.failed());
+    // Nothing after it is trusted, because the start of the next frame is not known.
+    reader.feed(frame(request(1, QStringLiteral("status"))));
+    QVERIFY(!reader.next());
+}
+
+void TestBridge::limitsWhatItWrites()
+{
+    const auto key = QStringLiteral("a");
+    const auto overhead = frame({{key, QString()}}).size() - 4;
+    const auto fits = frame({{key, QString(MaxFrame - overhead, QLatin1Char('x'))}});
+    QCOMPARE(fits.size(), static_cast<qsizetype>(MaxFrame) + 4);
+    FrameReader reader;
+    reader.feed(fits);
+    QVERIFY(reader.next());
+    QVERIFY(frame({{key, QString(MaxFrame - overhead + 1, QLatin1Char('x'))}}).isEmpty());
+}
+
+void TestBridge::disconnectsAnUntrustedProgram()
+{
+    quint32 asked = 0;
+    BridgeServer server([&asked](quint32 pid) {
+        asked = pid;
+        return false;
+    });
+    QSignalSpy received(&server, &BridgeServer::received);
+    const auto name = testPipe();
+    QVERIFY(server.listen(name));
+    QLocalSocket client;
+    client.connectToServer(name);
+    client.write(frame(request(1, QStringLiteral("status"))));
+    QTRY_COMPARE(client.state(), QLocalSocket::UnconnectedState);
+    QCOMPARE(asked, static_cast<quint32>(QCoreApplication::applicationPid()));
+    QCOMPARE(received.count(), 0);
+    QCOMPARE(QFileInfo(programPath(asked)), QFileInfo(QCoreApplication::applicationFilePath()));
+}
+
+void TestBridge::repliesOnlyToTheClient()
+{
+    BridgeServer server([](quint32) { return true; });
+    QSignalSpy received(&server, &BridgeServer::received);
+    QSignalSpy left(&server, &BridgeServer::left);
+    const auto name = testPipe();
+    QVERIFY(server.listen(name));
+    QLocalSocket one;
+    QLocalSocket two;
+    one.connectToServer(name);
+    one.write(frame(request(1, QStringLiteral("status"))));
+    QTRY_COMPARE(received.count(), 1);
+    two.connectToServer(name);
+    two.write(frame(request(2, QStringLiteral("status"))));
+    QTRY_COMPARE(received.count(), 2);
+    const auto first = received.at(0).at(0).toULongLong();
+    const auto second = received.at(1).at(0).toULongLong();
+    QVERIFY(first != second);
+
+    const QJsonObject answer{{QStringLiteral("id"), 2}};
+    server.reply(second, answer);
+    QTRY_VERIFY(two.bytesAvailable() > 0);
+    QTest::qWait(50);
+    QCOMPARE(one.bytesAvailable(), 0);
+    FrameReader reader;
+    reader.feed(two.readAll());
+    QCOMPARE(reader.next().value(), answer);
+
+    server.broadcast({{QStringLiteral("event"), QStringLiteral("state")}});
+    QTRY_VERIFY(one.bytesAvailable() > 0);
+    QTRY_VERIFY(two.bytesAvailable() > 0);
+
+    one.disconnectFromServer();
+    QTRY_COMPARE(left.count(), 1);
+    QCOMPARE(left.at(0).at(0).toULongLong(), first);
+    server.reply(first, answer);
+    server.close();
+    QTRY_COMPARE(two.state(), QLocalSocket::UnconnectedState);
+}
+
+void TestBridge::disconnectsAClientThatSendsGarbage()
+{
+    BridgeServer server([](quint32) { return true; });
+    QSignalSpy received(&server, &BridgeServer::received);
+    QSignalSpy left(&server, &BridgeServer::left);
+    const auto name = testPipe();
+    QVERIFY(server.listen(name));
+    QLocalSocket client;
+    client.connectToServer(name);
+    client.write(raw("[1]") + frame(request(1, QStringLiteral("status"))));
+    QTRY_COMPARE(client.state(), QLocalSocket::UnconnectedState);
+    QCOMPARE(received.count(), 0);
+    QTRY_COMPARE(left.count(), 1);
+}
+
+void TestBridge::helperAnswersWithoutVaultwerk()
+{
+    Helper helper;
+    QVERIFY(helper.process().waitForStarted());
+    QCOMPARE(helper.error(7, QStringLiteral("status")), QStringLiteral("notRunning"));
+    QCOMPARE(helper.error(8, QStringLiteral("fill")), QStringLiteral("notRunning"));
+    helper.process().closeWriteChannel();
+    QTRY_COMPARE_WITH_TIMEOUT(helper.process().state(), QProcess::NotRunning, 1000);
+
+    Helper broken;
+    broken.send(raw("[1]"));
+    QTRY_COMPARE_WITH_TIMEOUT(broken.process().state(), QProcess::NotRunning, 3000);
+    QVERIFY(broken.process().readAllStandardOutput().isEmpty());
+}
+
+void TestBridge::helperRefusesAnotherServer()
+{
+    // This test is not the vaultwerk.exe beside the helper.
+    BridgeServer server([](quint32) { return true; });
+    QSignalSpy received(&server, &BridgeServer::received);
+    QVERIFY(server.listen(bridgePipeName()));
+    Helper helper;
+    QCOMPARE(helper.error(1, QStringLiteral("status")), QStringLiteral("notRunning"));
+    QCOMPARE(received.count(), 0);
+}
+
+void TestBridge::helperRelaysToItsOwnVaultwerk()
+{
+    QTemporaryDir folder;
+    const QDir directory(folder.path());
+    const auto bridge = directory.filePath(QStringLiteral("vaultwerk-bridge.exe"));
+    QVERIFY(QFile::copy(QStringLiteral(VAULTWERK_BRIDGE), bridge));
+    QVERIFY(QFile::copy(QCoreApplication::applicationFilePath(), directory.filePath(QStringLiteral("vaultwerk.exe"))));
+
+    Helper helper(bridge);
+    QCOMPARE(helper.error(1, QStringLiteral("status")), QStringLiteral("notRunning"));
+    helper.send(frame(request(2, QStringLiteral("launch"))));
+    auto reply = helper.next();
+    QVERIFY(reply);
+    QCOMPARE(reply->value(QStringLiteral("id")).toInt(), 2);
+    QVERIFY(reply->value(QStringLiteral("ok")).toBool());
+
+    // The helper connects by itself at the next request once the program listens.
+    auto status = request(3, QStringLiteral("status"));
+    status.insert(QStringLiteral("name"), QString::fromUtf8("\xe2\x82\xac"));
+    QElapsedTimer timer;
+    timer.start();
+    do {
+        QTest::qWait(50);
+        helper.send(frame(status));
+        reply = helper.next();
+    } while (reply && !reply->value(QStringLiteral("ok")).toBool() && timer.elapsed() < 10000);
+    status.insert(QStringLiteral("ok"), true);
+    QCOMPARE(reply.value_or(QJsonObject()), status);
+
+    helper.send(frame(request(4, QStringLiteral("event"))));
+    QCOMPARE(helper.next().value_or(QJsonObject()).value(QStringLiteral("id")).toInt(), 4);
+    QCOMPARE(helper.next().value_or(QJsonObject()).value(QStringLiteral("event")).toString(), QStringLiteral("state"));
+
+    // An update can replace the helper soon after Vaultwerk closes, although the browser still holds it open.
+    helper.send(frame(request(5, QStringLiteral("quit"))));
+    QTRY_COMPARE_WITH_TIMEOUT(helper.process().state(), QProcess::NotRunning, 1500);
+    // QTRY_VERIFY asks once more after success, so it can't hold remove() alone.
+    QTRY_VERIFY(!QFile::exists(bridge) || QFile::remove(bridge));
+}
+
+void TestBridge::registersABrowser()
+{
+    // A private registry path: the browsers never look there.
+    const auto root = QStringLiteral("Software\\VaultwerkTest-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const auto key = [&root](const QString& vendor) {
+        return QStringLiteral("HKEY_CURRENT_USER\\") + root + vendor
+               + QStringLiteral("\\NativeMessagingHosts\\com.vaultwerk.bridge");
+    };
+    const auto value = [&key](const QString& vendor) {
+        return QSettings(key(vendor), QSettings::NativeFormat).value(QStringLiteral(".")).toString();
+    };
+    const auto bridge = QStringLiteral("C:/Program Files/Vaultwerk/vaultwerk-bridge.exe");
+    QString error;
+    QVERIFY2(registerBrowser(Browser::Chrome, bridge, error, root), qPrintable(error));
+    QVERIFY2(registerBrowser(Browser::Edge, bridge, error, root), qPrintable(error));
+    QVERIFY2(registerBrowser(Browser::Brave, bridge, error, root), qPrintable(error));
+
+    const auto manifest = value(QStringLiteral("\\Google\\Chrome"));
+    QVERIFY(manifest.endsWith(QStringLiteral("\\Vaultwerk\\browser\\com.vaultwerk.bridge.json")));
+    QCOMPARE(value(QStringLiteral("\\Microsoft\\Edge")), manifest);
+    QCOMPARE(value(QStringLiteral("\\BraveSoftware\\Brave-Browser")), manifest);
+    QFile file(manifest);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    const auto host = QJsonDocument::fromJson(file.readAll()).object();
+    file.close();
+    QCOMPARE(host.value(QStringLiteral("name")).toString(), QStringLiteral("com.vaultwerk.bridge"));
+    QCOMPARE(host.value(QStringLiteral("type")).toString(), QStringLiteral("stdio"));
+    QCOMPARE(host.value(QStringLiteral("path")).toString(), QDir::toNativeSeparators(bridge));
+
+    unregisterBrowser(Browser::Chrome, root);
+    QVERIFY(value(QStringLiteral("\\Google\\Chrome")).isEmpty());
+    QCOMPARE(value(QStringLiteral("\\Microsoft\\Edge")), manifest);
+    QVERIFY(QFile::exists(manifest));
+    unregisterBrowser(Browser::Edge, root);
+    unregisterBrowser(Browser::Brave, root);
+    // The last browser takes the manifest with it.
+    QVERIFY(!QFile::exists(manifest));
+    QSettings(QStringLiteral("HKEY_CURRENT_USER\\Software"), QSettings::NativeFormat).remove(root.section(QLatin1Char('\\'), 1));
+}
+
+void TestBridge::allowsOnlyOurExtension()
+{
+    QFile file(QStringLiteral(VAULTWERK_EXTENSION "/manifest.json"));
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    const auto extension = QJsonDocument::fromJson(file.readAll()).object();
+    const auto key = QByteArray::fromBase64(extension.value(QStringLiteral("key")).toString().toLatin1());
+    QVERIFY(!key.isEmpty());
+    // A browser derives the ID from the key: half of its SHA-256, written with the letters a to p.
+    QString id;
+    for (const char digit : QCryptographicHash::hash(key, QCryptographicHash::Sha256).first(16).toHex()) {
+        id += QLatin1Char(static_cast<char>('a' + QByteArray("0123456789abcdef").indexOf(digit)));
+    }
+    const auto origins = QJsonDocument::fromJson(hostManifest(QStringLiteral("C:/x.exe")))
+                             .object()
+                             .value(QStringLiteral("allowed_origins"))
+                             .toArray();
+    QCOMPARE(origins, QJsonArray{QStringLiteral("chrome-extension://%1/").arg(id)});
+}
+
+int main(int argc, char* argv[])
+{
+    QCoreApplication app(argc, argv);
+    if (QFileInfo(QCoreApplication::applicationFilePath()).completeBaseName() == QStringLiteral("vaultwerk")) {
+        return standInForVaultwerk();
+    }
+    // Keeps the host manifest out of the real application data.
+    QStandardPaths::setTestModeEnabled(true);
+    TestBridge test;
+    return QTest::qExec(&test, argc, argv);
+}
+#include "TestBridge.moc"

@@ -1,0 +1,48 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-only
+ */
+
+#ifndef PROJECTVAULT_BRIDGEPROTOCOL_H
+#define PROJECTVAULT_BRIDGEPROTOCOL_H
+
+#include <QByteArray>
+#include <QJsonObject>
+#include <QString>
+
+#include <optional>
+
+// What Vaultwerk and its browser helper (vaultwerk-bridge.exe) agree on. Qt Core only: the helper links nothing of the vault.
+namespace ProjectVault
+{
+constexpr int BridgeVersion = 1;
+constexpr quint32 MaxFrame = 65536;
+
+// A message as a 4-byte little-endian length and UTF-8 JSON, the form browsers use too. Empty when over MaxFrame.
+QByteArray frame(const QJsonObject& message);
+// The answer to `request` that says why it was not done.
+QJsonObject errorReply(const QJsonObject& request, const QString& code);
+
+// Takes the bytes of a stream as they come and gives back whole messages.
+class FrameReader
+{
+public:
+    void feed(const QByteArray& bytes);
+    std::optional<QJsonObject> next();
+    // After anything that is not a JSON object of an allowed size nothing more is read: close the connection.
+    bool failed() const;
+
+private:
+    QByteArray m_buffer;
+    bool m_failed = false;
+};
+
+// "vaultwerk-bridge-" and the user's SID; empty when Windows does not tell it.
+QString bridgePipeName();
+
+// The full path of a running program; empty when it can't be asked.
+QString programPath(quint32 pid);
+// Whether that process runs the program `fileName` from this program's own folder.
+bool isNeighbour(quint32 pid, const QString& fileName);
+} // namespace ProjectVault
+
+#endif

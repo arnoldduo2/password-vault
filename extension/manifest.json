@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "Vaultwerk",
+  "version": "1.3.0",
+  "description": "Fills and saves website logins from the Vaultwerk vault on this PC.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAru/V3NrZe5+z8dOTT9btoUfAYyg8Q3heZUZZIVuCBIkFFwy92c7xV1Kl6+DB2FNIatOAHn5CjsuKtXDyNghUbf1LJ36H58oFQHL7mQBeGHeshFweBX4KIaNayUp+VkoY0orDwgQ4u4VpzchfsAplwJQ7wsiAJyaiDuqRUwxQL1n94kBEM7x66AQcx02Jty2jkZgj75gMUcnjPaVpGETzmznYYQnYUWVqI488WCdUsvpmtTTZmDfsGxD+IM7fTXif7fvwXEb48Ke0OUd1pUc2l1pujLDUwM841xayrYz03O1yoTxAZjMHs70BW+z1hLofesGQkA4K6KYxhAllF+YUHwIDAQAB",
+  "minimum_chrome_version": "127",
+  "permissions": ["nativeMessaging", "storage", "privacy"],
+  "background": { "service_worker": "worker.js", "type": "module" },
+  "action": { "default_popup": "popup.html", "default_title": "Vaultwerk" }
+}
