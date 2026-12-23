@@ -35,6 +35,7 @@ add_library(vaultwerk_ui STATIC
     RecordDialog.cpp
     SettingsPage.cpp
     SignInPolicy.cpp
+    SiteMatch.cpp
     Toast.cpp
     UpdateCore.cpp
     UpdateDialog.cpp
