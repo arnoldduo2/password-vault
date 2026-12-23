@@ -14,7 +14,7 @@
 
 - 1.2.0 ships first. Work on branch `feat/v1.3`, cut from `feat/v1.2`. Version `1.3.0`, catalog schema `5`; schemas 1 to 4 still open.
 - The browser connection is off until it is turned on in Settings. With it off, closing, locking and quitting behave exactly as in 1.2.
-- Browser access ends when Windows locks or sleeps, and 4 hours after the last master password unlock at the latest.
+- Browser access ends when Windows locks or sleeps, and 4 hours after the last master password unlock at the latest, time asleep included. A sleep that Windows does not announce (Modern Standby) ends it when the PC wakes.
 - Each fill: Vaultwerk PIN, then Windows Hello. No Hello: master password instead of both. Three wrong PINs in a row lock everything.
 - Vaultwerk PIN: at least 6 digits, stored only as a salted Argon2id hash inside the catalog.
 - `https` only. A password never leaves the broker without an approval for that one record and that site.
@@ -62,12 +62,23 @@ Frames are a 4-byte little-endian length and UTF-8 JSON, the same on stdio and t
 | `find` | `origin`, `tab` | `accounts: [{handle, name, username, host, sameHost, hasCode}]` |
 | `fill` | `handle` | `username`, `password`, `codeHandle` if a seed is linked |
 | `code` | `handle` | `code`, `validUntil` |
-| `check` | `origin`, `username`, `password` | `result`: `new`, `changed`, `same`, `never` |
-| `save` | `origin`, `username`, `password` | `result`: `saved`, `updated` |
+| `check` | `origin`, `username`, `password` | `result`: `new`, `changed`, `same`, `never`, `choose` |
+| `save` | `origin`, `username`, `password`, and at most one of `handle` and `asNew: true` | `result`: `saved`, `updated`, `choose` |
 | `never` | `origin` | `ok` |
 | `generate` | none | `password` |
 
-Error codes: `badRequest`, `notPaired`, `notRunning`, `locked`, `busy`, `expired`, `cancelled`, `limit`, `failed`.
+Error codes: `badRequest`, `notPaired`, `notRunning`, `locked`, `busy`, `expired`, `cancelled`, `limit`, `ownVault`, `failed`. `ownVault`: the login is meant to have its own password but has no value yet, so the browser can't save it. Show "Store this password in Vaultwerk itself."
+
+**`check` and `save` with a known user name.** Logins count as known when their user name is the same (without case) and they are of this host, or, if there are none, of other hosts of the domain.
+
+| Known logins | `check`, password differs | `save` without a choice |
+|---|---|---|
+| none | `new` | saves a new login, `saved` |
+| one, of this host | `changed` | asks for the PIN, `updated` |
+| several of this host | `choose`, `canAdd: false` | changes nothing, `choose` |
+| any number, of other hosts of the domain | `choose`, `canAdd: true` | changes nothing, `choose` |
+
+`check` answers `same` when any of these logins holds the password. A `choose` reply also has `accounts: [{handle, name, username, host, sameHost}]` and `canAdd`. The extension repeats `save` with what the user chose: `handle` updates that login (PIN, the old password is kept), and `asNew: true` saves a new login for this host (no PIN; only where `canAdd` is true, otherwise the answer is `choose` again). Such a handle works once, for 2 minutes, for the same browser, host and user name, and does not fill; a handle from `find` does not save. After `expired`, send `save` without a choice to get new handles.
 
 ---
 
@@ -219,7 +230,7 @@ class KeyAccess { public: explicit KeyAccess(CatalogStore&); QSharedPointer<cons
 
 **Interfaces, consumes:** Tasks 1 to 5. **Produces:**
 ```cpp
-struct ApprovalRequest { QString site; QString storedSite; QString account; bool needsOwnPassword; };
+struct ApprovalRequest { QString site; QString storedSite; QString name; QString account; bool needsOwnPassword; bool update; bool replaces; };
 class BrowserPrompt { public: virtual ~BrowserPrompt() = default;          // the real one is a window, tests use a fake
     virtual std::optional<QString> pin(const ApprovalRequest&, const QString& problem) = 0;
     virtual std::optional<QString> masterPassword(const QString& reason, const QString& problem) = 0;
@@ -236,14 +247,14 @@ class BrowserBroker : public QObject { public:
   - `fill` asks for PIN, then Hello, then returns one login; the order is checked;
   - a handle works once, only for the client that got it, and for 2 minutes; otherwise `expired`;
   - three wrong PINs lock the window and the session; two wrong and one right resets the count;
-  - Hello cancelled gives `cancelled`; Hello unavailable asks for the master password instead of the PIN;
+  - Hello cancelled gives `cancelled`; Hello unavailable asks for the master password instead of the PIN; a missing Hello key is made after the PIN; any other Hello failure asks for the master password and says why;
   - an item with its own password also asks for that password;
   - locking during the PIN, during Hello and during the read each gives `locked` and no password;
   - `unlock` shows the window's unlock page; when the window is open but the 4 hours are over, it asks for the master password and calls `renew`;
   - a second request during an approval gives `busy`; a client that leaves dismisses its prompt.
 - [ ] **Step 2: Run.** Expected: does not build.
-- [ ] **Step 3: Implement.** Match again in the broker with `matchSite`. When the connection is turned on, make the Hello key with `sign(challenge, true, error)`, because a vault without Hello protection has none yet. Wipe values after the reply is written.
-- [ ] **Step 4: Approval window.** Title "Fill a login"; site, account, and for `SameDomain` the line "Saved for %1, this page is %2." It stays on top. Escape cancels.
+- [ ] **Step 3: Implement.** Match again in the broker with `matchSite`. When the connection is turned on, make the Hello key with `sign(challenge, true, error)`, because a vault without Hello protection has none yet. Creating it never replaces an existing key, which can protect the vault itself (`FailIfExists`, and only after `NotFound`). After a reply is written, wipe what can be reached: the value read, the password and token in the request and the reply, and the message bytes. Not reachable are the buffers of the pipe, the JSON reader and writer, Qt's input field and the browser.
+- [ ] **Step 4: Approval window.** Title "Fill a login"; site, the login's name, account, and for `SameDomain` the line "Saved for %1, this page is %2." It stays on top. Escape cancels.
 - [ ] **Step 5: Run.** Expected: PASS. **Step 6: Commit** "Approve and send one login to a paired browser".
 
 ### Task 7: Checking and saving in the app
@@ -255,6 +266,9 @@ class BrowserBroker : public QObject { public:
   - `check` for an item with its own password answers `changed` without opening it;
   - `save` of a new login asks nothing and creates an account named after the host, in the Standard tier, with the page's origin as its address;
   - `save` of a known login asks for the PIN, keeps the old password and sets the updated date;
+  - several logins with one user name, and logins of another host of the domain, give `choose` (see "Messages"); `save` without a choice then changes nothing, `handle` updates that one, `asNew` adds one; a check of several logins counts as one guess for each;
+  - an item marked "Independent vault" without a value gives `ownVault`;
+  - the window replacing the same item during the save keeps its file, and the browser gets `busy`;
   - an empty password, one over 4096 characters, or `http` gives `badRequest`;
   - while `windowBusy()` is true `save` gives `busy` and changes nothing;
   - a new login appears in an open window without unlocking again;
@@ -270,8 +284,8 @@ class BrowserBroker : public QObject { public:
 **Produces:** `transport.js`: `request(type, fields) -> Promise<reply>`, `onState(callback)`. Tests copy the extension to a temporary folder and replace only `transport.js` with a fake.
 
 - [ ] **Step 1: Ask the owner** before downloading Playwright and its Chromium into `tests/extension`.
-- [ ] **Step 2: Write failing tests:** the popup shows "Vaultwerk is not running" with "Start Vaultwerk", "Connect this browser", "Unlock Vaultwerk", or "Connected"; a reply that does not come within 5 seconds (2 minutes for `pair`, `fill`, `code` and `save`) shows an error; after the helper leaves, the next attempt is at the user's next action or after 30 seconds; after the worker restarts the browser is still paired.
-- [ ] **Step 3: Implement.** Only the pairing token goes into `chrome.storage.local`.
+- [ ] **Step 2: Write failing tests:** the popup shows "Vaultwerk is not running" with "Start Vaultwerk", "Connect this browser", "Unlock Vaultwerk", or "Connected"; a reply that does not come within 5 seconds (2 minutes for `pair`, `fill`, `code` and `save`) shows an error; after the helper leaves, the next attempt is at the user's next action or after 30 seconds; after the worker restarts the browser is still paired; a `choose` reply reaches the caller of `request` as a normal reply with its accounts, and `ownVault` as an error.
+- [ ] **Step 3: Implement.** Only the pairing token goes into `chrome.storage.local`, never a handle. Task 10 shows its save prompt in this popup, so keep the connection view and the prompt apart.
 - [ ] **Step 4: Run** `npx playwright test connection.spec.js` in `tests/extension`. Expected: PASS. **Step 5: Commit** "Show the connection in the extension".
 
 ### Task 9: Finding forms and filling
@@ -283,7 +297,7 @@ class BrowserBroker : public QObject { public:
 - [ ] **Step 1: Write failing tests** on local pages (login; username only; sign-up with confirmation; change password with three fields; password shown as text; form added after loading; form in an open shadow root; form in a frame from another site; hidden decoy password field):
   - the mark appears on login and username fields only, never in the other site's frame or on the decoy;
   - nothing is requested until the mark is clicked;
-  - the list shows account names and the full host for another host of the same domain;
+  - the list shows account names and the full host for another host of the same domain (Task 10 uses the same rows for its choice, but the handles are not interchangeable);
   - choosing one fills user name and password, and does not submit;
   - a page that redraws its inputs from its own state keeps the filled value;
   - the tab going to another site before the reply arrives discards it;
@@ -298,6 +312,10 @@ class BrowserBroker : public QObject { public:
 
 - [ ] **Step 1: Write failing tests:**
   - sign-up, login and change password offer "Save this password to Vaultwerk?" or "Update password for %1?" after a page load and after a form that disappears without one;
+  - `choose` with `canAdd` shows both buttons, "Save as a new login" and "Update the saved one", with the name and full host of the saved login; the first sends `asNew: true`, the second the login's `handle`; with several saved logins the user picks one before "Update the saved one" works;
+  - `choose` without `canAdd` shows the logins by name and only "Update the saved one";
+  - closing the prompt without a choice sends no `save`; when `save` itself answers `choose`, the choice is shown and the password is kept; `expired` gets new handles with a `save` without a choice and shows the choice again;
+  - `ownVault` shows "Store this password in Vaultwerk itself." and drops the password;
   - a form still showing its password field 3 seconds after submitting is not offered;
   - a user name entered on the previous step is offered with the password, for the same tab and site, for 5 minutes;
   - `same` and `never` show nothing; "Never here" sends `never`; "Not now" drops the password;

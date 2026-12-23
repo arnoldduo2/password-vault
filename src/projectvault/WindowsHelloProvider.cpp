@@ -75,8 +75,11 @@ public:
         }
     }
 
-    QByteArray sign(const QByteArray& challenge, bool create, QString& error) override
+    QByteArray sign(const QByteArray& challenge, bool create, QString& error, bool* cancelled) override
     {
+        if (cancelled) {
+            *cancelled = false;
+        }
         error = unavailableReason();
         if (!error.isEmpty()) {
             return {};
@@ -84,6 +87,7 @@ public:
         focusPrompt();
         QByteArray signature;
         QString failure;
+        bool byUser = false;
         AsyncTask::runAndWaitForFuture([&] {
             try {
                 auto copy = challenge;
@@ -100,16 +104,16 @@ public:
                     return false;
                 }
                 if (opened.Status() != KeyCredentialStatus::Success) {
-                    failure = opened.Status() == KeyCredentialStatus::UserCanceled
-                                  ? message("Windows Hello was cancelled.")
-                                  : message("Windows Hello is not available right now.");
+                    byUser = opened.Status() == KeyCredentialStatus::UserCanceled;
+                    failure = byUser ? message("Windows Hello was cancelled.")
+                                     : message("Windows Hello is not available right now.");
                     return false;
                 }
                 const auto result = opened.Credential().RequestSignAsync(buffer).get();
                 if (result.Status() != KeyCredentialStatus::Success) {
-                    failure = result.Status() == KeyCredentialStatus::UserCanceled
-                                  ? message("Windows Hello was cancelled.")
-                                  : message("Windows Hello could not verify you.");
+                    byUser = result.Status() == KeyCredentialStatus::UserCanceled;
+                    failure = byUser ? message("Windows Hello was cancelled.")
+                                     : message("Windows Hello could not verify you.");
                     return false;
                 }
                 const auto response = result.Result();
@@ -122,6 +126,9 @@ public:
             }
         });
         error = failure;
+        if (cancelled) {
+            *cancelled = byUser;
+        }
         return signature;
     }
 };

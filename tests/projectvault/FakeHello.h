@@ -19,14 +19,19 @@ public:
     {
         return reason;
     }
-    QByteArray sign(const QByteArray& challenge, bool create, QString& error) override
+    QByteArray sign(const QByteArray& challenge, bool create, QString& error, bool* cancelled) override
     {
         ++prompts;
         if (onPrompt) {
             onPrompt();
         }
-        if (cancel || (!create && !hasKey)) {
-            error = QStringLiteral("Windows Hello was cancelled.");
+        if (cancelled) {
+            *cancelled = cancel;
+        }
+        if (cancel || !failure.isEmpty() || (!create && !hasKey)) {
+            error = cancel               ? QStringLiteral("Windows Hello was cancelled.")
+                    : !failure.isEmpty() ? failure
+                                         : QStringLiteral("Windows Hello has no key.");
             return {};
         }
         hasKey = true;
@@ -41,6 +46,8 @@ public:
     std::function<void()> onPrompt;
     QByteArray seed = QByteArrayLiteral("fake credential");
     QString reason;
+    // Makes every signature fail with this text, as when Windows Hello could not verify the user.
+    QString failure;
     bool hasKey = false;
     bool cancel = false;
     bool unstable = false;

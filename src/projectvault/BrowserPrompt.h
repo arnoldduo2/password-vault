@@ -15,15 +15,21 @@ class QDialog;
 
 namespace ProjectVault
 {
-// What an approval is for: filling a login, or updating its password. The sites are hosts in their ASCII form, so a look-alike name is recognised as one.
+// What an approval is for: filling a login, or updating its password. The sites are hosts in their ASCII form, so a
+// look-alike name is recognised as one.
 struct ApprovalRequest
 {
     QString site;
     // Where the login was saved for; another host of the same domain when it differs from `site`.
     QString storedSite;
+    // The item's name in Vaultwerk: several can have the same user name.
+    QString name;
+    // The user name; can be empty.
     QString account;
     bool needsOwnPassword = false;
     bool update = false;
+    // Whether an update replaces a saved password, or gives the item its first one.
+    bool replaces = true;
 };
 
 // "Saved for %1, this page is %2.", or empty when the two are the same.

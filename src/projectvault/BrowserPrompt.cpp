@@ -31,7 +31,10 @@ QString titleFor(const ApprovalRequest& request)
 
 QStringList requestLines(const ApprovalRequest& request)
 {
-    QStringList lines{message("Site: %1").arg(request.site), message("Account: %1").arg(request.account)};
+    QStringList lines{message("Site: %1").arg(request.site), message("Login: %1").arg(request.name)};
+    if (!request.account.isEmpty()) {
+        lines.append(message("Account: %1").arg(request.account));
+    }
     const auto other = otherSiteText(request);
     if (!other.isEmpty()) {
         lines.append(other);
@@ -51,7 +54,9 @@ std::optional<QString> BrowserPromptWindow::pin(const ApprovalRequest& request, 
 {
     auto lines = requestLines(request);
     if (request.update) {
-        lines.append(request.needsOwnPassword
+        lines.append(!request.replaces
+                         ? message("This login has no password yet. The new one is saved in it.")
+                     : request.needsOwnPassword
                          ? message("The new password replaces the saved one, which is kept as a previous password. "
                                    "The password of this item comes next.")
                          : message("The new password replaces the saved one, which is kept as a previous password."));

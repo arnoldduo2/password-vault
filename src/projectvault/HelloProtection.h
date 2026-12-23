@@ -22,8 +22,9 @@ public:
     // Why Windows Hello cannot be used here; empty when it can. Never shows a prompt.
     virtual QString unavailableReason() = 0;
     // Asks the user to verify and signs the challenge with this app's Hello key. The same challenge always gives
-    // the same signature. A key is made only when `create` is set. Returns empty and sets `error` otherwise.
-    virtual QByteArray sign(const QByteArray& challenge, bool create, QString& error) = 0;
+    // the same signature. A key is made only when `create` is set and there is none; an existing one is never replaced.
+    // Returns empty and sets `error` otherwise, and `cancelled` to whether the user cancelled.
+    virtual QByteArray sign(const QByteArray& challenge, bool create, QString& error, bool* cancelled = nullptr) = 0;
 };
 
 std::unique_ptr<HelloProvider> createWindowsHelloProvider();

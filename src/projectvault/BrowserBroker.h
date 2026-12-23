@@ -55,14 +55,22 @@ private:
         QJsonObject fields;
         QString error;
     };
-    // Stands for one login offered to one tab.
+    // Stands for one login offered to one tab, or offered for an update when a password is saved.
     struct Handle
     {
         quint64 client = 0;
-        int tab = 0;
+        // None for an update; such a handle does not fill, and the other kind does not save.
+        std::optional<int> tab;
         QString origin;
         QUuid record;
         QDeadlineTimer until;
+    };
+    // The logins a user name on a page can belong to.
+    struct Known
+    {
+        QVector<CatalogRecord> records;
+        // Of this very host; else they are of other hosts of the domain.
+        bool sameHost = false;
     };
 
     // How often `check` was wrong about one login.
@@ -78,12 +86,19 @@ private:
     Outcome pair(const QJsonObject& request);
     Outcome find(quint64 client, const QJsonObject& request);
     Outcome fill(quint64 client, const QJsonObject& request);
-    Outcome check(const QJsonObject& request);
-    Outcome save(const QJsonObject& request);
+    Outcome check(quint64 client, const QJsonObject& request);
+    Outcome save(quint64 client, const QJsonObject& request);
+    Outcome saveNew(const QJsonObject& request);
+    Outcome update(const CatalogRecord& known, const QJsonObject& request);
     Outcome never(const QJsonObject& request);
     bool isPaired(const QJsonObject& request) const;
-    // The login a user name on a page belongs to: of the same host, or else of another host of the domain.
-    std::optional<CatalogRecord> knownLogin(const QJsonObject& request) const;
+    // Those of the same host, or else those of other hosts of the domain.
+    Known knownLogins(const QJsonObject& request) const;
+    // Whether there is nothing to choose: one login of this very host.
+    static bool isOne(const Known& known);
+    // Offers the known logins for an update, and a new login unless there is one for this host.
+    Outcome choose(quint64 client, const QJsonObject& request, const Known& known);
+    QString newHandle(const Handle& handle);
     // Both store `value` in one step with the record, or change nothing. They return the error to reply with.
     QString storeShared(const std::optional<QUuid>& known, CatalogRecord record, const QString& value);
     QString storeOwn(const CatalogRecord& known, const ApprovalRequest& request, const QString& value);
@@ -104,7 +119,7 @@ private:
     HelloProvider& m_hello;
     BrowserPrompt& m_prompt;
     QHash<QString, Handle> m_handles;
-    // By record; forgotten at the next unlock.
+    // By record: a check of several counts for each of them; forgotten at the next unlock.
     QHash<QUuid, Guesses> m_guesses;
     // The client whose request is being approved: one at a time.
     std::optional<quint64> m_active;

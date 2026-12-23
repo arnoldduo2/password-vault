@@ -32,6 +32,7 @@ It would be a failure if a password reached the browser without approval, or was
 | Each fill | Vaultwerk PIN, then Windows Hello |
 | Save a new login | One click while unlocked |
 | Replace a stored password | Vaultwerk PIN; the old password is kept |
+| Same username saved for another host of the domain, different password (decided 2026-12-23) | Let the user choose: save a new login, or update the saved one. Nothing is replaced without that choice |
 | Vault locked when saving | Offer to unlock; the password waits in memory for up to 5 minutes |
 
 ## Approaches considered
@@ -74,7 +75,10 @@ If the vault is locked, the list shows "Unlock Vaultwerk". An item with its own 
 - It appears after a login or sign-up form is submitted, once the page moves on or the form goes away. A login that visibly failed is not offered.
 - **Unknown login:** Save creates a personal account in the Standard tier.
 - **Known login, different password:** the prompt says "Update password" and asks for the PIN in Vaultwerk.
-- **Same password as stored:** nothing is shown. Vaultwerk does the comparison and answers only new, changed or same.
+- **Saved for another host of the same domain, different password:** the prompt has two buttons, "Save as a new login" (one click) and "Update the saved one" (PIN).
+- **Several saved logins with this username on the site:** the user picks which one to update.
+- **An item meant to have its own password, but without one yet:** the prompt says to store the password in Vaultwerk itself, so that it does not end up in the Standard tier.
+- **Same password as stored:** nothing is shown. Vaultwerk does the comparison and answers only new, changed, same, or that a choice is needed.
 - **Vault locked:** the prompt says "Unlock and save". After 5 minutes the password is dropped and a message says it was not saved.
 - **Never here:** remembered in the vault for that site and can be undone in Settings.
 - Sign-up forms also offer a strong generated password.
@@ -110,17 +114,19 @@ The prompt is drawn in an extension page, not in the website's own content, so t
 | `find` (site) | account names, usernames and one-use handles; never passwords |
 | `fill` (handle) | one login, after approval |
 | `code` (handle) | one 2FA code |
-| `check` (site, username, password) | new, changed or same |
-| `save` (site, username, password) | saved, or the reason it was not |
+| `check` (site, username, password) | new, changed, same, or the logins to choose from with one-use handles |
+| `save` (site, username, password, and the choice if one is needed) | saved, updated, the logins to choose from, or the reason it was not |
 
 ## Security
 
 - **Longer unlock.** Today the vault closes after 2 minutes without use. For the browser, Vaultwerk holds the vault key in memory while unlocked, protected with the operating system's in-memory encryption when not in use. This is the main cost of the feature, so the browser connection is off until it is turned on in Settings.
 - **The window still locks after 2 minutes.** Opening it again asks for the master password, even while the browser connection is unlocked. Closing the window leaves Vaultwerk in the tray; the tray menu has "Lock now" and "Quit".
 - **Vaultwerk PIN.** At least 6 digits, and Vaultwerk warns against reusing the Windows PIN. Only a salted Argon2 hash is stored, inside the encrypted catalog. Three wrong tries lock everything and the master password is needed again. The PIN never opens the vault by itself.
-- **Windows Hello.** If Hello is not available, filling asks for the master password instead of dropping to the PIN alone.
+- **Sleep.** Windows tells Vaultwerk when it locks, when the lid closes, and when a PC with classic sleep (S3) goes to sleep. With Modern Standby, desktop programs are suspended, and only those that registered for it are told ([Desktop Activity Moderator](https://learn.microsoft.com/windows/win32/w8cookbook/desktop-activity-moderator)). So Vaultwerk also looks at a clock that goes on during sleep: a gap of more than a minute locks everything before any request is answered, and the 4 hours include time asleep. In that case the protected key stays in memory until the PC wakes, and a sleep under a minute is not noticed.
+- **Windows Hello.** If Hello is not available or fails, filling asks for the master password instead of dropping to the PIN alone. Cancelling Hello cancels the fill.
 - **Usernames** are shown for the matching site while the vault is unlocked, without approval.
-- **`check` cannot be used to guess passwords:** it only runs after a form was submitted, and after 5 different answers for one login within an hour it stops until the next unlock.
+- **`check` cannot be used to guess passwords:** it only runs after a form was submitted, and after 5 different answers for one login within an hour it stops until the next unlock. Several logins with the same username give no more tries than one.
+- **In Vaultwerk and the helper:** after use, the password read from the vault, the password and token in a message, and the message bytes are overwritten. This is not a guarantee: the buffers of Windows and Qt (pipe, JSON, input field) can keep copies that can't be reached until that memory is used again.
 - **In the extension:** passwords are held in memory only, never in its storage or logs, and are dropped after filling or saving. JavaScript cannot guarantee that memory is wiped.
 - Once a password is filled, the website and other extensions allowed on that page can read it, as with any password manager.
 

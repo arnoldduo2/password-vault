@@ -25,6 +25,7 @@
 #include <QUrl>
 
 #include <algorithm>
+#include <iterator>
 
 namespace ProjectVault
 {
@@ -37,6 +38,7 @@ const auto Busy = QStringLiteral("busy");
 const auto Expired = QStringLiteral("expired");
 const auto Cancelled = QStringLiteral("cancelled");
 const auto Failed = QStringLiteral("failed");
+const auto OwnVault = QStringLiteral("ownVault");
 
 const auto OriginField = QStringLiteral("origin");
 const auto HandleField = QStringLiteral("handle");
@@ -46,6 +48,8 @@ const auto BrowserField = QStringLiteral("browser");
 const auto UsernameField = QStringLiteral("username");
 const auto PasswordField = QStringLiteral("password");
 const auto ResultField = QStringLiteral("result");
+const auto AccountsField = QStringLiteral("accounts");
+const auto AsNewField = QStringLiteral("asNew");
 
 constexpr int MaxWrongPins = 3;
 constexpr int MaxWrongGuesses = 5;
@@ -67,6 +71,30 @@ QString text(const QJsonObject& request, const QString& field)
     return request.value(field).toString();
 }
 
+// A password out of a request, wiped at the end.
+struct Secret
+{
+    explicit Secret(const QJsonObject& request)
+        : text(request.value(PasswordField).toString())
+    {
+    }
+    ~Secret()
+    {
+        text.fill(QChar());
+    }
+    Q_DISABLE_COPY_MOVE(Secret)
+    QString text;
+};
+
+// What the user chose for a password to save: one of the logins on offer, a new one, or nothing yet.
+bool validChoice(const QJsonObject& request)
+{
+    const auto handle = request.value(HandleField);
+    const auto asNew = request.value(AsNewField);
+    return (handle.isUndefined() || !handle.toString().isEmpty()) && (asNew.isUndefined() || asNew.isBool())
+           && (handle.isUndefined() || !asNew.toBool());
+}
+
 bool validRequest(const QString& type, const QJsonObject& request)
 {
     if (type == QStringLiteral("status") || type == QStringLiteral("launch") || type == QStringLiteral("unlock")) {
@@ -83,10 +111,10 @@ bool validRequest(const QString& type, const QJsonObject& request)
         return parseSite(text(request, OriginField)).has_value();
     }
     if (type == QStringLiteral("check") || type == QStringLiteral("save")) {
-        const auto password = text(request, PasswordField);
+        const auto length = Secret(request).text.size();
         return parseSite(text(request, OriginField)) && request.value(UsernameField).isString()
-               && text(request, UsernameField).size() <= MaxUsername && !password.isEmpty()
-               && password.size() <= MaxPassword;
+               && text(request, UsernameField).size() <= MaxUsername && length > 0 && length <= MaxPassword
+               && (type == QStringLiteral("check") || validChoice(request));
     }
     return type == QStringLiteral("fill") && !text(request, HandleField).isEmpty();
 }
@@ -114,6 +142,21 @@ std::optional<CatalogRecord> recordWithId(const CatalogStore& store, const QUuid
         }
     }
     return std::nullopt;
+}
+
+// An item that is meant to have its own password, which only the window can set.
+bool lacksOwnVault(const CatalogRecord& record)
+{
+    return !record.hasPayload && record.protection == QStringLiteral("Independent vault");
+}
+
+QJsonObject accountOf(const CatalogRecord& record, const QString& handle, bool sameHost)
+{
+    return {{HandleField, handle},
+            {QStringLiteral("name"), record.name},
+            {UsernameField, record.username},
+            {QStringLiteral("host"), siteName(record.consoleUrl)},
+            {QStringLiteral("sameHost"), sameHost}};
 }
 
 void wipe(std::optional<QString>& value)
@@ -161,6 +204,7 @@ void BrowserBroker::handle(quint64 client, const QJsonObject& request, std::func
     outcome.fields.insert(QStringLiteral("id"), request.value(QStringLiteral("id")));
     outcome.fields.insert(QStringLiteral("ok"), true);
     reply(outcome.fields);
+    wipeSecrets(outcome.fields);
 }
 
 void BrowserBroker::clientLeft(quint64 client)
@@ -174,6 +218,7 @@ void BrowserBroker::clientLeft(quint64 client)
 
 BrowserBroker::Outcome BrowserBroker::answer(quint64 client, const QString& type, const QJsonObject& request)
 {
+    m_session.checkTime();
     if (type == QStringLiteral("status")) {
         return status(request);
     }
@@ -208,13 +253,13 @@ BrowserBroker::Outcome BrowserBroker::answer(quint64 client, const QString& type
         return fill(client, request);
     }
     if (type == QStringLiteral("check")) {
-        return check(request);
+        return check(client, request);
     }
     // The rest writes. It waits for nothing the window is doing, which could be about to write as well.
     if (m_session.windowBusy && m_session.windowBusy()) {
         return {{}, Busy};
     }
-    return pairing ? pair(request) : type == QStringLiteral("save") ? save(request) : never(request);
+    return pairing ? pair(request) : type == QStringLiteral("save") ? save(client, request) : never(request);
 }
 
 BrowserBroker::Outcome BrowserBroker::status(const QJsonObject& request) const
@@ -261,12 +306,14 @@ BrowserBroker::Outcome BrowserBroker::pair(const QJsonObject& request)
     if (!error.isEmpty()) {
         return {{}, error};
     }
-    // A fill is approved with the Windows Hello key, which a vault without Hello protection has not needed so far.
+    // A fill is approved with the Windows Hello key, which a vault without Hello protection has not needed so far. When
+    // it can't be made now, the first fill tries again.
     if (m_hello.unavailableReason().isEmpty()) {
         QString ignored;
-        const bool made = !m_hello.sign(randomGen()->randomArray(ChallengeSize), true, ignored).isEmpty();
+        bool cancelled = false;
+        m_hello.sign(randomGen()->randomArray(ChallengeSize), true, ignored, &cancelled);
         error = interrupted();
-        if (error.isEmpty() && !made) {
+        if (error.isEmpty() && cancelled) {
             error = Cancelled;
         }
         if (!error.isEmpty()) {
@@ -319,22 +366,28 @@ BrowserBroker::Outcome BrowserBroker::find(quint64 client, const QJsonObject& re
         if (accounts.size() == MaxAccounts) {
             break;
         }
-        const auto id = QString::fromLatin1(randomGen()->randomArray(HandleSize).toBase64());
-        m_handles.insert(id, {client, tab, origin, match.record->id, QDeadlineTimer(handleMs)});
-        accounts.append(QJsonObject{{HandleField, id},
-                                    {QStringLiteral("name"), match.record->name},
-                                    {QStringLiteral("username"), match.record->username},
-                                    {QStringLiteral("host"), siteName(match.record->consoleUrl)},
-                                    {QStringLiteral("sameHost"), match.sameHost},
-                                    {QStringLiteral("hasCode"), withSeed.contains(match.record->id)}});
+        const auto id = newHandle({client, tab, origin, match.record->id, QDeadlineTimer(handleMs)});
+        auto account = accountOf(*match.record, id, match.sameHost);
+        account.insert(QStringLiteral("hasCode"), withSeed.contains(match.record->id));
+        accounts.append(account);
     }
-    return {{{QStringLiteral("accounts"), accounts}}, {}};
+    return {{{AccountsField, accounts}}, {}};
+}
+
+QString BrowserBroker::newHandle(const Handle& handle)
+{
+    const auto id = QString::fromLatin1(randomGen()->randomArray(HandleSize).toBase64());
+    m_handles.insert(id, handle);
+    return id;
 }
 
 BrowserBroker::Outcome BrowserBroker::fill(quint64 client, const QJsonObject& request)
 {
     const auto offered = m_handles.constFind(text(request, HandleField));
     if (offered == m_handles.constEnd() || offered->client != client) {
+        return {{}, Expired};
+    }
+    if (!offered->tab) {
         return {{}, Expired};
     }
     const auto handle = *offered;
@@ -346,8 +399,11 @@ BrowserBroker::Outcome BrowserBroker::fill(quint64 client, const QJsonObject& re
         || matchSite(record->consoleUrl, handle.origin) == SiteMatch::None) {
         return {{}, Expired};
     }
-    const ApprovalRequest approval{siteName(handle.origin), siteName(record->consoleUrl),
-                                   record->username.isEmpty() ? record->name : record->username, !record->payloadShared};
+    const ApprovalRequest approval{.site = siteName(handle.origin),
+                                   .storedSite = siteName(record->consoleUrl),
+                                   .name = record->name,
+                                   .account = record->username,
+                                   .needsOwnPassword = !record->payloadShared};
     auto error = approveFill(approval);
     if (!error.isEmpty()) {
         return {{}, error};
@@ -380,62 +436,93 @@ BrowserBroker::Outcome BrowserBroker::fill(quint64 client, const QJsonObject& re
     return {{{QStringLiteral("username"), record->username}, {QStringLiteral("password"), *value}}, {}};
 }
 
-std::optional<CatalogRecord> BrowserBroker::knownLogin(const QJsonObject& request) const
+BrowserBroker::Known BrowserBroker::knownLogins(const QJsonObject& request) const
 {
     const auto origin = text(request, OriginField);
     const auto username = text(request, UsernameField).trimmed();
-    std::optional<CatalogRecord> ofDomain;
+    Known known;
     for (const auto& record : m_session.store()->records()) {
         if (!record.isAccount || record.payloadFile
             || record.username.trimmed().compare(username, Qt::CaseInsensitive) != 0) {
             continue;
         }
         const auto match = matchSite(record.consoleUrl, origin);
-        if (match == SiteMatch::SameHost) {
-            return record;
+        if (match == SiteMatch::None || (known.sameHost && match != SiteMatch::SameHost)) {
+            continue;
         }
-        if (match == SiteMatch::SameDomain && !ofDomain) {
-            ofDomain = record;
+        if (match == SiteMatch::SameHost && !known.sameHost) {
+            known = {{}, true};
         }
+        known.records.append(record);
     }
-    return ofDomain;
+    return known;
 }
 
-BrowserBroker::Outcome BrowserBroker::check(const QJsonObject& request)
+bool BrowserBroker::isOne(const Known& known)
+{
+    return known.sameHost && known.records.size() == 1;
+}
+
+BrowserBroker::Outcome BrowserBroker::choose(quint64 client, const QJsonObject& request, const Known& known)
+{
+    m_handles.removeIf([](const auto& item) { return item.value().until.hasExpired(); });
+    QJsonArray accounts;
+    for (const auto& record : known.records.first(std::min<qsizetype>(known.records.size(), MaxAccounts))) {
+        const auto id = newHandle({client, {}, text(request, OriginField), record.id, QDeadlineTimer(handleMs)});
+        accounts.append(accountOf(record, id, known.sameHost));
+    }
+    return {{{ResultField, QStringLiteral("choose")},
+             {AccountsField, accounts},
+             {QStringLiteral("canAdd"), !known.sameHost}},
+            {}};
+}
+
+BrowserBroker::Outcome BrowserBroker::check(quint64 client, const QJsonObject& request)
 {
     const auto result = [](const char* text) { return Outcome{{{ResultField, QLatin1String(text)}}, {}}; };
     if (isNever(m_session.store()->browserAccess(), parseSite(text(request, OriginField))->host)) {
         return result("never");
     }
-    const auto known = knownLogin(request);
-    if (!known) {
+    const auto known = knownLogins(request);
+    if (known.records.isEmpty()) {
         return result("new");
     }
-    // Neither is opened, so this tells nothing about a password.
-    if (!known->hasPayload || !known->payloadShared) {
-        return result("changed");
+    // The others are not opened, so nothing is told about their passwords.
+    QVector<CatalogRecord> readable;
+    std::copy_if(known.records.cbegin(), known.records.cend(), std::back_inserter(readable),
+                 [](const CatalogRecord& record) { return record.hasPayload && record.payloadShared; });
+    // Before any read: a right password must not be told either, or a page could go on trying. One check is one guess for
+    // each login it reads, so several logins with the same user name give no more guesses than one.
+    bool stopped = false;
+    for (const auto& record : std::as_const(readable)) {
+        auto& guesses = m_guesses[record.id];
+        guesses.wrong.removeIf([](const QDeadlineTimer& until) { return until.hasExpired(); });
+        guesses.stopped = guesses.stopped || guesses.wrong.size() >= MaxWrongGuesses;
+        stopped = stopped || guesses.stopped;
     }
-    auto& guesses = m_guesses[known->id];
-    guesses.wrong.removeIf([](const QDeadlineTimer& until) { return until.hasExpired(); });
-    // Before the read: a right password must not be told either, or a page could go on trying.
-    guesses.stopped = guesses.stopped || guesses.wrong.size() >= MaxWrongGuesses;
-    if (guesses.stopped) {
+    if (stopped) {
         return {{}, QStringLiteral("limit")};
     }
-    // Copies: a vault read runs a nested event loop, in which the catalog can close.
+    const Secret typed(request);
+    // A copy: a vault read runs a nested event loop, in which the catalog can close.
     const auto directory = m_session.store()->payloadDirectory();
-    const auto vault = m_session.store()->sharedVault();
-    auto value = readSharedPassword(directory, vault, payloadForRecord(*known).entryId, KeyAccess(*m_session.store()).key());
-    const auto wipeValue = qScopeGuard([&value] { wipe(value); });
-    const auto ended = interrupted();
-    if (!ended.isEmpty() || !value) {
-        return {{}, ended.isEmpty() ? Failed : ended};
+    for (const auto& record : std::as_const(readable)) {
+        const auto vault = m_session.store()->sharedVault();
+        auto value =
+            readSharedPassword(directory, vault, payloadForRecord(record).entryId, KeyAccess(*m_session.store()).key());
+        const auto wipeValue = qScopeGuard([&value] { wipe(value); });
+        const auto ended = interrupted();
+        if (!ended.isEmpty() || !value) {
+            return {{}, ended.isEmpty() ? Failed : ended};
+        }
+        if (*value == typed.text) {
+            return result("same");
+        }
     }
-    if (*value == text(request, PasswordField)) {
-        return result("same");
+    for (const auto& record : std::as_const(readable)) {
+        m_guesses[record.id].wrong.append(QDeadlineTimer(guessMs));
     }
-    m_guesses[known->id].wrong.append(QDeadlineTimer(guessMs));
-    return result("changed");
+    return isOne(known) ? result("changed") : choose(client, request, known);
 }
 
 BrowserBroker::Outcome BrowserBroker::never(const QJsonObject& request)
@@ -446,39 +533,78 @@ BrowserBroker::Outcome BrowserBroker::never(const QJsonObject& request)
     return {{}, store->saveBrowserAccess(withNever(store->browserAccess(), host, true), error) ? QString() : Failed};
 }
 
-BrowserBroker::Outcome BrowserBroker::save(const QJsonObject& request)
+BrowserBroker::Outcome BrowserBroker::save(quint64 client, const QJsonObject& request)
+{
+    const auto known = knownLogins(request);
+    if (request.contains(HandleField)) {
+        const auto offered = m_handles.constFind(text(request, HandleField));
+        if (offered == m_handles.constEnd() || offered->client != client || offered->tab) {
+            return {{}, Expired};
+        }
+        const auto handle = *offered;
+        // One use, whatever comes of it.
+        m_handles.erase(offered);
+        // Matched again: the login may have changed since, and the handle is for the site and user name it was made for.
+        const auto chosen = std::find_if(known.records.cbegin(), known.records.cend(),
+                                         [&handle](const CatalogRecord& record) { return record.id == handle.record; });
+        if (handle.until.hasExpired() || chosen == known.records.cend()
+            || siteName(handle.origin) != siteName(text(request, OriginField))) {
+            return {{}, Expired};
+        }
+        return update(*chosen, request);
+    }
+    const bool asNew = request.value(AsNewField).toBool();
+    if (known.records.isEmpty() || (asNew && !known.sameHost)) {
+        return saveNew(request);
+    }
+    // Nothing is replaced unless it is clear which one, or the user chose it.
+    return isOne(known) && !asNew ? update(known.records.first(), request) : choose(client, request, known);
+}
+
+BrowserBroker::Outcome BrowserBroker::saveNew(const QJsonObject& request)
 {
     const auto origin = text(request, OriginField);
-    auto value = text(request, PasswordField);
-    const auto wipeValue = qScopeGuard([&value] { value.fill(QChar()); });
-    const auto known = knownLogin(request);
-    QString error;
-    if (!known) {
-        CatalogRecord record;
-        record.id = QUuid::createUuid();
-        record.name = parseSite(origin)->host;
-        record.type = TypeName::Password;
-        record.isAccount = true;
-        record.protection = QStringLiteral("Standard");
-        record.payloadShared = true;
-        record.username = text(request, UsernameField).trimmed();
-        record.consoleUrl =
-            QUrl(origin).adjusted(QUrl::RemovePath | QUrl::RemoveQuery | QUrl::RemoveFragment).toString(QUrl::FullyEncoded);
-        error = storeShared(std::nullopt, record, value);
-    } else {
-        const bool own = known->hasPayload && !known->payloadShared;
-        const ApprovalRequest approval{siteName(origin), siteName(known->consoleUrl),
-                                       known->username.isEmpty() ? known->name : known->username, own, true};
-        error = approvePin(approval);
-        if (error.isEmpty()) {
-            error = own ? storeOwn(*known, approval, value) : storeShared(known->id, *known, value);
-        }
+    CatalogRecord record;
+    record.id = QUuid::createUuid();
+    record.name = parseSite(origin)->host;
+    record.type = TypeName::Password;
+    record.isAccount = true;
+    record.protection = QStringLiteral("Standard");
+    record.payloadShared = true;
+    record.username = text(request, UsernameField).trimmed();
+    record.consoleUrl =
+        QUrl(origin).adjusted(QUrl::RemovePath | QUrl::RemoveQuery | QUrl::RemoveFragment).toString(QUrl::FullyEncoded);
+    const auto error = storeShared(std::nullopt, record, Secret(request).text);
+    if (!error.isEmpty()) {
+        return {{}, error};
+    }
+    m_session.notifyRecordsChanged();
+    return {{{ResultField, QStringLiteral("saved")}}, {}};
+}
+
+BrowserBroker::Outcome BrowserBroker::update(const CatalogRecord& known, const QJsonObject& request)
+{
+    if (lacksOwnVault(known)) {
+        return {{}, OwnVault};
+    }
+    const bool own = known.hasPayload && !known.payloadShared;
+    const ApprovalRequest approval{.site = siteName(text(request, OriginField)),
+                                   .storedSite = siteName(known.consoleUrl),
+                                   .name = known.name,
+                                   .account = known.username,
+                                   .needsOwnPassword = own,
+                                   .update = true,
+                                   .replaces = known.hasPayload};
+    auto error = approvePin(approval);
+    if (error.isEmpty()) {
+        const Secret value(request);
+        error = own ? storeOwn(known, approval, value.text) : storeShared(known.id, known, value.text);
     }
     if (!error.isEmpty()) {
         return {{}, error};
     }
     m_session.notifyRecordsChanged();
-    return {{{ResultField, known ? QStringLiteral("updated") : QStringLiteral("saved")}}, {}};
+    return {{{ResultField, QStringLiteral("updated")}}, {}};
 }
 
 QString BrowserBroker::storeShared(const std::optional<QUuid>& known, CatalogRecord record, const QString& value)
@@ -502,7 +628,7 @@ QString BrowserBroker::storeShared(const std::optional<QUuid>& known, CatalogRec
     // replaced by a copy made before them.
     const auto current = known ? recordWithId(*store, *known) : std::optional<CatalogRecord>(record);
     if (store->sharedVault().generation != vault.generation || !current || current->hasPayload != record.hasPayload
-        || (current->hasPayload && !current->payloadShared)) {
+        || (current->hasPayload && !current->payloadShared) || lacksOwnVault(*current)) {
         // Also the copy the window replaced, which it could not remove while it was being read here.
         removeStaleSharedVaults(directory, store->sharedVault().generation);
         return Busy;
@@ -522,41 +648,52 @@ QString BrowserBroker::storeOwn(const CatalogRecord& known, const ApprovalReques
 {
     const auto directory = m_session.store()->payloadDirectory();
     const auto previous = payloadForRecord(known);
-    // The same place the window uses for a replacement.
-    const auto next = payloadForRecord(QUuid::createUuidV5(previous.vaultId, QByteArrayLiteral("replacement")));
-    const auto path = payloadPath(directory, next);
-    if (QFile::exists(path)) {
-        // Left by a save that was cut off. Saving the item in the window picks it up.
+    const auto windowPlace = QUuid::createUuidV5(previous.vaultId, QByteArrayLiteral("replacement"));
+    if (QFile::exists(payloadPath(directory, payloadForRecord(windowPlace)))) {
+        // Left by a save of the window that was cut off. Saving the item in the window picks it up.
         return Failed;
     }
+    // Never that place: the window can replace the item while this waits for a read or write. So nothing but this call
+    // knows the new file until a record points to it, and only this call removes it.
+    const auto next = payloadForRecord(QUuid::createUuid());
+    const auto changedMeanwhile = [&] {
+        const auto current = m_session.epoch() == m_epoch ? recordWithId(*m_session.store(), known.id) : std::nullopt;
+        return !current || !current->hasPayload || current->payloadShared || current->payloadId != known.payloadId
+               || current->payloadDigest != known.payloadDigest;
+    };
     QSharedPointer<const CompositeKey> key;
     const auto refused = approveOwn(request, [&](const QSharedPointer<const CompositeKey>& typed) {
         QByteArray digest;
         key = typed;
-        return verifyPayload(directory, previous, typed, &digest)
-               && (known.payloadDigest.isEmpty() || known.payloadDigest == digest);
+        // The password is not to blame when the window has replaced the file.
+        return (verifyPayload(directory, previous, typed, &digest)
+                && (known.payloadDigest.isEmpty() || known.payloadDigest == digest))
+               || changedMeanwhile();
     });
     if (!refused.isEmpty()) {
         return refused;
     }
+    if (changedMeanwhile()) {
+        return Busy;
+    }
     QByteArray digest;
     const bool written = writePayloadPassword(directory, next, key, value, false, true, previous)
                          && verifyPayload(directory, next, key, &digest);
-    const auto discard = [&path](const QString& error) {
-        QFile::remove(path);
+    const auto discard = [&](const QString& error) {
+        QFile::remove(payloadPath(directory, next));
         return error;
     };
     if (m_session.epoch() != m_epoch) {
         return discard(Locked);
+    }
+    if (changedMeanwhile()) {
+        return discard(Busy);
     }
     if (!written) {
         return discard(Failed);
     }
     auto* store = m_session.store();
     auto current = recordWithId(*store, known.id);
-    if (!current || current->payloadId != known.payloadId || current->payloadShared) {
-        return discard(Busy);
-    }
     current->payloadId = next.vaultId;
     current->payloadDigest = digest;
     markRotated(*current, QDate::currentDate());
@@ -599,24 +736,37 @@ QString BrowserBroker::approveOwn(const ApprovalRequest& request,
 
 QString BrowserBroker::approveFill(const ApprovalRequest& request)
 {
-    if (!m_hello.unavailableReason().isEmpty()) {
-        QStringList lines{tr("Fill the login %1 at %2.").arg(request.account, request.site)};
+    const auto withMaster = [this, &request](const QString& why) {
+        QStringList lines{tr("Fill the login %1 at %2.").arg(request.name, request.site)};
+        if (!request.account.isEmpty()) {
+            lines.append(tr("Account: %1").arg(request.account));
+        }
         const auto other = otherSiteText(request);
         if (!other.isEmpty()) {
             lines.append(other);
         }
-        lines.append(tr("Windows Hello is not available, so this needs your master password."));
+        lines.append(why);
         return approveMaster(lines.join(QLatin1Char('\n')),
                              [this](const QString& typed) { return isMasterPassword(typed); });
+    };
+    if (!m_hello.unavailableReason().isEmpty()) {
+        return withMaster(tr("Windows Hello is not available, so this needs your master password."));
     }
     const auto refused = approvePin(request);
     if (!refused.isEmpty()) {
         return refused;
     }
-    QString ignored;
-    const bool confirmed = !m_hello.sign(randomGen()->randomArray(ChallengeSize), false, ignored).isEmpty();
+    // Makes the key when there is none: the browser was paired before Windows Hello was set up, or it was reset. A key
+    // that exists, which can protect the vault itself, is never replaced.
+    QString problem;
+    bool cancelled = false;
+    const bool confirmed = !m_hello.sign(randomGen()->randomArray(ChallengeSize), true, problem, &cancelled).isEmpty();
     const auto ended = interrupted();
-    return !ended.isEmpty() ? ended : confirmed ? QString() : Cancelled;
+    if (!ended.isEmpty() || confirmed) {
+        return ended;
+    }
+    return cancelled ? Cancelled
+                     : withMaster(problem + QLatin1Char('\n') + tr("Enter your master password instead."));
 }
 
 QString BrowserBroker::approvePin(const ApprovalRequest& request)
@@ -676,6 +826,8 @@ bool BrowserBroker::isMasterPassword(const QString& typed) const
 
 QString BrowserBroker::interrupted() const
 {
+    // The PC can have slept during it.
+    m_session.checkTime();
     return m_session.epoch() != m_epoch ? Locked : m_activeLeft ? Cancelled : QString();
 }
 } // namespace ProjectVault
