@@ -15,6 +15,10 @@
 #include <windows.h>
 #include <sddl.h>
 
+#include <algorithm>
+#include <type_traits>
+#include <utility>
+
 namespace ProjectVault
 {
 namespace
@@ -24,13 +28,17 @@ constexpr qsizetype LengthSize = 4;
 
 QByteArray frame(const QJsonObject& message)
 {
-    const auto body = QJsonDocument(message).toJson(QJsonDocument::Compact);
-    if (body.size() > static_cast<qsizetype>(MaxFrame)) {
-        return {};
+    auto body = QJsonDocument(message).toJson(QJsonDocument::Compact);
+    QByteArray bytes;
+    if (body.size() <= static_cast<qsizetype>(MaxFrame)) {
+        bytes.reserve(LengthSize + body.size());
+        bytes.fill(0, LengthSize);
+        qToLittleEndian(static_cast<quint32>(body.size()), bytes.data());
+        bytes.append(body.constData(), body.size());
     }
-    QByteArray bytes(LengthSize, 0);
-    qToLittleEndian(static_cast<quint32>(body.size()), bytes.data());
-    return bytes + body;
+    // It can hold a password.
+    body.fill(0);
+    return bytes;
 }
 
 QJsonObject errorReply(const QJsonObject& request, const QString& code)
@@ -41,11 +49,39 @@ QJsonObject errorReply(const QJsonObject& request, const QString& code)
             {QStringLiteral("error"), code}};
 }
 
+void wipeSecrets(const QJsonObject& message)
+{
+    for (const auto& field : {QStringLiteral("password"), QStringLiteral("token")}) {
+        // The view points into the data of the object, which `value` keeps alive.
+        const auto value = message.value(field);
+        value.toStringView().visit([](auto text) {
+            using Char = std::remove_const_t<std::remove_pointer_t<decltype(text.data())>>;
+            std::fill_n(const_cast<Char*>(text.data()), text.size(), Char());
+        });
+    }
+}
+
+FrameReader::~FrameReader()
+{
+    keep({});
+}
+
 void FrameReader::feed(const QByteArray& bytes)
 {
     if (!m_failed) {
-        m_buffer.append(bytes);
+        // In a new buffer: growing the old one would leave its bytes behind.
+        QByteArray joined;
+        joined.reserve(m_buffer.size() + bytes.size());
+        joined.append(m_buffer.constData(), m_buffer.size());
+        joined.append(bytes.constData(), bytes.size());
+        keep(std::move(joined));
     }
+}
+
+void FrameReader::keep(QByteArray rest)
+{
+    m_buffer.fill(0);
+    m_buffer = std::move(rest);
 }
 
 std::optional<QJsonObject> FrameReader::next()
@@ -59,14 +95,16 @@ std::optional<QJsonObject> FrameReader::next()
             return std::nullopt;
         }
         QJsonParseError error;
-        const auto document = QJsonDocument::fromJson(m_buffer.mid(LengthSize, length), &error);
+        const auto body = QByteArray::fromRawData(m_buffer.constData() + LengthSize, static_cast<qsizetype>(length));
+        const auto document = QJsonDocument::fromJson(body, &error);
         if (error.error == QJsonParseError::NoError && document.isObject()) {
-            m_buffer.remove(0, LengthSize + static_cast<qsizetype>(length));
+            const auto end = LengthSize + static_cast<qsizetype>(length);
+            keep(QByteArray(m_buffer.constData() + end, m_buffer.size() - end));
             return document.object();
         }
     }
     m_failed = true;
-    m_buffer.clear();
+    keep({});
     return std::nullopt;
 }
 

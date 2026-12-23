@@ -18,6 +18,7 @@
 
 #include <string>
 #include <thread>
+#include <utility>
 
 using namespace ProjectVault;
 
@@ -34,12 +35,13 @@ const auto Vaultwerk = QStringLiteral("vaultwerk.exe");
 
 void sendToBrowser(const QJsonObject& message)
 {
-    const auto bytes = frame(message);
+    auto bytes = frame(message);
     DWORD written = 0;
     if (!WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), bytes.constData(), static_cast<DWORD>(bytes.size()), &written, nullptr)
         || written != static_cast<DWORD>(bytes.size())) {
         leave();
     }
+    bytes.fill(0);
 }
 
 // Starts the vaultwerk.exe beside this program, without the browser's handles and outside its job if that is allowed.
@@ -87,6 +89,7 @@ public:
         m_browser.feed(bytes);
         while (const auto request = m_browser.next()) {
             pass(*request);
+            wipeSecrets(*request);
         }
         if (m_browser.failed()) {
             leave();
@@ -113,13 +116,14 @@ private:
         }
         // Windows lets a program come to the front only with the right of the one in front, which started this helper.
         AllowSetForegroundWindow(m_serverPid);
-        const auto bytes = frame(request);
+        auto bytes = frame(request);
         if (bytes.isEmpty()) {
             sendToBrowser(errorReply(request, QStringLiteral("badRequest")));
             return;
         }
         m_pipe.write(bytes);
         m_pipe.flush();
+        bytes.fill(0);
     }
 
     bool connectToVaultwerk()
@@ -147,9 +151,12 @@ private:
         if (!m_connected) {
             return;
         }
-        m_vaultwerk.feed(m_pipe.readAll());
+        auto bytes = m_pipe.readAll();
+        m_vaultwerk.feed(bytes);
+        bytes.fill(0);
         while (const auto message = m_vaultwerk.next()) {
             sendToBrowser(*message);
+            wipeSecrets(*message);
         }
         if (m_vaultwerk.failed()) {
             leave();
@@ -173,8 +180,12 @@ int main(int argc, char* argv[])
         char buffer[4096];
         DWORD size = 0;
         while (ReadFile(input, buffer, sizeof(buffer), &size, nullptr) && size > 0) {
-            const QByteArray bytes(buffer, static_cast<qsizetype>(size));
-            QMetaObject::invokeMethod(&app, [&relay, bytes] { relay.fromBrowser(bytes); }, Qt::QueuedConnection);
+            auto pass = [&relay, bytes = QByteArray(buffer, static_cast<qsizetype>(size))]() mutable {
+                relay.fromBrowser(bytes);
+                bytes.fill(0);
+            };
+            QMetaObject::invokeMethod(&app, std::move(pass), Qt::QueuedConnection);
+            SecureZeroMemory(buffer, sizeof(buffer));
         }
         // The browser closed the connection.
         leave();

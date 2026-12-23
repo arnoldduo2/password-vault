@@ -127,6 +127,9 @@ private slots:
     void refusesBadFrames_data();
     void refusesBadFrames();
     void limitsWhatItWrites();
+    void wipesSecrets();
+    void readsFramesOfOneWriteAtOnce();
+    void stopsReadingAClientThatLeft();
     void disconnectsAnUntrustedProgram();
     void repliesOnlyToTheClient();
     void readsOnWhileARequestIsAnswered();
@@ -200,6 +203,113 @@ void TestBridge::limitsWhatItWrites()
     reader.feed(fits);
     QVERIFY(reader.next());
     QVERIFY(frame({{key, QString(MaxFrame - overhead + 1, QLatin1Char('x'))}}).isEmpty());
+}
+
+void TestBridge::wipesSecrets()
+{
+    const auto password = QStringLiteral("password");
+    const auto token = QStringLiteral("token");
+    for (const auto& value : {QStringLiteral("dummy value"), QString::fromUtf8("dummy \xc3\xa9 \xe2\x82\xac value")}) {
+        const QJsonObject written{{password, value}, {token, QStringLiteral("dummy token")}, {QStringLiteral("type"), QStringLiteral("save")}};
+        // Built here, and as it is read from a frame.
+        FrameReader reader;
+        reader.feed(frame(written));
+        const auto read = reader.next();
+        QVERIFY(read);
+        for (const auto& message : {written, *read}) {
+            const auto shared = message;
+            QCOMPARE(shared.value(password).toString(), value);
+            wipeSecrets(message);
+            for (const auto& field : {password, token}) {
+                const auto left = shared.value(field).toString();
+                QVERIFY(!left.isEmpty() && left.count(QChar()) == left.size());
+            }
+            QCOMPARE(shared.value(QStringLiteral("type")).toString(), QStringLiteral("save"));
+        }
+    }
+    wipeSecrets({});
+    wipeSecrets({{password, 5}, {token, QString()}});
+}
+
+// The second one must not wait until the first one's dialog is closed.
+void TestBridge::readsFramesOfOneWriteAtOnce()
+{
+    BridgeServer server([](quint32) { return true; });
+    const auto name = testPipe();
+    QVERIFY(server.listen(name));
+    QList<int> received;
+    qsizetype during = 0;
+    connect(&server, &BridgeServer::received, this, [&](quint64, const QJsonObject& message) {
+        received.append(message.value(QStringLiteral("id")).toInt());
+        if (received.size() == 1) {
+            during = QTest::qWaitFor([&received] { return received.size() == 3; }, 2000) ? received.size() : 0;
+        }
+    });
+    QLocalSocket client;
+    client.connectToServer(name);
+    // A new connection is read twice, which would hide the wait.
+    client.write(frame(request(0, QStringLiteral("status"))));
+    QTRY_COMPARE(received.size(), 1);
+    QTRY_COMPARE(during, 0);
+    QTest::qWait(50);
+    received.clear();
+    client.write(frame(request(1, QStringLiteral("fill"))) + frame(request(2, QStringLiteral("find")))
+                 + frame(request(3, QStringLiteral("status"))));
+    QTRY_COMPARE(received.size(), 3);
+    QTRY_COMPARE(during, 3);
+    QCOMPARE(received, (QList<int>{1, 2, 3}));
+}
+
+void TestBridge::stopsReadingAClientThatLeft()
+{
+    const auto three = frame(request(1, QStringLiteral("fill"))) + frame(request(2, QStringLiteral("find")))
+                       + frame(request(3, QStringLiteral("status")));
+    // The connection ends between the first and the second one.
+    {
+        BridgeServer server([](quint32) { return true; });
+        QSignalSpy left(&server, &BridgeServer::left);
+        const auto name = testPipe();
+        QVERIFY(server.listen(name));
+        int received = 0;
+        connect(&server, &BridgeServer::received, this, [&] {
+            ++received;
+            server.close();
+            QTest::qWait(50);
+        });
+        QLocalSocket client;
+        client.connectToServer(name);
+        client.write(three);
+        QTRY_COMPARE(received, 1);
+        QTest::qWait(100);
+        QCOMPARE(received, 1);
+        QCOMPARE(left.count(), 1);
+    }
+    // The browser leaves while the first and the second one are being answered.
+    BridgeServer server([](quint32) { return true; });
+    QSignalSpy left(&server, &BridgeServer::left);
+    const auto name = testPipe();
+    QVERIFY(server.listen(name));
+    QLocalSocket client;
+    int received = 0;
+    int finished = 0;
+    connect(&server, &BridgeServer::received, this, [&](quint64 id) {
+        if (++received == 2) {
+            client.abort();
+        }
+        if (received <= 2) {
+            QTest::qWaitFor([&left] { return left.count() == 1; }, 2000);
+        }
+        server.reply(id, {{QStringLiteral("id"), 1}});
+        ++finished;
+    });
+    client.connectToServer(name);
+    client.write(three);
+    QTRY_COMPARE(left.count(), 1);
+    QTRY_VERIFY(finished >= 2);
+    const auto before = received;
+    QTest::qWait(100);
+    QCOMPARE(received, before);
+    QCOMPARE(finished, received);
 }
 
 void TestBridge::disconnectsAnUntrustedProgram()

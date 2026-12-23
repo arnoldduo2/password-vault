@@ -21,17 +21,31 @@ constexpr quint32 MaxFrame = 65536;
 QByteArray frame(const QJsonObject& message);
 // The answer to `request` that says why it was not done.
 QJsonObject errorReply(const QJsonObject& request, const QString& code);
+// Overwrites the password and the token of a message, also in every copy that shares its data. Qt has no way to do this,
+// so it relies on where a QJsonObject keeps its text (TestBridge::wipesSecrets).
+void wipeSecrets(const QJsonObject& message);
 
-// Takes the bytes of a stream as they come and gives back whole messages.
+// Takes the bytes of a stream as they come and gives back whole messages. It wipes the bytes it no longer needs.
 class FrameReader
 {
 public:
+    FrameReader() = default;
+    // Copies share the buffer, and would keep it from being wiped.
+    FrameReader(const FrameReader&) = delete;
+    FrameReader& operator=(const FrameReader&) = delete;
+    FrameReader(FrameReader&&) = default;
+    FrameReader& operator=(FrameReader&&) = default;
+    ~FrameReader();
+
     void feed(const QByteArray& bytes);
     std::optional<QJsonObject> next();
     // After anything that is not a JSON object of an allowed size nothing more is read: close the connection.
     bool failed() const;
 
 private:
+    // Wipes the buffer and goes on with `rest`.
+    void keep(QByteArray rest);
+
     QByteArray m_buffer;
     bool m_failed = false;
 };
