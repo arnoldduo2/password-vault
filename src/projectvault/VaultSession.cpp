@@ -149,6 +149,7 @@ void VaultSession::notifyRecordsChanged()
 void VaultSession::startTime()
 {
     m_limit->start(limitMs);
+    emit unlocked();
 }
 
 void VaultSession::closeHeld()

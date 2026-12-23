@@ -15,7 +15,7 @@ class QDialog;
 
 namespace ProjectVault
 {
-// What a fill is for. The sites are hosts in their ASCII form, so a look-alike name is recognised as one.
+// What an approval is for: filling a login, or updating its password. The sites are hosts in their ASCII form, so a look-alike name is recognised as one.
 struct ApprovalRequest
 {
     QString site;
@@ -23,6 +23,7 @@ struct ApprovalRequest
     QString storedSite;
     QString account;
     bool needsOwnPassword = false;
+    bool update = false;
 };
 
 // "Saved for %1, this page is %2.", or empty when the two are the same.

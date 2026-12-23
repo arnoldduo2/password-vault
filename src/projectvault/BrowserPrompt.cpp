@@ -24,6 +24,11 @@ QString message(const char* text)
     return QCoreApplication::translate("BrowserPrompt", text);
 }
 
+QString titleFor(const ApprovalRequest& request)
+{
+    return request.update ? message("Update a password") : message("Fill a login");
+}
+
 QStringList requestLines(const ApprovalRequest& request)
 {
     QStringList lines{message("Site: %1").arg(request.site), message("Account: %1").arg(request.account)};
@@ -45,10 +50,17 @@ QString otherSiteText(const ApprovalRequest& request)
 std::optional<QString> BrowserPromptWindow::pin(const ApprovalRequest& request, const QString& problem)
 {
     auto lines = requestLines(request);
-    lines.append(request.needsOwnPassword
-                     ? message("Windows Hello comes next, then the password of this item.")
-                     : message("Windows Hello comes next."));
-    return ask(message("Fill a login"), lines, message("Vaultwerk PIN"), problem);
+    if (request.update) {
+        lines.append(request.needsOwnPassword
+                         ? message("The new password replaces the saved one, which is kept as a previous password. "
+                                   "The password of this item comes next.")
+                         : message("The new password replaces the saved one, which is kept as a previous password."));
+    } else {
+        lines.append(request.needsOwnPassword
+                         ? message("Windows Hello comes next, then the password of this item.")
+                         : message("Windows Hello comes next."));
+    }
+    return ask(titleFor(request), lines, message("Vaultwerk PIN"), problem);
 }
 
 std::optional<QString> BrowserPromptWindow::masterPassword(const QString& reason, const QString& problem)
@@ -58,7 +70,7 @@ std::optional<QString> BrowserPromptWindow::masterPassword(const QString& reason
 
 std::optional<QString> BrowserPromptWindow::ownPassword(const ApprovalRequest& request, const QString& problem)
 {
-    return ask(message("Fill a login"), requestLines(request), message("Password of this item"), problem);
+    return ask(titleFor(request), requestLines(request), message("Password of this item"), problem);
 }
 
 void BrowserPromptWindow::dismiss()

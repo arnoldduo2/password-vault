@@ -372,6 +372,17 @@ ProjectVaultWidget::ProjectVaultWidget(const QString& catalogPath, const QString
             releaseStore();
         }
     });
+    connect(m_session.get(), &VaultSession::recordsChanged, this, [this] {
+        if (!m_store->isOpen()) {
+            return;
+        }
+        m_records = m_store->records();
+        refreshSidebar();
+        // The other pages are up to date with the sidebar, and this keeps the page and the selected item.
+        if (m_selection.page == Page::List) {
+            refreshList();
+        }
+    });
     // Every change here runs in a dialog or in the nested event loop of a vault read or a prompt.
     m_session->windowBusy = [] {
         return QApplication::activeModalWidget() || QThread::currentThread()->loopLevel() > 1;

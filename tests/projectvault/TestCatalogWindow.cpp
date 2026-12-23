@@ -9,6 +9,8 @@
 #include "projectvault/AuditPage.h"
 #include "projectvault/BackupService.h"
 #include "projectvault/BrowserAccess.h"
+#include "projectvault/BrowserBroker.h"
+#include "projectvault/BrowserPrompt.h"
 #include "projectvault/GeneratorPage.h"
 #include "projectvault/ImportDialog.h"
 #include "projectvault/InspectorPane.h"
@@ -3670,6 +3672,115 @@ void testPreviousPasswords()
 }
 
 // With the browser connection on, the window locks as before while the session keeps the vault for the browser.
+// Always gives the PIN of turnBrowserOn().
+class PinPrompt final : public ProjectVault::BrowserPrompt
+{
+public:
+    std::optional<QString> pin(const ProjectVault::ApprovalRequest&, const QString&) override
+    {
+        return QStringLiteral("402718");
+    }
+    std::optional<QString> masterPassword(const QString&, const QString&) override
+    {
+        return std::nullopt;
+    }
+    std::optional<QString> ownPassword(const ProjectVault::ApprovalRequest&, const QString&) override
+    {
+        return std::nullopt;
+    }
+    void dismiss() override
+    {
+    }
+};
+
+// What the browser saves while the window is open and unlocked, with the browser connection on.
+void testBrowserSaves(ProjectVault::ProjectVaultWidget& window)
+{
+    using Access = ProjectVault::ProjectVaultWidgetTestAccess;
+    const auto check = [](bool condition, const char* context) {
+        if (!condition) {
+            qFatal("Browser save regression: %s", context);
+        }
+    };
+    QString error;
+    const QByteArray token("dummy-window-pairing-token");
+    auto& store = Access::store(window);
+    check(store.saveBrowserAccess(ProjectVault::withBrowser(store.browserAccess(), QStringLiteral("Test"), token), error),
+          "pairing");
+    FakeHello hello;
+    PinPrompt prompt;
+    ProjectVault::BrowserBroker broker(window.session(), hello, prompt);
+    const auto save = [&](const QString& username, const QString& password) {
+        QJsonObject answer;
+        broker.handle(1,
+                      {{QStringLiteral("v"), 1},
+                       {QStringLiteral("id"), 1},
+                       {QStringLiteral("type"), QStringLiteral("save")},
+                       {QStringLiteral("token"), QString::fromLatin1(token.toBase64())},
+                       {QStringLiteral("origin"), QStringLiteral("https://saved.example.com")},
+                       {QStringLiteral("username"), username},
+                       {QStringLiteral("password"), password}},
+                      [&answer](const QJsonObject& reply) { answer = reply; });
+        return answer.value(QStringLiteral("ok")).toBool() ? answer.value(QStringLiteral("result")).toString()
+                                                           : answer.value(QStringLiteral("error")).toString();
+    };
+    const auto rows = [&window] {
+        QStringList names;
+        auto* list = credentials(window);
+        for (int row = 0; row < list->count(); ++row) {
+            names.append(rowName(list, row));
+        }
+        return names;
+    };
+    const auto title = [&window] { return window.findChild<QLabel*>(QStringLiteral("recordTitle"))->text(); };
+    const auto host = QStringLiteral("saved.example.com");
+    const auto user = QStringLiteral("browser user");
+
+    navEntry(window, QStringLiteral("All items"))->click();
+    const auto before = rows();
+    const auto selected = title();
+    check(!before.contains(host), "nothing was saved before");
+    check(save(user, QStringLiteral("dummy browser value")) == QStringLiteral("saved"), "save a new login");
+    check(rows().size() == before.size() + 1 && rows().contains(host), "the new login appears in the open window");
+    check(title() == selected, "the selected item stays selected");
+
+    // On another page the window stays there.
+    navEntry(window, QStringLiteral("Security audit"))->click();
+    check(save(QStringLiteral("second user"), QStringLiteral("dummy browser value")) == QStringLiteral("saved"),
+          "save from another page");
+    check(navEntry(window, QStringLiteral("Security audit"))->isChecked(), "the page stays open");
+    navEntry(window, QStringLiteral("All items"))->click();
+    check(rows().size() == before.size() + 2, "both are listed");
+
+    // While the login is being edited the browser has to wait, and afterwards both changes are there.
+    auto* list = credentials(window);
+    for (int row = 0; row < list->count(); ++row) {
+        if (rowName(list, row) == host && rowSubtitle(list, row).contains(user)) {
+            list->setCurrentRow(row);
+        }
+    }
+    check(title() == host, "select the saved login");
+    QString during;
+    QTimer::singleShot(0, [&] {
+        auto* dialog = recordDialog();
+        field<QLineEdit>(dialog, "recordName")->setText(QStringLiteral("Edited meanwhile"));
+        during = save(user, QStringLiteral("dummy second value"));
+        saveDialog(dialog);
+    });
+    button(window, QStringLiteral("Edit"))->click();
+    QApplication::processEvents();
+    check(during == QStringLiteral("busy"), "a save waits for an open dialog");
+    check(rows().contains(QStringLiteral("Edited meanwhile")), "the edit is saved");
+    check(save(user, QStringLiteral("dummy second value")) == QStringLiteral("updated"), "the save works afterwards");
+    check(rows().contains(QStringLiteral("Edited meanwhile")) && title() == QStringLiteral("Edited meanwhile"),
+          "the edit is kept by the save");
+    for (const auto& record : Access::records(window)) {
+        if (record.name == QStringLiteral("Edited meanwhile")) {
+            check(record.rotated == QDate::currentDate().toString(Qt::ISODate), "the window has the updated date");
+        }
+    }
+}
+
 void testBrowserSession()
 {
     using Access = ProjectVault::ProjectVaultWidgetTestAccess;
@@ -3745,6 +3856,8 @@ void testBrowserSession()
     check(!session.held(), "nothing is kept after the time");
     session.limitMs = 60 * 60 * 1000;
     check(unlock(password) && session.store(), "the next unlock starts the time again");
+
+    testBrowserSaves(window);
 
     // The Unlock factors count as before. A cancelled Hello or a wrong key leaves the kept vault where it is.
     const auto recovery = turnOnHello(window, password);

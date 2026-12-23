@@ -73,6 +73,8 @@ signals:
     void enabledChanged(bool on);
     // Whether the browser may use the vault, so whether store() gives one.
     void stateChanged(bool unlocked);
+    // The master password was given, which started the time.
+    void unlocked();
     void epochChanged();
     void recordsChanged();
     // The window locks itself and hands its catalog over at once.

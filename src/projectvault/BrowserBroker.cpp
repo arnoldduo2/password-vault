@@ -9,16 +9,20 @@
 #include "HelloProtection.h"
 #include "ItemTypes.h"
 #include "PayloadStore.h"
+#include "RecordDialog.h"
 #include "SiteMatch.h"
 #include "VaultSession.h"
 #include "crypto/Random.h"
 #include "keys/CompositeKey.h"
 #include "keys/PasswordKey.h"
 
+#include <QDate>
+#include <QFile>
 #include <QJsonArray>
 #include <QScopeGuard>
 #include <QSet>
 #include <QStringList>
+#include <QUrl>
 
 #include <algorithm>
 
@@ -39,8 +43,14 @@ const auto HandleField = QStringLiteral("handle");
 const auto TabField = QStringLiteral("tab");
 const auto TokenField = QStringLiteral("token");
 const auto BrowserField = QStringLiteral("browser");
+const auto UsernameField = QStringLiteral("username");
+const auto PasswordField = QStringLiteral("password");
+const auto ResultField = QStringLiteral("result");
 
 constexpr int MaxWrongPins = 3;
+constexpr int MaxWrongGuesses = 5;
+constexpr int MaxUsername = 1024;
+constexpr int MaxPassword = 4096;
 constexpr int MaxAccounts = 50;
 constexpr int MaxBrowserName = 100;
 constexpr int TokenSize = 32;
@@ -68,6 +78,15 @@ bool validRequest(const QString& type, const QJsonObject& request)
     }
     if (type == QStringLiteral("find")) {
         return parseSite(text(request, OriginField)) && isWhole(request.value(TabField));
+    }
+    if (type == QStringLiteral("never")) {
+        return parseSite(text(request, OriginField)).has_value();
+    }
+    if (type == QStringLiteral("check") || type == QStringLiteral("save")) {
+        const auto password = text(request, PasswordField);
+        return parseSite(text(request, OriginField)) && request.value(UsernameField).isString()
+               && text(request, UsernameField).size() <= MaxUsername && !password.isEmpty()
+               && password.size() <= MaxPassword;
     }
     return type == QStringLiteral("fill") && !text(request, HandleField).isEmpty();
 }
@@ -118,6 +137,7 @@ BrowserBroker::BrowserBroker(VaultSession& session, HelloProvider& hello, Browse
             m_wrongPins = 0;
         }
     });
+    connect(&m_session, &VaultSession::unlocked, this, [this] { m_guesses.clear(); });
     // Whatever is typed now would no longer count.
     connect(&m_session, &VaultSession::epochChanged, this, [this] {
         if (m_active) {
@@ -181,7 +201,20 @@ BrowserBroker::Outcome BrowserBroker::answer(quint64 client, const QString& type
     m_activeLeft = false;
     m_epoch = m_session.epoch();
     const auto done = qScopeGuard([this] { m_active.reset(); });
-    return unlocking ? unlock() : pairing ? pair(request) : fill(client, request);
+    if (unlocking) {
+        return unlock();
+    }
+    if (type == QStringLiteral("fill")) {
+        return fill(client, request);
+    }
+    if (type == QStringLiteral("check")) {
+        return check(request);
+    }
+    // The rest writes. It waits for nothing the window is doing, which could be about to write as well.
+    if (m_session.windowBusy && m_session.windowBusy()) {
+        return {{}, Busy};
+    }
+    return pairing ? pair(request) : type == QStringLiteral("save") ? save(request) : never(request);
 }
 
 BrowserBroker::Outcome BrowserBroker::status(const QJsonObject& request) const
@@ -221,9 +254,6 @@ BrowserBroker::Outcome BrowserBroker::unlock()
 
 BrowserBroker::Outcome BrowserBroker::pair(const QJsonObject& request)
 {
-    if (m_session.windowBusy && m_session.windowBusy()) {
-        return {{}, Busy};
-    }
     const auto name = text(request, BrowserField).simplified();
     auto error = approveMaster(tr("Connect %1 to Vaultwerk? It can then ask for your website logins. You approve each one.")
                                    .arg(name),
@@ -332,26 +362,12 @@ BrowserBroker::Outcome BrowserBroker::fill(quint64 client, const QJsonObject& re
         const auto vault = m_session.store()->sharedVault();
         value = readSharedPassword(directory, vault, reference.entryId, KeyAccess(*m_session.store()).key());
     } else {
-        QString problem;
-        while (!value) {
-            auto typed = m_prompt.ownPassword(approval, problem);
-            const auto wipeTyped = qScopeGuard([&typed] { wipe(typed); });
-            error = interrupted();
-            if (error.isEmpty() && !typed) {
-                error = Cancelled;
-            }
-            if (!error.isEmpty()) {
-                return {{}, error};
-            }
-            auto key = QSharedPointer<CompositeKey>::create();
-            key->addKey(QSharedPointer<PasswordKey>::create(*typed));
-            wipe(typed);
+        error = approveOwn(approval, [&](const QSharedPointer<const CompositeKey>& key) {
             value = readPayloadPassword(directory, reference, key, record->payloadDigest);
-            error = interrupted();
-            if (!error.isEmpty()) {
-                return {{}, error};
-            }
-            problem = tr("Could not open the item. Check its password.");
+            return value.has_value();
+        });
+        if (!error.isEmpty()) {
+            return {{}, error};
         }
     }
     error = interrupted();
@@ -362,6 +378,223 @@ BrowserBroker::Outcome BrowserBroker::fill(quint64 client, const QJsonObject& re
         return {{}, error};
     }
     return {{{QStringLiteral("username"), record->username}, {QStringLiteral("password"), *value}}, {}};
+}
+
+std::optional<CatalogRecord> BrowserBroker::knownLogin(const QJsonObject& request) const
+{
+    const auto origin = text(request, OriginField);
+    const auto username = text(request, UsernameField).trimmed();
+    std::optional<CatalogRecord> ofDomain;
+    for (const auto& record : m_session.store()->records()) {
+        if (!record.isAccount || record.payloadFile
+            || record.username.trimmed().compare(username, Qt::CaseInsensitive) != 0) {
+            continue;
+        }
+        const auto match = matchSite(record.consoleUrl, origin);
+        if (match == SiteMatch::SameHost) {
+            return record;
+        }
+        if (match == SiteMatch::SameDomain && !ofDomain) {
+            ofDomain = record;
+        }
+    }
+    return ofDomain;
+}
+
+BrowserBroker::Outcome BrowserBroker::check(const QJsonObject& request)
+{
+    const auto result = [](const char* text) { return Outcome{{{ResultField, QLatin1String(text)}}, {}}; };
+    if (isNever(m_session.store()->browserAccess(), parseSite(text(request, OriginField))->host)) {
+        return result("never");
+    }
+    const auto known = knownLogin(request);
+    if (!known) {
+        return result("new");
+    }
+    // Neither is opened, so this tells nothing about a password.
+    if (!known->hasPayload || !known->payloadShared) {
+        return result("changed");
+    }
+    auto& guesses = m_guesses[known->id];
+    guesses.wrong.removeIf([](const QDeadlineTimer& until) { return until.hasExpired(); });
+    // Before the read: a right password must not be told either, or a page could go on trying.
+    guesses.stopped = guesses.stopped || guesses.wrong.size() >= MaxWrongGuesses;
+    if (guesses.stopped) {
+        return {{}, QStringLiteral("limit")};
+    }
+    // Copies: a vault read runs a nested event loop, in which the catalog can close.
+    const auto directory = m_session.store()->payloadDirectory();
+    const auto vault = m_session.store()->sharedVault();
+    auto value = readSharedPassword(directory, vault, payloadForRecord(*known).entryId, KeyAccess(*m_session.store()).key());
+    const auto wipeValue = qScopeGuard([&value] { wipe(value); });
+    const auto ended = interrupted();
+    if (!ended.isEmpty() || !value) {
+        return {{}, ended.isEmpty() ? Failed : ended};
+    }
+    if (*value == text(request, PasswordField)) {
+        return result("same");
+    }
+    m_guesses[known->id].wrong.append(QDeadlineTimer(guessMs));
+    return result("changed");
+}
+
+BrowserBroker::Outcome BrowserBroker::never(const QJsonObject& request)
+{
+    auto* store = m_session.store();
+    QString error;
+    const auto host = parseSite(text(request, OriginField))->host;
+    return {{}, store->saveBrowserAccess(withNever(store->browserAccess(), host, true), error) ? QString() : Failed};
+}
+
+BrowserBroker::Outcome BrowserBroker::save(const QJsonObject& request)
+{
+    const auto origin = text(request, OriginField);
+    auto value = text(request, PasswordField);
+    const auto wipeValue = qScopeGuard([&value] { value.fill(QChar()); });
+    const auto known = knownLogin(request);
+    QString error;
+    if (!known) {
+        CatalogRecord record;
+        record.id = QUuid::createUuid();
+        record.name = parseSite(origin)->host;
+        record.type = TypeName::Password;
+        record.isAccount = true;
+        record.protection = QStringLiteral("Standard");
+        record.payloadShared = true;
+        record.username = text(request, UsernameField).trimmed();
+        record.consoleUrl =
+            QUrl(origin).adjusted(QUrl::RemovePath | QUrl::RemoveQuery | QUrl::RemoveFragment).toString(QUrl::FullyEncoded);
+        error = storeShared(std::nullopt, record, value);
+    } else {
+        const bool own = known->hasPayload && !known->payloadShared;
+        const ApprovalRequest approval{siteName(origin), siteName(known->consoleUrl),
+                                       known->username.isEmpty() ? known->name : known->username, own, true};
+        error = approvePin(approval);
+        if (error.isEmpty()) {
+            error = own ? storeOwn(*known, approval, value) : storeShared(known->id, *known, value);
+        }
+    }
+    if (!error.isEmpty()) {
+        return {{}, error};
+    }
+    m_session.notifyRecordsChanged();
+    return {{{ResultField, known ? QStringLiteral("updated") : QStringLiteral("saved")}}, {}};
+}
+
+QString BrowserBroker::storeShared(const std::optional<QUuid>& known, CatalogRecord record, const QString& value)
+{
+    const auto directory = m_session.store()->payloadDirectory();
+    const auto vault = m_session.store()->sharedVault();
+    const auto staged = stageSharedPassword(directory, vault, payloadForRecord(record).entryId,
+                                            KeyAccess(*m_session.store()).key(), value, record.hasPayload, true);
+    // A browser that leaves now does not take the save back.
+    if (m_session.epoch() != m_epoch) {
+        if (staged) {
+            discardSharedVault(directory, staged->generation);
+        }
+        return Locked;
+    }
+    if (!staged) {
+        return Failed;
+    }
+    auto* store = m_session.store();
+    // The window can have saved something during the prompt or the write: its record counts, and its values must not be
+    // replaced by a copy made before them.
+    const auto current = known ? recordWithId(*store, *known) : std::optional<CatalogRecord>(record);
+    if (store->sharedVault().generation != vault.generation || !current || current->hasPayload != record.hasPayload
+        || (current->hasPayload && !current->payloadShared)) {
+        // Also the copy the window replaced, which it could not remove while it was being read here.
+        removeStaleSharedVaults(directory, store->sharedVault().generation);
+        return Busy;
+    }
+    record = *current;
+    record.hasPayload = true;
+    record.payloadShared = true;
+    record.payloadDigest.clear();
+    markRotated(record, QDate::currentDate());
+    QVector<CatalogRecord> records{record};
+    QString error;
+    const bool saved = known ? store->saveRecord(record, error, &*staged) : store->addRecords(records, error, &*staged);
+    return saved ? QString() : Failed;
+}
+
+QString BrowserBroker::storeOwn(const CatalogRecord& known, const ApprovalRequest& request, const QString& value)
+{
+    const auto directory = m_session.store()->payloadDirectory();
+    const auto previous = payloadForRecord(known);
+    // The same place the window uses for a replacement.
+    const auto next = payloadForRecord(QUuid::createUuidV5(previous.vaultId, QByteArrayLiteral("replacement")));
+    const auto path = payloadPath(directory, next);
+    if (QFile::exists(path)) {
+        // Left by a save that was cut off. Saving the item in the window picks it up.
+        return Failed;
+    }
+    QSharedPointer<const CompositeKey> key;
+    const auto refused = approveOwn(request, [&](const QSharedPointer<const CompositeKey>& typed) {
+        QByteArray digest;
+        key = typed;
+        return verifyPayload(directory, previous, typed, &digest)
+               && (known.payloadDigest.isEmpty() || known.payloadDigest == digest);
+    });
+    if (!refused.isEmpty()) {
+        return refused;
+    }
+    QByteArray digest;
+    const bool written = writePayloadPassword(directory, next, key, value, false, true, previous)
+                         && verifyPayload(directory, next, key, &digest);
+    const auto discard = [&path](const QString& error) {
+        QFile::remove(path);
+        return error;
+    };
+    if (m_session.epoch() != m_epoch) {
+        return discard(Locked);
+    }
+    if (!written) {
+        return discard(Failed);
+    }
+    auto* store = m_session.store();
+    auto current = recordWithId(*store, known.id);
+    if (!current || current->payloadId != known.payloadId || current->payloadShared) {
+        return discard(Busy);
+    }
+    current->payloadId = next.vaultId;
+    current->payloadDigest = digest;
+    markRotated(*current, QDate::currentDate());
+    QString error;
+    if (!store->saveRecord(*current, error)) {
+        return discard(Failed);
+    }
+    QFile::remove(payloadPath(directory, previous));
+    return {};
+}
+
+QString BrowserBroker::approveOwn(const ApprovalRequest& request,
+                                  const std::function<bool(const QSharedPointer<const CompositeKey>&)>& check)
+{
+    QString problem;
+    for (;;) {
+        auto typed = m_prompt.ownPassword(request, problem);
+        const auto wipeTyped = qScopeGuard([&typed] { wipe(typed); });
+        auto ended = interrupted();
+        if (!ended.isEmpty()) {
+            return ended;
+        }
+        if (!typed) {
+            return Cancelled;
+        }
+        auto key = QSharedPointer<CompositeKey>::create();
+        key->addKey(QSharedPointer<PasswordKey>::create(*typed));
+        wipe(typed);
+        const bool right = check(key);
+        ended = interrupted();
+        if (!ended.isEmpty()) {
+            return ended;
+        }
+        if (right) {
+            return {};
+        }
+        problem = tr("Could not open the item. Check its password.");
+    }
 }
 
 QString BrowserBroker::approveFill(const ApprovalRequest& request)

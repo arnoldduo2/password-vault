@@ -16,7 +16,9 @@
 #include "keys/PasswordKey.h"
 
 #include <QApplication>
+#include <QDate>
 #include <QDialog>
+#include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QLabel>
@@ -220,6 +222,28 @@ struct Fixture
     int lastId = 0;
 };
 
+QJsonObject login(const QString& type, const QString& username, const QString& password, const QString& origin = Origin)
+{
+    return Fixture::request(type, {{QStringLiteral("origin"), origin},
+                                   {QStringLiteral("username"), username},
+                                   {QStringLiteral("password"), password}});
+}
+QJsonObject checkOf(const QString& username, const QString& password, const QString& origin = Origin)
+{
+    return login(QStringLiteral("check"), username, password, origin);
+}
+QJsonObject saveOf(const QString& username, const QString& password, const QString& origin = Origin)
+{
+    return login(QStringLiteral("save"), username, password, origin);
+}
+// The "result", or the error in brackets.
+QString resultOf(const QJsonObject& reply)
+{
+    return reply.value(QStringLiteral("ok")).toBool()
+               ? reply.value(QStringLiteral("result")).toString()
+               : QStringLiteral("(%1)").arg(reply.value(QStringLiteral("error")).toString());
+}
+
 QString errorOf(const QJsonObject& reply)
 {
     if (reply.value(QStringLiteral("ok")).toBool()) {
@@ -251,6 +275,13 @@ private slots:
     void stopsWhenLocked();
     void unlocksThroughTheWindow();
     void approvesOneRequestAtATime();
+    void checksAPassword();
+    void limitsGuessing();
+    void remembersNever();
+    void savesANewLogin();
+    void updatesAKnownLogin();
+    void updatesAnItemWithItsOwnPassword();
+    void savesOnlyWhenItCan();
     void showsThePrompt();
 };
 
@@ -728,6 +759,294 @@ void TestBrowserBroker::approvesOneRequestAtATime()
     QCOMPARE(errorOf(f.fill(f.handleFor(Example))), QStringLiteral("no error"));
 }
 
+void TestBrowserBroker::checksAPassword()
+{
+    Fixture f;
+    const auto user = QStringLiteral("User@Example.com");
+    f.add(QStringLiteral("Other host"), QStringLiteral("https://shop.example.com"), user, QStringLiteral("dummy shop value"));
+    f.add(Example, Origin, user, Value);
+    f.add(QStringLiteral("Own"), Origin, QStringLiteral("own"), Value, true);
+    const auto wrong = QStringLiteral("dummy wrong value");
+    QCOMPARE(resultOf(f.send(checkOf(user, Value))), QStringLiteral("same"));
+    QCOMPARE(resultOf(f.send(checkOf(QStringLiteral(" user@example.COM"), Value))), QStringLiteral("same"));
+    QCOMPARE(resultOf(f.send(checkOf(user, wrong))), QStringLiteral("changed"));
+    QCOMPARE(resultOf(f.send(checkOf(user, Value.toUpper()))), QStringLiteral("changed"));
+    QCOMPARE(resultOf(f.send(checkOf(QStringLiteral("someone else"), Value))), QStringLiteral("new"));
+    QCOMPARE(resultOf(f.send(checkOf({}, Value))), QStringLiteral("new"));
+    QCOMPARE(resultOf(f.send(checkOf(user, Value, QStringLiteral("https://example.org")))), QStringLiteral("new"));
+    // Another host of the domain is the same login.
+    QCOMPARE(resultOf(f.send(checkOf(user, QStringLiteral("dummy shop value"), QStringLiteral("https://shop.example.com")))),
+             QStringLiteral("same"));
+    // Its own password is not asked for.
+    QCOMPARE(resultOf(f.send(checkOf(QStringLiteral("own"), Value))), QStringLiteral("changed"));
+    QVERIFY(f.prompt.asked.isEmpty());
+
+    f.lockWindow();
+    QCOMPARE(resultOf(f.send(checkOf(user, Value))), QStringLiteral("same"));
+    QVERIFY(f.session.held()->isSealed());
+    QTimer::singleShot(0, &f.context, [&f] { f.session.lockAll(); });
+    QCOMPARE(resultOf(f.send(checkOf(user, Value))), QStringLiteral("(locked)"));
+
+    const auto bad = QStringLiteral("(badRequest)");
+    for (const auto& type : {QStringLiteral("check"), QStringLiteral("save")}) {
+        QCOMPARE(resultOf(f.send(login(type, user, {}))), bad);
+        QCOMPARE(resultOf(f.send(login(type, user, QString(4097, QLatin1Char('x'))))), bad);
+        QCOMPARE(resultOf(f.send(login(type, user, Value, QStringLiteral("http://login.example.com")))), bad);
+        QCOMPARE(resultOf(f.send(login(type, QString(1025, QLatin1Char('x')), Value))), bad);
+        auto request = login(type, user, Value);
+        request.remove(QStringLiteral("username"));
+        QCOMPARE(resultOf(f.send(request)), bad);
+        // Within the limits: only the lock stands in the way.
+        QCOMPARE(resultOf(f.send(login(type, {}, QString(4096, QLatin1Char('x'))))), QStringLiteral("(locked)"));
+    }
+}
+
+void TestBrowserBroker::limitsGuessing()
+{
+    Fixture f;
+    f.add(Example, Origin, QStringLiteral("user"), Value);
+    f.add(QStringLiteral("Other"), Origin, QStringLiteral("other"), Value);
+    const auto guess = [&f](int number, const QString& username = QStringLiteral("user")) {
+        return resultOf(f.send(checkOf(username, QStringLiteral("dummy guess %1").arg(number)), number % 2 + 1));
+    };
+    for (int i = 0; i < 5; ++i) {
+        QCOMPARE(guess(i), QStringLiteral("changed"));
+        // The right one neither counts nor starts the count again.
+        QCOMPARE(resultOf(f.send(checkOf(QStringLiteral("user"), Value))),
+                 i < 4 ? QStringLiteral("same") : QStringLiteral("(limit)"));
+    }
+    QCOMPARE(guess(6), QStringLiteral("(limit)"));
+    QCOMPARE(guess(7, QStringLiteral("other")), QStringLiteral("changed"));
+    // Locking the window alone is no unlock.
+    f.lockWindow();
+    QCOMPARE(guess(8), QStringLiteral("(limit)"));
+    f.session.lockAll();
+    QString error;
+    QVERIFY(f.store->open(Password, false, error));
+    f.session.windowUnlocked(f.store.get());
+    QCOMPARE(resultOf(f.send(checkOf(QStringLiteral("user"), Value))), QStringLiteral("same"));
+
+    // Only those of the last hour count.
+    f.broker.guessMs = 1;
+    for (int i = 0; i < 7; ++i) {
+        QCOMPARE(guess(i), QStringLiteral("changed"));
+        QTest::qWait(5);
+    }
+}
+
+void TestBrowserBroker::remembersNever()
+{
+    Fixture f;
+    f.add(Example, Origin, QStringLiteral("user"), Value);
+    const auto never = Fixture::request(QStringLiteral("never"), {{QStringLiteral("origin"), Origin}});
+    f.session.windowBusy = [] { return true; };
+    QCOMPARE(errorOf(f.send(never)), QStringLiteral("busy"));
+    f.session.windowBusy = {};
+    QCOMPARE(resultOf(f.send(checkOf(QStringLiteral("user"), Value))), QStringLiteral("same"));
+    QCOMPARE(errorOf(f.send(never)), QStringLiteral("no error"));
+    QCOMPARE(resultOf(f.send(checkOf(QStringLiteral("user"), Value))), QStringLiteral("never"));
+    QCOMPARE(resultOf(f.send(checkOf(QStringLiteral("user"), Value, QStringLiteral("https://shop.example.com")))),
+             QStringLiteral("same"));
+    QVERIFY(isNever(f.store->browserAccess(), QStringLiteral("login.example.com")));
+    // Filling goes on.
+    QCOMPARE(f.find().size(), 1);
+    QCOMPARE(errorOf(f.send(Fixture::request(QStringLiteral("never"), {{QStringLiteral("origin"), QStringLiteral("http://x.test")}}))),
+             QStringLiteral("badRequest"));
+}
+
+void TestBrowserBroker::savesANewLogin()
+{
+    Fixture f;
+    int changes = 0;
+    connect(&f.session, &VaultSession::recordsChanged, this, [&changes] { ++changes; });
+    const auto password = QStringLiteral(" dummy new \u00e9 value ");
+    // The very first value, so there is no shared vault yet.
+    QCOMPARE(resultOf(f.send(saveOf(QStringLiteral(" new user "), password))), QStringLiteral("saved"));
+    QVERIFY(f.prompt.asked.isEmpty());
+    QCOMPARE(changes, 1);
+    QCOMPARE(f.store->records().size(), 1);
+    const auto record = f.store->records().first();
+    QCOMPARE(record.name, QStringLiteral("login.example.com"));
+    QCOMPARE(record.consoleUrl, Origin);
+    QCOMPARE(record.username, QStringLiteral("new user"));
+    QCOMPARE(record.type, TypeName::Password);
+    QCOMPARE(record.protection, QStringLiteral("Standard"));
+    QVERIFY(record.isAccount && record.hasPayload && record.payloadShared && !record.payloadFile);
+    QCOMPARE(record.updated, QDate::currentDate().toString(Qt::ISODate));
+    QCOMPARE(readSharedPassword(f.store->payloadDirectory(), f.store->sharedVault(), payloadForRecord(record).entryId,
+                                f.store->keyFor(Password)).value_or(QString()),
+             password);
+
+    // Behind a locked window, and it can be filled at once.
+    f.lockWindow();
+    QCOMPARE(resultOf(f.send(saveOf(QStringLiteral("second"), Value, QStringLiteral("https://example.org:8443")))),
+             QStringLiteral("saved"));
+    QVERIFY(f.session.held()->isSealed());
+    const auto offered = f.find(QStringLiteral("https://example.org:8443"));
+    QCOMPARE(offered.size(), 1);
+    QCOMPARE(offered.first().toObject().value(QStringLiteral("name")).toString(), QStringLiteral("example.org"));
+    f.prompt.answers = {Pin};
+    QCOMPARE(f.fill(offered.first().toObject().value(QStringLiteral("handle")).toString())
+                 .value(QStringLiteral("password")).toString(),
+             Value);
+    // It is really in the file.
+    f.session.lockAll();
+    QString error;
+    QVERIFY(f.store->open(Password, false, error));
+    QCOMPARE(f.store->records().size(), 2);
+}
+
+void TestBrowserBroker::updatesAKnownLogin()
+{
+    Fixture f;
+    f.add(QStringLiteral("Other host"), QStringLiteral("https://shop.example.com"), QStringLiteral("user"),
+          QStringLiteral("dummy shop value"));
+    const auto id = f.add(Example, Origin, QStringLiteral("User"), Value);
+    const auto now = [&f, &id] {
+        for (const auto& record : f.store->records()) {
+            if (record.id == id) {
+                return record;
+            }
+        }
+        return CatalogRecord();
+    };
+    const auto stored = [&f, &now] {
+        return readSharedPassword(f.store->payloadDirectory(), f.store->sharedVault(), payloadForRecord(now()).entryId,
+                                  f.store->keyFor(Password)).value_or(QString());
+    };
+    const auto next = QStringLiteral("dummy next value");
+    QCOMPARE(resultOf(f.send(saveOf(QStringLiteral("user"), next))), QStringLiteral("(cancelled)"));
+    QCOMPARE(stored(), Value);
+    QVERIFY(now().rotated.isEmpty());
+
+    f.prompt.asked.clear();
+    f.prompt.answers = {WrongPin, Pin};
+    QCOMPARE(resultOf(f.send(saveOf(QStringLiteral("user"), next))), QStringLiteral("updated"));
+    QCOMPARE(f.prompt.asked, (QStringList{QStringLiteral("pin"), QStringLiteral("pin")}));
+    QVERIFY(f.prompt.last.update);
+    QCOMPARE(f.prompt.last.storedSite, QStringLiteral("login.example.com"));
+    QCOMPARE(f.store->records().size(), 2);
+    QCOMPARE(stored(), next);
+    const auto today = QDate::currentDate().toString(Qt::ISODate);
+    QCOMPARE(now().updated, today);
+    QCOMPARE(now().rotated, today);
+    QCOMPARE(now().name, Example);
+    QCOMPARE(now().username, QStringLiteral("User"));
+    auto previous = readSharedPrevious(f.store->payloadDirectory(), f.store->sharedVault(),
+                                       payloadForRecord(now()).entryId, f.store->keyFor(Password));
+    QVERIFY(previous && previous->size() == 1);
+    QCOMPARE(previous->first().value, Value);
+    QCOMPARE(resultOf(f.send(checkOf(QStringLiteral("user"), next))), QStringLiteral("same"));
+
+    // Wrong PINs count together with those of fills.
+    f.prompt.answers = {WrongPin, WrongPin};
+    QCOMPARE(errorOf(f.fill(f.handleFor(Example))), QStringLiteral("cancelled"));
+    f.prompt.answers = {WrongPin};
+    QCOMPARE(resultOf(f.send(saveOf(QStringLiteral("user"), Value))), QStringLiteral("(locked)"));
+    QVERIFY(!f.store->isOpen());
+}
+
+void TestBrowserBroker::updatesAnItemWithItsOwnPassword()
+{
+    Fixture f;
+    f.add(QStringLiteral("Own"), Origin, QStringLiteral("own"), Value, true);
+    const auto next = QStringLiteral("dummy next own value");
+    const auto files = [&f] {
+        return f.store->payloadDirectory().entryList({QStringLiteral("*.kdbx")}, QDir::Files);
+    };
+    const auto before = files();
+    f.prompt.answers = {Pin, Password};
+    QCOMPARE(resultOf(f.send(saveOf(QStringLiteral("own"), next))), QStringLiteral("(cancelled)"));
+    QCOMPARE(files(), before);
+    f.prompt.asked.clear();
+    f.prompt.answers = {Pin, OwnPassword};
+    QCOMPARE(resultOf(f.send(saveOf(QStringLiteral("own"), next))), QStringLiteral("updated"));
+    QCOMPARE(f.prompt.asked, (QStringList{QStringLiteral("pin"), QStringLiteral("own")}));
+    QCOMPARE(files().size(), before.size());
+    const auto record = f.store->records().first();
+    QVERIFY(!record.payloadShared);
+    auto key = QSharedPointer<CompositeKey>::create();
+    key->addKey(QSharedPointer<PasswordKey>::create(OwnPassword));
+    QCOMPARE(readPayloadPassword(f.store->payloadDirectory(), payloadForRecord(record), key, record.payloadDigest)
+                 .value_or(QString()),
+             next);
+    const auto previous =
+        readPayloadPrevious(f.store->payloadDirectory(), payloadForRecord(record), key, record.payloadDigest);
+    QVERIFY(previous && previous->size() == 1 && previous->first().value == Value);
+}
+
+void TestBrowserBroker::savesOnlyWhenItCan()
+{
+    Fixture f;
+    const auto id = f.add(Example, Origin, QStringLiteral("user"), Value);
+    const auto next = QStringLiteral("dummy next value");
+    const auto stored = [&f, &id] {
+        return readSharedPassword(f.store->payloadDirectory(), f.store->sharedVault(), payloadForRecord(id).entryId,
+                                  f.store->keyFor(Password)).value_or(QString());
+    };
+    const auto generations = [&f] {
+        return f.store->payloadDirectory().entryList({QStringLiteral("standard-*.kdbx")}, QDir::Files).size();
+    };
+    int changes = 0;
+    connect(&f.session, &VaultSession::recordsChanged, this, [&changes] { ++changes; });
+    const auto newOne = saveOf(QStringLiteral("new"), next);
+    const auto known = saveOf(QStringLiteral("user"), next);
+
+    f.session.windowBusy = [] { return true; };
+    f.prompt.answers = {Pin};
+    QCOMPARE(resultOf(f.send(newOne)), QStringLiteral("(busy)"));
+    QCOMPARE(resultOf(f.send(known)), QStringLiteral("(busy)"));
+    QVERIFY(f.prompt.asked.isEmpty());
+    f.session.windowBusy = {};
+
+    // The catalog can't be written.
+    const auto path = f.store->path();
+    QVERIFY(QFile::setPermissions(path, QFile::ReadOwner | QFile::ReadUser));
+    QCOMPARE(resultOf(f.send(newOne)), QStringLiteral("(failed)"));
+    QCOMPARE(resultOf(f.send(known)), QStringLiteral("(failed)"));
+    QVERIFY(QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner | QFile::ReadUser | QFile::WriteUser));
+    QCOMPARE(f.store->records().size(), 1);
+    QCOMPARE(stored(), Value);
+    QCOMPARE(generations(), 1);
+
+    // The window saved a value while this one was being written: neither may be lost.
+    QTimer::singleShot(0, &f.context, [&f] { f.add(QStringLiteral("Meanwhile"), Origin, QStringLiteral("other"), Value); });
+    QCOMPARE(resultOf(f.send(newOne)), QStringLiteral("(busy)"));
+    QCOMPARE(f.store->records().size(), 2);
+    QCOMPARE(stored(), Value);
+    QCOMPARE(generations(), 1);
+
+    // It renamed the login meanwhile: both changes are kept.
+    f.prompt.answers = {Pin};
+    f.prompt.onAsk = [&f, &id] {
+        for (auto record : f.store->records()) {
+            if (record.id == id) {
+                record.name = QStringLiteral("Renamed");
+                QString error;
+                QVERIFY(f.store->saveRecord(record, error));
+            }
+        }
+    };
+    QCOMPARE(resultOf(f.send(known)), QStringLiteral("updated"));
+    QCOMPARE(f.store->records().first().name, QStringLiteral("Renamed"));
+    QCOMPARE(stored(), next);
+    QCOMPARE(changes, 1);
+
+    // Locked during the write.
+    for (const auto& request : {newOne, known}) {
+        f.prompt.answers = {Pin};
+        QTimer::singleShot(request == known ? 1 : 0, &f.context, [&f] { f.session.lockAll(); });
+        QCOMPARE(resultOf(f.send(request)), QStringLiteral("(locked)"));
+        QString error;
+        QVERIFY(f.store->open(Password, false, error));
+        f.session.windowUnlocked(f.store.get());
+        QCOMPARE(f.store->records().size(), 2);
+        QCOMPARE(stored(), next);
+        QCOMPARE(generations(), 1);
+    }
+    QCOMPARE(changes, 1);
+}
+
 void TestBrowserBroker::showsThePrompt()
 {
     BrowserPromptWindow prompt;
@@ -767,6 +1086,15 @@ void TestBrowserBroker::showsThePrompt()
         QTest::keyClick(dialog, Qt::Key_Escape);
     });
     QVERIFY(!prompt.pin(request, QStringLiteral("wrong once")));
+
+    request.update = true;
+    during([&](QDialog* dialog) {
+        // First, because a failed check leaves here with the dialog open.
+        dialog->reject();
+        QCOMPARE(dialog->windowTitle(), QStringLiteral("Update a password"));
+        QVERIFY(!shows(dialog, QStringLiteral("Windows Hello")));
+    });
+    QVERIFY(!prompt.pin(request, {}));
 
     for (int kind = 0; kind < 3; ++kind) {
         QPointer<QDialog> open;

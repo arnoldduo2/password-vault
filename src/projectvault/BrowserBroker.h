@@ -10,7 +10,9 @@
 #include <QDeadlineTimer>
 #include <QHash>
 #include <QJsonObject>
+#include <QList>
 #include <QObject>
+#include <QSharedPointer>
 #include <QString>
 #include <QUuid>
 
@@ -44,6 +46,7 @@ public:
     std::function<void()> showWindow;
     // Tests shorten it.
     int handleMs = 2 * 60 * 1000;
+    int guessMs = 60 * 60 * 1000;
 
 private:
     // An empty error means it was done.
@@ -62,17 +65,35 @@ private:
         QDeadlineTimer until;
     };
 
+    // How often `check` was wrong about one login.
+    struct Guesses
+    {
+        QList<QDeadlineTimer> wrong;
+        bool stopped = false;
+    };
+
     Outcome answer(quint64 client, const QString& type, const QJsonObject& request);
     Outcome status(const QJsonObject& request) const;
     Outcome unlock();
     Outcome pair(const QJsonObject& request);
     Outcome find(quint64 client, const QJsonObject& request);
     Outcome fill(quint64 client, const QJsonObject& request);
+    Outcome check(const QJsonObject& request);
+    Outcome save(const QJsonObject& request);
+    Outcome never(const QJsonObject& request);
     bool isPaired(const QJsonObject& request) const;
+    // The login a user name on a page belongs to: of the same host, or else of another host of the domain.
+    std::optional<CatalogRecord> knownLogin(const QJsonObject& request) const;
+    // Both store `value` in one step with the record, or change nothing. They return the error to reply with.
+    QString storeShared(const std::optional<QUuid>& known, CatalogRecord record, const QString& value);
+    QString storeOwn(const CatalogRecord& known, const ApprovalRequest& request, const QString& value);
 
     // These ask until the answer is right. They return the error to reply with; empty when approved.
     QString approveFill(const ApprovalRequest& request);
     QString approvePin(const ApprovalRequest& request);
+    // `check` is given the key of the typed password, and can fail.
+    QString approveOwn(const ApprovalRequest& request,
+                       const std::function<bool(const QSharedPointer<const CompositeKey>&)>& check);
     // `check` is given the typed text, which is wiped after it.
     QString approveMaster(const QString& reason, const std::function<bool(QString&)>& check);
     bool isMasterPassword(const QString& typed) const;
@@ -83,6 +104,8 @@ private:
     HelloProvider& m_hello;
     BrowserPrompt& m_prompt;
     QHash<QString, Handle> m_handles;
+    // By record; forgotten at the next unlock.
+    QHash<QUuid, Guesses> m_guesses;
     // The client whose request is being approved: one at a time.
     std::optional<quint64> m_active;
     bool m_activeLeft = false;
