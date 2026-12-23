@@ -62,6 +62,8 @@
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QRegularExpression>
 #include <QSettings>
 #include <QFile>
@@ -124,6 +126,8 @@ public:
         if (!access || !widget.m_store->saveBrowserAccess(*access, error)) {
             qFatal("Test PIN failed: %s", qPrintable(error));
         }
+        // Where no browser is ever registered, and never the real place.
+        useProgram(widget, QStringLiteral("Software\\VaultwerkTest-none"), widget.m_programFolder.path());
         widget.m_session->setEnabled(true);
     }
     // Registers browsers under a private registry path, for a program in `folder`.
@@ -131,6 +135,12 @@ public:
     {
         widget.m_registryRoot = registryRoot;
         widget.m_programFolder.setPath(folder);
+        widget.m_browserAllowed = true;
+    }
+    // Not allowed is what a copy with another data directory gets.
+    static void allowBrowsers(ProjectVaultWidget& widget, bool allowed)
+    {
+        widget.m_browserAllowed = allowed;
     }
     static void setFolderOpener(ProjectVaultWidget& widget, std::function<void(const QUrl&)> opener)
     {
@@ -3996,10 +4006,15 @@ void testBrowserSettings()
     check(statusLabel, "the Browser card");
     auto* card = statusLabel->parentWidget();
     check(anyLabelContains(*card, QStringLiteral("While Vaultwerk is unlocked for the browser, its key stays in memory for "
-                                                 "up to 4 hours. Don't use your Windows PIN as the Vaultwerk PIN. Filling "
-                                                 "asks for the Vaultwerk PIN and Windows Hello, not for the Authenticator "
-                                                 "code.")),
+                                                 "up to 4 hours. Filling a password asks for the Vaultwerk PIN and Windows "
+                                                 "Hello, not for the Authenticator code. Filling only a user name, or a 2FA "
+                                                 "code within 60 seconds after its password, does not ask.")),
           "the card says what turning on means");
+    const auto shared = QStringLiteral("Someone who uses your Windows account can change the extension's files, or load a "
+                                       "false one, and collect passwords you fill or type afterwards. They can't open the "
+                                       "vault with that. The only full protection is a separate Windows account for them, "
+                                       "without administrator rights.");
+    check(anyLabelContains(*card, shared), "the card warns about people who share the Windows account");
     const auto turnOn = QStringLiteral("Turn on the browser connection");
     const auto turnOff = QStringLiteral("Turn off the browser connection");
     const auto changePin = QStringLiteral("Change PIN");
@@ -4040,6 +4055,10 @@ void testBrowserSettings()
                 if (qobject_cast<QInputDialog*>(shown)) {
                     qFatal("The PIN dialog did not open");
                 }
+                check(shown->width() <= 980 && shown->height() <= 640, "the dialog fits");
+                for (const auto* text : shown->findChildren<QLabel*>()) {
+                    check(text->height() >= text->heightForWidth(text->width()), "the dialog cuts nothing");
+                }
                 answer(static_cast<QDialog*>(shown));
             });
         });
@@ -4073,6 +4092,9 @@ void testBrowserSettings()
     };
     answerPin(turnOn, [&](QDialog* dialog) {
         const auto accept = QStringLiteral("Turn on");
+        check(anyLabelContains(*dialog, QStringLiteral("For someone who knows your Windows PIN, this PIN is the real barrier. "
+                                                       "Don't use your Windows PIN or a birthday.")),
+              "the PIN dialog says what the PIN is for");
         pick(dialog, {QStringLiteral("Chrome")});
         type(dialog, QStringLiteral("4027"), QStringLiteral("4027"));
         check(problemAfter(dialog, accept) == QStringLiteral("Use at least 6 digits."), "a short PIN");
@@ -4253,12 +4275,92 @@ void testBrowserSettings()
     check(pairedBrowsers(Access::store(window).browserAccess()).isEmpty()
               && !widgetTreeContains(window, QString(400, QLatin1Char('W'))),
           "the locked window shows no browser");
+    // Started with --data-directory: no connection, although the vault has a PIN and a paired browser.
+    Access::allowBrowsers(window, false);
     unlock();
+    const auto offer = [&] { return findButton(*card, turnOn); };
     check(content() == hostManifest(old), "a copy with its own data directory leaves the entries alone");
-    window.keepBrowserRegistration();
+    check(!session.isEnabled() && !session.store() && !Access::tray(window) && offer() && !offer()->isEnabled()
+              && !findButton(*card, changePin) && !findButton(*card, removeChrome),
+          "such a copy has no connection, and can't turn it on");
+    check(status()
+              == QStringLiteral("Not available here, because this Vaultwerk was started with --data-directory. Browsers "
+                                "connect only to the Vaultwerk with your usual vault."),
+          "it says why");
     lockVault(window);
+    check(!session.held(), "such a copy keeps nothing");
+    Access::allowBrowsers(window, true);
     unlock();
     check(content() == hostManifest(bridge) && !isRegistered(Browser::Edge, root), "the entries are put right");
+    window.setBrowserTaken(true);
+    check(status()
+              == QStringLiteral("On, but another Vaultwerk has the browser connection. Quit that one, then lock and unlock "
+                                "this vault."),
+          "another Vaultwerk has the connection");
+    window.setBrowserTaken(false);
+    check(status() == QStringLiteral("On. Registered for: Chrome, Brave."), "the connection is back");
+
+    // Other browsers, with everything else kept.
+    const auto changeTitle = QStringLiteral("Change browsers");
+    const auto kept = access();
+    const auto ticked = [](QDialog* dialog) {
+        QStringList names;
+        for (const auto* box : dialog->findChildren<QCheckBox*>()) {
+            if (box->isChecked()) {
+                names.append(box->text());
+            }
+        }
+        return names;
+    };
+    int changes = 0;
+    QObject::connect(&session, &VaultSession::browsersChanged, &window, [&changes] { ++changes; });
+    answerPrompt(QStringLiteral("dummy-wrong-password"), [&] { expectWarning(changeTitle, &said); });
+    button(*card, changeTitle)->click();
+    answerPin(changeTitle, [&](QDialog* dialog) {
+        check(ticked(dialog) == QStringList({QStringLiteral("Chrome"), QStringLiteral("Brave")}), "the present browsers");
+        check(!dialog->findChild<QLineEdit*>(), "no PIN is asked for");
+        field<QCheckBox>(dialog, "browserChrome")->setChecked(false);
+        field<QCheckBox>(dialog, "browserBrave")->setChecked(false);
+        button(*dialog, QStringLiteral("Change"))->click();
+        check(dialog->isVisible()
+                  && field<QLabel>(dialog, "browserProblem")->text() == QStringLiteral("Choose at least one browser."),
+              "one is needed");
+        button(*dialog, QStringLiteral("Cancel"))->click();
+    });
+    button(*card, changeTitle)->click();
+    check(isRegistered(Browser::Chrome, root) && isRegistered(Browser::Brave, root) && changes == 0, "cancelled");
+    const auto toEdge = [&](QDialog* dialog) {
+        field<QCheckBox>(dialog, "browserChrome")->setChecked(false);
+        field<QCheckBox>(dialog, "browserEdge")->setChecked(true);
+        button(*dialog, QStringLiteral("Change"))->click();
+    };
+    {
+        // Open without letting others replace it.
+        QFile held(manifest);
+        check(held.open(QIODevice::ReadOnly), "hold the browser file");
+        said.clear();
+        answerPin(changeTitle, [&](QDialog* dialog) {
+            expectWarning(changeTitle, &said);
+            toEdge(dialog);
+        });
+        button(*card, changeTitle)->click();
+    }
+    check(said.contains(QStringLiteral("could not be written")) && isRegistered(Browser::Chrome, root)
+              && !isRegistered(Browser::Edge, root) && isRegistered(Browser::Brave, root)
+              && content() == hostManifest(bridge) && changes == 0,
+          "a failure changes nothing");
+    answerPin(changeTitle, toEdge);
+    button(*card, changeTitle)->click();
+    check(!isRegistered(Browser::Chrome, root) && isRegistered(Browser::Edge, root) && isRegistered(Browser::Brave, root)
+              && changes == 1 && status() == QStringLiteral("On. Registered for: Edge, Brave."),
+          "the browsers are changed");
+    check(access() == kept && session.isEnabled(), "the PIN, the paired browsers and the sites are kept");
+    for (const auto browser : {Browser::Edge, Browser::Brave}) {
+        unregisterBrowser(browser, root);
+    }
+    button(window, QStringLiteral("Settings"))->click();
+    check(status() == QStringLiteral("On, but no browser is registered. Choose one with Change browsers."), "none is left");
+    check(registerBrowser(Browser::Edge, bridge, error, root), "register one again");
 
     // Off: everything is forgotten, after a question.
     save(withNever(access(), QStringLiteral("stays.example.com"), true));
@@ -4272,10 +4374,35 @@ void testBrowserSettings()
     answerOff(QMessageBox::Yes);
     check(isOff() && !session.store() && !session.held() && !Access::tray(window), "it is off");
     check(pairedBrowsers(access()).isEmpty() && neverSites(access()).size() == 1, "the browsers are forgotten");
-    window.keepBrowserRegistration();
     lockVault(window);
     unlock();
     check(isOff(), "unlocking while off registers nothing");
+
+    // Left by a restored vault, say: a turn-on that fails leaves an older entry, and one that works takes its place.
+    check(registerBrowser(Browser::Edge, old, error, root), "an older entry");
+    {
+        QFile held(path);
+        check(held.open(QIODevice::ReadOnly), "hold the catalog file");
+        answerPin(turnOn, [&](QDialog* dialog) {
+            check(ticked(dialog) == QStringList{QStringLiteral("Edge")}, "the older entry is ticked");
+            expectWarning(turnOn, &said);
+            complete(dialog);
+        });
+        button(*card, turnOn)->click();
+    }
+    check(!session.isEnabled() && isRegistered(Browser::Edge, root) && !isRegistered(Browser::Chrome, root)
+              && !isRegistered(Browser::Brave, root) && content() == hostManifest(old),
+          "a failed turn-on leaves the older entry as it was");
+    answerPin(turnOn, [&](QDialog* dialog) {
+        field<QCheckBox>(dialog, "browserEdge")->setChecked(false);
+        complete(dialog);
+    });
+    button(*card, turnOn)->click();
+    check(session.isEnabled() && !isRegistered(Browser::Edge, root) && isRegistered(Browser::Chrome, root)
+              && content() == hostManifest(bridge),
+          "only the chosen browsers are registered");
+    answerOff(QMessageBox::Yes);
+    check(isOff(), "off again");
 
     // The guide lists the logins that can't be filled, and warns about cards.
     const auto add = [&window](const QString& name, const QString& address, bool account = true) {
@@ -4313,7 +4440,16 @@ void testBrowserSettings()
         check(anyLabelContains(*dialog, QStringLiteral("Check that filling works before you delete anything")),
               "check before deleting");
         check(anyLabelContains(*dialog, QStringLiteral("Vaultwerk does not delete anything at Google")), "who deletes");
-        check(dialog->width() <= 980 && dialog->height() <= 640, "the guide fits");
+        const auto labels = dialog->findChildren<QLabel*>();
+        const auto at = [&labels](const QString& text) {
+            return std::find_if(labels.cbegin(), labels.cend(),
+                                [&text](const QLabel* label) { return label->text().contains(text); });
+        };
+        check(at(shared) != labels.cend() && (*at(shared))->y() < (*at(QStringLiteral("4. Only then delete")))->y(),
+              "the warning about a shared account comes before deleting");
+        if (dialog->width() > 980 || dialog->height() > 640) {
+            qFatal("The guide is too large: %d x %d", dialog->width(), dialog->height());
+        }
         for (auto* label : dialog->findChildren<QLabel*>()) {
             check(!label->isVisible() || label->height() >= label->heightForWidth(label->width()), "the guide cuts nothing");
         }
@@ -4493,6 +4629,170 @@ void testUpdateInstall()
     }
 }
 
+// Pictures of the browser connection's interface at the smallest size, for a person to look at.
+void saveBrowserScreenshots()
+{
+    using namespace ProjectVault;
+    using Access = ProjectVaultWidgetTestAccess;
+    const auto target = qEnvironmentVariable("VAULTWERK_SCREENSHOT_DIR");
+    if (target.isEmpty() || !QDir().mkpath(target)) {
+        return;
+    }
+    QStandardPaths::setTestModeEnabled(true);
+    QSettings ui(QStringLiteral("Vaultwerk"), QStringLiteral("UI"));
+    const bool hadTheme = ui.contains(QStringLiteral("darkMode"));
+    const auto storedTheme = ui.value(QStringLiteral("darkMode"));
+    const auto root = QStringLiteral("Software\\VaultwerkTest-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+    for (int theme = 0; theme < 2; ++theme) {
+        for (const auto browser : AllBrowsers) {
+            unregisterBrowser(browser, root);
+        }
+        QTemporaryDir directory;
+        const QDir folder(directory.path());
+        folder.mkpath(QStringLiteral("program/extension"));
+        for (const auto* name : {"program/vaultwerk-bridge.exe", "program/extension/manifest.json"}) {
+            QFile file(folder.filePath(QLatin1String(name)));
+            if (!file.open(QIODevice::WriteOnly)) {
+                qFatal("Test file creation failed");
+            }
+        }
+        const auto password = QStringLiteral("dummy-screenshot-password");
+        const auto pin = QStringLiteral("402718");
+        ProjectVaultWidget window(folder.filePath(QStringLiteral("catalog.kdbx")));
+        Access::useFakeHello(window);
+        Access::useProgram(window, root, folder.filePath(QStringLiteral("program")));
+        window.show();
+        window.resize(980, 640);
+        QApplication::processEvents();
+        passwordField(window, QStringLiteral("Master key"))->setText(password);
+        passwordField(window, QStringLiteral("Confirm master key"))->setText(password);
+        button(window, QStringLiteral("Create encrypted vault"))->click();
+        QApplication::processEvents();
+        const auto suffix = theme == 0 ? QStringLiteral("-light.png") : QStringLiteral("-dark.png");
+        if (auto* other = findButton(window, theme == 0 ? QStringLiteral("Switch to light mode")
+                                                        : QStringLiteral("Switch to dark mode"))) {
+            other->click();
+        }
+        const auto shoot = [&](QWidget* widget, const QString& name) {
+            QApplication::processEvents();
+            widget->grab().save(QDir(target).filePath(QStringLiteral("browser-") + name + suffix));
+        };
+        button(window, QStringLiteral("Settings"))->click();
+        auto* card = window.findChild<QLabel*>(QStringLiteral("browserStatus"))->parentWidget();
+        auto* area = window.findChild<QScrollArea*>();
+        for (auto* found : window.findChildren<QScrollArea*>()) {
+            area = found->isAncestorOf(card) ? found : area;
+        }
+        // The card is taller than the window: its upper end, then its lower one.
+        const auto shootCard = [&](const QString& name) {
+            QApplication::processEvents();
+            const int top = card->mapTo(area->widget(), QPoint()).y();
+            area->verticalScrollBar()->setValue(top - 10);
+            shoot(&window, name + QStringLiteral("-1"));
+            area->verticalScrollBar()->setValue(top + card->height() + 10 - area->viewport()->height());
+            shoot(&window, name + QStringLiteral("-2"));
+        };
+        const auto during = [&](const QString& title, const std::function<void(QDialog*)>& action) {
+            answerPrompt(password, [=] {
+                whenShown(modal(title), [action](QWidget* shown) { action(qobject_cast<QDialog*>(shown)); });
+            });
+        };
+        const auto turnOn = QStringLiteral("Turn on the browser connection");
+        Access::allowBrowsers(window, false);
+        window.setBrowserTaken(false);
+        shootCard(QStringLiteral("card-data-directory"));
+        Access::allowBrowsers(window, true);
+        window.setBrowserTaken(false);
+        shootCard(QStringLiteral("card-off"));
+        during(turnOn, [&](QDialog* dialog) {
+            shoot(dialog, QStringLiteral("turn-on"));
+            field<QLineEdit>(dialog, "browserPin")->setText(pin);
+            field<QLineEdit>(dialog, "browserPinAgain")->setText(pin);
+            button(*dialog, QStringLiteral("Turn on"))->click();
+            shoot(dialog, QStringLiteral("turn-on-problem"));
+            field<QCheckBox>(dialog, "browserChrome")->setChecked(true);
+            field<QCheckBox>(dialog, "browserEdge")->setChecked(true);
+            button(*dialog, QStringLiteral("Turn on"))->click();
+        });
+        button(*card, turnOn)->click();
+        QString error;
+        auto access = withBrowser(Access::store(window).browserAccess(), QStringLiteral("Chrome"), QByteArray("dummy-one"));
+        access = withBrowser(access, QStringLiteral("Edge"), QByteArray("dummy-two"));
+        access = withNever(access, QStringLiteral("bank.example.com"), true);
+        if (!Access::store(window).saveBrowserAccess(access, error)) {
+            qFatal("Test access failed: %s", qPrintable(error));
+        }
+        window.session().notifyAccessChanged();
+        if (auto* dismiss = findButton(window, QStringLiteral("Dismiss"))) {
+            dismiss->click();
+        }
+        shootCard(QStringLiteral("card-on"));
+        window.setBrowserTaken(true);
+        shootCard(QStringLiteral("card-taken"));
+        window.setBrowserTaken(false);
+        const auto change = QStringLiteral("Change browsers");
+        during(change, [&](QDialog* dialog) {
+            shoot(dialog, QStringLiteral("change"));
+            field<QCheckBox>(dialog, "browserChrome")->setChecked(false);
+            field<QCheckBox>(dialog, "browserEdge")->setChecked(false);
+            button(*dialog, QStringLiteral("Change"))->click();
+            shoot(dialog, QStringLiteral("change-problem"));
+            dialog->reject();
+        });
+        button(*card, change)->click();
+
+        BrowserPromptWindow prompt;
+        const auto shootPrompt = [&](const QString& title, const QString& name) {
+            whenShown(modal(title), [&shoot, name](QWidget* shown) {
+                shoot(shown, name);
+                static_cast<QDialog*>(shown)->reject();
+            });
+        };
+        const ApprovalRequest request{.site = QStringLiteral("login.example.com"),
+                                      .storedSite = QStringLiteral("shop.example.com"),
+                                      .name = QStringLiteral("Example shop"),
+                                      .account = QStringLiteral("anna@example.com")};
+        shootPrompt(QStringLiteral("Fill a login"), QStringLiteral("pin"));
+        prompt.pin(request, {});
+        shootPrompt(QStringLiteral("Fill a login"), QStringLiteral("pin-wrong"));
+        prompt.pin(request, QStringLiteral("2 wrong PINs were entered since the last right one. One more wrong PIN locks the "
+                                           "vault."));
+        shootPrompt(QStringLiteral("Vaultwerk"), QStringLiteral("connect"));
+        FakeHello hello;
+        BrowserBroker broker(window.session(), hello, prompt);
+        broker.handle(1,
+                      {{QStringLiteral("v"), 1},
+                       {QStringLiteral("id"), 1},
+                       {QStringLiteral("type"), QStringLiteral("pair")},
+                       {QStringLiteral("browser"), QStringLiteral("Chrome")}},
+                      [](const QJsonObject&) {});
+
+        for (const auto* name : {"Router", "Old forum", "Printer"}) {
+            CatalogRecord record;
+            record.name = QLatin1String(name);
+            record.type = QStringLiteral("Password");
+            record.isAccount = true;
+            record.projects = {QStringLiteral("Home")};
+            record.username = QStringLiteral("anna");
+            Access::saveRecord(window, record);
+        }
+        const auto guide = QStringLiteral("Leave Google Password Manager");
+        whenShown(modal(guide), [&](QWidget* dialog) {
+            shoot(dialog, QStringLiteral("guide"));
+            dialog->close();
+        });
+        button(window, guide)->click();
+    }
+    QSettings(QStringLiteral("HKEY_CURRENT_USER\\Software"), QSettings::NativeFormat)
+        .remove(root.section(QLatin1Char('\\'), 1));
+    if (hadTheme) {
+        ui.setValue(QStringLiteral("darkMode"), storedTheme);
+    } else {
+        ui.remove(QStringLiteral("darkMode"));
+    }
+    QStandardPaths::setTestModeEnabled(false);
+}
+
 int main(int argc, char** argv)
 {
     QApplication application(argc, argv);
@@ -4502,6 +4802,7 @@ int main(int argc, char** argv)
     testBundledFonts();
     testBrowserSession();
     testBrowserSettings();
+    saveBrowserScreenshots();
     testRestoreWithKeptVault();
     testRunningInstance();
     testPreviousPasswords();

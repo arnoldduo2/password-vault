@@ -40,7 +40,11 @@ public:
     struct BrowserConnection
     {
         bool vaultOpen = false;
+        // Off for good in a Vaultwerk started with --data-directory.
+        bool allowed = true;
         bool on = false;
+        // Another Vaultwerk has it, so the browsers don't reach this one.
+        bool taken = false;
         QStringList registered;
         QVector<PairedBrowser> paired;
         QStringList neverSites;
@@ -48,6 +52,8 @@ public:
         QString extensionFolder;
     };
     void setBrowserConnection(const BrowserConnection& connection);
+    // What sharing a Windows account means for the browser connection, also for the guide.
+    static QString sharedAccountWarning();
     // `status` is what the updater has to say; `available` offers the found update.
     void setUpdates(bool enabled, bool busy, bool automatic, bool available, const QString& status);
 
@@ -63,6 +69,7 @@ signals:
     void requirementsSaveRequested(const QJsonObject& policy);
     void browserToggleRequested();
     void browserPinRequested();
+    void browsersChangeRequested();
     void browserLockRequested();
     void browserRemoveRequested(const QUuid& id);
     void neverSiteRemoveRequested(const QString& host);

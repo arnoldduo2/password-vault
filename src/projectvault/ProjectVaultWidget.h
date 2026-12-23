@@ -28,6 +28,7 @@
 #include <optional>
 
 class QAction;
+class QCheckBox;
 class QComboBox;
 class QCloseEvent;
 class QDialog;
@@ -37,6 +38,7 @@ class QPushButton;
 class QStackedWidget;
 class QSystemTrayIcon;
 class QTimer;
+class QVBoxLayout;
 
 namespace ProjectVault
 {
@@ -71,9 +73,11 @@ public:
     VaultSession& session();
     // Shows the window in front, also from the tray.
     void bringForward();
-    // Called by main() for the vault in the usual place only: once it is unlocked with the browser connection on, the
-    // registered browsers are pointed at this program. A copy with another data directory leaves them alone.
-    void keepBrowserRegistration();
+    // Called by main() for the vault in the usual place only. A copy with another data directory never has the browser
+    // connection, even if its vault has a Vaultwerk PIN, and leaves the registered browsers alone.
+    void allowBrowserConnection();
+    // Whether another Vaultwerk has the connection, for the Settings page.
+    void setBrowserTaken(bool taken);
 
 private:
     friend class ProjectVaultWidgetTestAccess; // tests replace m_publishOverride; production never sets it
@@ -112,6 +116,10 @@ private:
     void turnBrowserOn();
     void turnBrowserOff();
     void changeBrowserPin();
+    // Registers other browsers, and keeps the PIN and everything else.
+    void changeBrowsers();
+    // One for each of AllBrowsers, ticked when it is registered.
+    QVector<QCheckBox*> addBrowserBoxes(QVBoxLayout* layout) const;
     // Asks for a new Vaultwerk PIN, typed twice, and with `browsers` also for at least one browser. Empty when cancelled.
     QString askNewPin(const QString& title, const QString& accept, QVector<Browser>* browsers = nullptr);
     // Saves a change of the browser data and tells both sides, or says why it failed.
@@ -299,7 +307,8 @@ private:
     QString m_registryRoot;
     QDir m_programFolder;
     std::function<void(const QUrl&)> m_openFolder;
-    bool m_keepsRegistration = false;
+    bool m_browserAllowed = false;
+    bool m_browserTaken = false;
     bool m_quitting = false;
     // Made on first use; tests put a fake here so Windows is never asked.
     std::unique_ptr<HelloProvider> m_hello;

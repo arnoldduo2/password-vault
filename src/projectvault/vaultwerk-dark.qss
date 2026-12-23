@@ -149,7 +149,10 @@ QLabel#muted {
     color: #BDC9C6;
 }
 
-QLabel#errorText {
+QLabel#errorText,
+QLabel#browserPinProblem,
+QLabel#browserProblem,
+QLabel#promptProblem {
     color: #FFB4AB;
     font-weight: 500;
 }
@@ -545,6 +548,8 @@ QScrollBar::sub-line:vertical {
 QWidget#sidebarBrand,
 QWidget#sidebarContent,
 QWidget#sidebarTags,
+QWidget#browserDetails,
+QWidget#browserRows,
 QWidget#filterPills,
 QWidget#inspectorContent,
 QStackedWidget#inspectorStack,
@@ -1107,6 +1112,13 @@ QFrame#generatorCard > QStackedWidget > QWidget,
 QWidget#generatorOptionRow,
 QFrame#generatorCard QCheckBox {
     background: transparent;
+}
+
+/* Fusion draws the empty box in the colour of the window behind it. */
+QDialog QCheckBox::indicator:unchecked {
+    background-color: #1C2020;
+    border: 1px solid #4B5A57;
+    border-radius: 3px;
 }
 
 QScrollArea#inspectorScroll,

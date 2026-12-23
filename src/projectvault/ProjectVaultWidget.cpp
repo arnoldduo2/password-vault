@@ -241,6 +241,18 @@ QLabel* label(const QString& text, const QString& role = {})
     return widget;
 }
 
+// `boxes` as addBrowserBoxes() made them.
+QVector<Browser> tickedBrowsers(const QVector<QCheckBox*>& boxes)
+{
+    QVector<Browser> ticked;
+    for (qsizetype i = 0; i < boxes.size(); ++i) {
+        if (boxes.at(i)->isChecked()) {
+            ticked.append(AllBrowsers[i]);
+        }
+    }
+    return ticked;
+}
+
 QComboBox* combo(const QString& heading, const QStringList& entries)
 {
     auto* widget = new QComboBox();
@@ -470,9 +482,15 @@ void ProjectVaultWidget::bringForward()
     activateWindow();
 }
 
-void ProjectVaultWidget::keepBrowserRegistration()
+void ProjectVaultWidget::allowBrowserConnection()
 {
-    m_keepsRegistration = true;
+    m_browserAllowed = true;
+}
+
+void ProjectVaultWidget::setBrowserTaken(bool taken)
+{
+    m_browserTaken = taken;
+    refreshBrowserSettings();
 }
 
 void ProjectVaultWidget::refreshTray()
@@ -1831,8 +1849,8 @@ void ProjectVaultWidget::unlockWith(QByteArray& secret)
         const auto older = !kept && m_store->loadedSchema() < CatalogSchema ? m_store->encryptedSnapshot(unread)
                                                                           : QByteArray();
         if (!factorsFor(GatedAction::Unlock).contains(Factor::Authenticator) || verifyUnlockCode(error)) {
-            m_session->setEnabled(hasPin(m_store->browserAccess()));
-            if (m_keepsRegistration && m_session->isEnabled()) {
+            m_session->setEnabled(m_browserAllowed && hasPin(m_store->browserAccess()));
+            if (m_session->isEnabled()) {
                 repairRegistration(bridgePath(), m_registryRoot);
             }
             m_session->windowUnlocked(m_store.get());
@@ -1935,15 +1953,15 @@ void ProjectVaultWidget::refreshBrowserSettings()
 {
     SettingsPage::BrowserConnection connection;
     connection.vaultOpen = !m_sample && m_store->isOpen();
-    if (connection.vaultOpen) {
+    connection.allowed = m_browserAllowed;
+    connection.taken = m_browserTaken;
+    if (connection.vaultOpen && m_browserAllowed) {
         const auto& access = m_store->browserAccess();
         connection.on = hasPin(access);
         connection.paired = pairedBrowsers(access);
         connection.neverSites = neverSites(access);
-        for (const auto browser : AllBrowsers) {
-            if (isRegistered(browser, m_registryRoot)) {
-                connection.registered.append(browserName(browser));
-            }
+        for (const auto browser : registeredBrowsers(m_registryRoot)) {
+            connection.registered.append(browserName(browser));
         }
     }
     const QDir extension(m_programFolder.filePath(QStringLiteral("extension")));
@@ -1967,7 +1985,7 @@ bool ProjectVaultWidget::saveBrowserAccess(const QString& title, const QJsonObje
 void ProjectVaultWidget::toggleBrowser()
 {
     maskSecret();
-    if (m_sample || !m_store->isOpen()) {
+    if (m_sample || !m_browserAllowed || !m_store->isOpen()) {
         return;
     }
     if (hasPin(m_store->browserAccess())) {
@@ -1997,23 +2015,16 @@ void ProjectVaultWidget::turnBrowserOn()
         return;
     }
     const auto access = withPin(m_store->browserAccess(), pin);
-    QString error = access ? QString() : tr("The PIN could not be prepared. Try again.");
-    for (const auto browser : std::as_const(browsers)) {
-        if (!error.isEmpty() || !registerBrowser(browser, bridgePath(), error, m_registryRoot)) {
-            break;
-        }
-    }
-    if (error.isEmpty() && m_store->saveBrowserAccess(*access, error)) {
-        m_session->setEnabled(true);
-        m_session->notifyAccessChanged();
-        m_toast->showMessage(tr("The browser connection is on."));
+    QString error = tr("The PIN could not be prepared. Try again.");
+    // Nothing stays half on.
+    const auto save = [&](QString& why) { return m_store->saveBrowserAccess(*access, why); };
+    if (!access || !changeRegistration(browsers, bridgePath(), save, error, m_registryRoot)) {
+        QMessageBox::warning(this, title, error);
         return;
     }
-    // Nothing stays half on.
-    for (const auto browser : std::as_const(browsers)) {
-        unregisterBrowser(browser, m_registryRoot);
-    }
-    QMessageBox::warning(this, title, error);
+    m_session->setEnabled(true);
+    m_session->notifyAccessChanged();
+    m_toast->showMessage(tr("The browser connection is on."));
 }
 
 void ProjectVaultWidget::turnBrowserOff()
@@ -2054,12 +2065,73 @@ void ProjectVaultWidget::changeBrowserPin()
     }
 }
 
+void ProjectVaultWidget::changeBrowsers()
+{
+    maskSecret();
+    const auto title = tr("Change browsers");
+    if (!confirmCatalogPassword(this, title)) {
+        return;
+    }
+    QDialog dialog(this);
+    dialog.setWindowTitle(title);
+    auto* layout = new QVBoxLayout(&dialog);
+    const auto boxes = addBrowserBoxes(layout);
+    layout->addWidget(label(tr("The Vaultwerk PIN, the connected browsers and the sites whose passwords are never saved stay "
+                               "as they are."),
+                            QStringLiteral("muted")));
+    auto* problem = label({}, QStringLiteral("browserProblem"));
+    layout->addWidget(problem);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Cancel);
+    buttons->addButton(tr("Change"), QDialogButtonBox::AcceptRole);
+    layout->addWidget(buttons);
+    QVector<Browser> chosen;
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+        chosen = tickedBrowsers(boxes);
+        if (chosen.isEmpty()) {
+            problem->setText(tr("Choose at least one browser."));
+            boxes.first()->setFocus();
+            return;
+        }
+        dialog.accept();
+    });
+    prepareDialog(dialog, 440);
+    boxes.first()->setFocus();
+    if (dialog.exec() != QDialog::Accepted || !m_store->isOpen() || !hasPin(m_store->browserAccess())) {
+        return;
+    }
+    QString error;
+    if (changeRegistration(chosen, bridgePath(), [](QString&) { return true; }, error, m_registryRoot)) {
+        m_session->notifyBrowsersChanged();
+        m_toast->showMessage(tr("The browsers are changed."));
+    } else {
+        QMessageBox::warning(this, title, error);
+    }
+    refreshBrowserSettings();
+}
+
+QVector<QCheckBox*> ProjectVaultWidget::addBrowserBoxes(QVBoxLayout* layout) const
+{
+    layout->addWidget(label(tr("Browsers that may connect to Vaultwerk")));
+    const auto registered = registeredBrowsers(m_registryRoot);
+    QVector<QCheckBox*> boxes;
+    for (const auto browser : AllBrowsers) {
+        auto* box = new QCheckBox(browserName(browser));
+        box->setObjectName(QStringLiteral("browser") + browserName(browser));
+        box->setChecked(registered.contains(browser));
+        layout->addWidget(box);
+        boxes.append(box);
+    }
+    return boxes;
+}
+
 QString ProjectVaultWidget::askNewPin(const QString& title, const QString& accept, QVector<Browser>* browsers)
 {
     QDialog dialog(this);
     dialog.setWindowTitle(title);
     auto* layout = new QVBoxLayout(&dialog);
-    layout->addWidget(label(tr("Choose a Vaultwerk PIN of at least 6 digits. Don't use your Windows PIN.")));
+    layout->addWidget(label(tr("Choose a Vaultwerk PIN of at least 6 digits. For someone who knows your Windows PIN, this PIN "
+                               "is the real barrier. Don't use your Windows PIN or a birthday.")));
     const auto addField = [layout](const QString& text, const QString& name) {
         auto* caption = label(text);
         auto* edit = new QLineEdit();
@@ -2075,16 +2147,7 @@ QString ProjectVaultWidget::askNewPin(const QString& title, const QString& accep
     };
     auto* first = addField(tr("New Vaultwerk PIN"), QStringLiteral("browserPin"));
     auto* second = addField(tr("The same PIN again"), QStringLiteral("browserPinAgain"));
-    QVector<QCheckBox*> boxes;
-    if (browsers) {
-        layout->addWidget(label(tr("Browsers that may connect to Vaultwerk")));
-        for (const auto browser : AllBrowsers) {
-            auto* box = new QCheckBox(browserName(browser));
-            box->setObjectName(QStringLiteral("browser") + browserName(browser));
-            layout->addWidget(box);
-            boxes.append(box);
-        }
-    }
+    const auto boxes = browsers ? addBrowserBoxes(layout) : QVector<QCheckBox*>();
     auto* problem = label({}, QStringLiteral("browserPinProblem"));
     layout->addWidget(problem);
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Cancel);
@@ -2099,12 +2162,7 @@ QString ProjectVaultWidget::askNewPin(const QString& title, const QString& accep
             text = tr("The two PINs are not the same.");
             wrong = second;
         }
-        QVector<Browser> chosen;
-        for (qsizetype i = 0; i < boxes.size(); ++i) {
-            if (boxes.at(i)->isChecked()) {
-                chosen.append(AllBrowsers[i]);
-            }
-        }
+        const auto chosen = tickedBrowsers(boxes);
         if (text.isEmpty() && browsers && chosen.isEmpty()) {
             text = tr("Choose at least one browser.");
             wrong = boxes.first();
@@ -2143,6 +2201,7 @@ void ProjectVaultWidget::showLeavingGuide()
          {tr("1. Export your passwords from Chrome, then import the file with Import passwords in Settings."),
           tr("2. Open Vaultwerk from the browser's toolbar and turn on \"Stop the browser offering to save passwords\"."),
           tr("3. Sign in to a few websites with Vaultwerk. Check that filling works before you delete anything."),
+          SettingsPage::sharedAccountWarning(),
           tr("4. Only then delete the passwords in the browser and in your Google account, and after that the exported "
              "file: it holds every password in plain text. Vaultwerk does not delete anything at Google.")}) {
         layout->addWidget(label(step));
@@ -2173,7 +2232,9 @@ void ProjectVaultWidget::showLeavingGuide()
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     layout->addWidget(buttons);
-    prepareDialog(dialog, 600, 640);
+    prepareDialog(dialog, 760, 800);
+    // Wrapped lines ask for more height than they need at this width.
+    dialog.resize(dialog.width(), layout->totalHeightForWidth(dialog.width()));
     dialog.exec();
 }
 
@@ -2564,6 +2625,7 @@ QWidget* ProjectVaultWidget::createWorkspace()
     connect(m_settingsPage, &SettingsPage::helloToggleRequested, this, &ProjectVaultWidget::toggleHello);
     connect(m_settingsPage, &SettingsPage::browserToggleRequested, this, &ProjectVaultWidget::toggleBrowser);
     connect(m_settingsPage, &SettingsPage::browserPinRequested, this, &ProjectVaultWidget::changeBrowserPin);
+    connect(m_settingsPage, &SettingsPage::browsersChangeRequested, this, &ProjectVaultWidget::changeBrowsers);
     connect(m_settingsPage, &SettingsPage::browserLockRequested, m_session.get(), &VaultSession::lockAll);
     connect(m_settingsPage, &SettingsPage::browserRemoveRequested, this, [this](const QUuid& id) {
         saveBrowserAccess(tr("Remove a browser"), withoutBrowser(m_store->browserAccess(), id));

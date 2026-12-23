@@ -180,19 +180,23 @@ void SettingsPage::addBrowserSection()
 {
     m_browser = addSection(
         tr("Browser"),
-        tr("While Vaultwerk is unlocked for the browser, its key stays in memory for up to 4 hours. Don't use your "
-           "Windows PIN as the Vaultwerk PIN. Filling asks for the Vaultwerk PIN and Windows Hello, not for the "
-           "Authenticator code."));
+        tr("While Vaultwerk is unlocked for the browser, its key stays in memory for up to 4 hours. Filling a password "
+           "asks for the Vaultwerk PIN and Windows Hello, not for the Authenticator code. Filling only a user name, or a "
+           "2FA code within 60 seconds after its password, does not ask."));
+    m_browser->addWidget(plainLabel(sharedAccountWarning(), QStringLiteral("browserWarning")));
     m_browserStatus = plainLabel({}, QStringLiteral("browserStatus"));
     m_browser->addWidget(m_browserStatus);
     m_browserToggle = addButton(m_browser, tr("Turn on the browser connection"));
     connect(m_browserToggle, &QPushButton::clicked, this, &SettingsPage::browserToggleRequested);
 
     m_browserDetails = new QWidget();
+    m_browserDetails->setObjectName(QStringLiteral("browserDetails"));
     auto* details = new QVBoxLayout(m_browserDetails);
     details->setContentsMargins(0, 0, 0, 0);
     details->setSpacing(8);
     connect(addButton(details, tr("Change PIN")), &QPushButton::clicked, this, &SettingsPage::browserPinRequested);
+    connect(addButton(details, tr("Change browsers")), &QPushButton::clicked, this,
+            &SettingsPage::browsersChangeRequested);
     connect(addButton(details, tr("Lock now")), &QPushButton::clicked, this, &SettingsPage::browserLockRequested);
     m_browserRows = new QWidget();
     details->addWidget(m_browserRows);
@@ -210,6 +214,13 @@ void SettingsPage::addBrowserSection()
     m_leaveGoogle = addButton(m_browser, tr("Leave Google Password Manager"));
     connect(m_leaveGoogle, &QPushButton::clicked, this, &SettingsPage::leaveGoogleRequested);
     setBrowserConnection({});
+}
+
+QString SettingsPage::sharedAccountWarning()
+{
+    return tr("Someone who uses your Windows account can change the extension's files, or load a false one, and collect "
+              "passwords you fill or type afterwards. They can't open the vault with that. The only full protection is a "
+              "separate Windows account for them, without administrator rights.");
 }
 
 void SettingsPage::addBrowserRow(QVBoxLayout* rows,
@@ -240,19 +251,25 @@ void SettingsPage::setBrowserConnection(const BrowserConnection& connection)
 {
     const bool on = connection.vaultOpen && connection.on;
     m_browserStatus->setText(!connection.vaultOpen              ? tr("Unlock your vault to change this.")
-                             : !on                              ? tr("Off.")
-                             : connection.registered.isEmpty() ? tr("On, but no browser is registered. Turn it off and "
-                                                                    "on again to choose your browsers.")
+                             : !connection.allowed              ? tr("Not available here, because this Vaultwerk was started "
+                                                                    "with --data-directory. Browsers connect only to the "
+                                                                    "Vaultwerk with your usual vault.")
+                             : !on                             ? tr("Off.")
+                             : connection.taken                 ? tr("On, but another Vaultwerk has the browser connection. "
+                                                                    "Quit that one, then lock and unlock this vault.")
+                             : connection.registered.isEmpty() ? tr("On, but no browser is registered. Choose one "
+                                                                    "with Change browsers.")
                                                                 : tr("On. Registered for: %1.")
                                                                       .arg(connection.registered.join(QStringLiteral(", "))));
     m_browserToggle->setText(on ? tr("Turn off the browser connection") : tr("Turn on the browser connection"));
-    m_browserToggle->setEnabled(connection.vaultOpen);
+    m_browserToggle->setEnabled(connection.vaultOpen && connection.allowed);
     m_leaveGoogle->setEnabled(connection.vaultOpen);
 
     auto* before = m_browserRows;
     const auto* focused = window()->focusWidget();
     const bool hadFocus = focused && before->isAncestorOf(focused);
     m_browserRows = new QWidget();
+    m_browserRows->setObjectName(QStringLiteral("browserRows"));
     auto* rows = new QVBoxLayout(m_browserRows);
     rows->setContentsMargins(0, 0, 0, 0);
     rows->setSpacing(8);

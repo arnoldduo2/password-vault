@@ -149,7 +149,10 @@ QLabel#muted {
     color: #3E4947;
 }
 
-QLabel#errorText {
+QLabel#errorText,
+QLabel#browserPinProblem,
+QLabel#browserProblem,
+QLabel#promptProblem {
     color: #BA1A1A;
     font-weight: 500;
 }
@@ -545,6 +548,8 @@ QScrollBar::sub-line:vertical {
 QWidget#sidebarBrand,
 QWidget#sidebarContent,
 QWidget#sidebarTags,
+QWidget#browserDetails,
+QWidget#browserRows,
 QWidget#filterPills,
 QWidget#inspectorContent,
 QStackedWidget#inspectorStack,
