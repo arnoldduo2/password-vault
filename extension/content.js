@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Puts the Vaultwerk mark in the login fields of a page, shows the list and fills what the user chose.
+// The page is not trusted: it sees that the mark is there, but not what the list shows, and only the user's own click
+// opens it. What this script says about itself is not trusted either; the worker goes by what the browser says.
+
+(() => {
+  const MARK = 24;
+  const LIST = { width: 320, height: 264 };
+  const SCAN_MS = 250;
+  const POINTER_EVENTS = ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "dblclick"];
+
+  // Only a page that is https all the way up, on one site and not sandboxed.
+  const isAllowed =
+    self.origin === location.origin &&
+    location.protocol === "https:" &&
+    [...location.ancestorOrigins].every((origin) => origin === location.origin);
+
+  let forms = [];
+  // By input: { host }.
+  const marks = new Map();
+  // The open list: { host, id, form, input }.
+  let list = null;
+  let opening = 0;
+
+  // The worker is gone after the extension was updated; this script stays until the page is loaded again.
+  async function send(message) {
+    try {
+      return await chrome.runtime.sendMessage(message);
+    } catch {
+      return null;
+    }
+  }
+
+  // --- What is drawn over the page ---
+
+  // The page's own styles must not reach it, and it must not move anything in the page: a popover is in the top layer.
+  function makeHost(name, width, height) {
+    const host = document.createElement(name);
+    host.popover = "manual";
+    const styles = {
+      all: "initial", position: "fixed", inset: "auto", margin: "0", padding: "0", border: "0", overflow: "hidden",
+      background: "transparent", width: `${width}px`, height: `${height}px`,
+    };
+    for (const [property, value] of Object.entries(styles)) {
+      host.style.setProperty(property, value, "important");
+    }
+    return host;
+  }
+
+  // While a modal dialog is open, everything outside it can't be clicked.
+  function layerFor(input) {
+    for (let node = input; node; node = node.parentNode ?? node.host) {
+      if (node instanceof HTMLDialogElement && node.matches(":modal")) {
+        return node;
+      }
+    }
+    return document.documentElement;
+  }
+
+  function place(host, left, top) {
+    host.style.setProperty("left", `${Math.round(left)}px`, "important");
+    host.style.setProperty("top", `${Math.round(top)}px`, "important");
+  }
+
+  function setShown(host, shown) {
+    if (host.isConnected && host.matches(":popover-open") !== shown) {
+      host.togglePopover(shown);
+    }
+  }
+
+  function makeMark() {
+    const host = makeHost("vaultwerk-mark", MARK, MARK);
+    const root = host.attachShadow({ mode: "closed" });
+    const button = document.createElement("button");
+    button.type = "button";
+    // Not a stop for Tab, which would come between the fields of the page. The keyboard has a shortcut.
+    button.tabIndex = -1;
+    button.setAttribute("aria-label", "Vaultwerk: show logins for this field");
+    button.title = "Vaultwerk";
+    button.textContent = "V";
+    const style = new CSSStyleSheet();
+    style.replaceSync(`button {
+      width: 100%; height: 100%; margin: 0; padding: 0; border: 1px solid #1b5fb8; border-radius: 5px;
+      background: #ffffff; color: #1b5fb8; font: 700 14px/1 "Segoe UI", system-ui, sans-serif; cursor: pointer;
+    }
+    button:hover { background: #1b5fb8; color: #ffffff; }`);
+    root.adoptedStyleSheets = [style];
+    root.append(button);
+    return host;
+  }
+
+  const isOurs = (node) => node === list?.host || [...marks.values()].some(({ host }) => host === node);
+
+  // At the right end of the field, but beside a button that the site has put there. Null when the field is covered.
+  function placeForMark(input) {
+    const box = input.getBoundingClientRect();
+    const top = box.top + (box.height - MARK) / 2;
+    const root = input.getRootNode();
+    for (let i = 0; i < 3; ++i) {
+      const left = box.right - (i + 1) * (MARK + 4);
+      if (left < box.left) {
+        break;
+      }
+      const above = root
+        .elementsFromPoint(left + MARK / 2, top + MARK / 2)
+        .find((element) => !isOurs(element));
+      if (above === input) {
+        return { left, top };
+      }
+    }
+    return null;
+  }
+
+  function placeAll() {
+    for (const [input, { host }] of marks) {
+      const spot = isShown(input) ? placeForMark(input) : null;
+      if (spot) {
+        place(host, spot.left, spot.top);
+      }
+      setShown(host, spot !== null);
+    }
+    if (list?.input.isConnected) {
+      const box = list.input.getBoundingClientRect();
+      const { offsetWidth: width, offsetHeight: height } = list.host;
+      const below = box.bottom + 4;
+      const top = below + height <= innerHeight ? below : Math.max(4, box.top - height - 4);
+      place(list.host, Math.max(4, Math.min(box.left, innerWidth - width - 4)), top);
+    }
+  }
+
+  let placing = 0;
+  function placeSoon() {
+    placing ||= requestAnimationFrame(() => {
+      placing = 0;
+      placeAll();
+    });
+  }
+
+  // --- Finding the forms ---
+
+  const observed = new WeakSet();
+  const observer = new MutationObserver(scanSoon);
+  function observe(root) {
+    if (!observed.has(root)) {
+      observed.add(root);
+      observer.observe(root, {
+        childList: true, subtree: true, attributes: true,
+        attributeFilter: ["type", "style", "class", "hidden", "disabled", "readonly", "open"],
+      });
+    }
+  }
+
+  function scan() {
+    const roots = [];
+    forms = findForms(document, roots);
+    roots.forEach(observe);
+    const wanted = new Set(
+      forms
+        .filter(({ kind }) => kind === "login" || kind === "username")
+        .flatMap(({ username, password }) => [username, password])
+        .filter(Boolean),
+    );
+    for (const [input, { host }] of marks) {
+      if (!wanted.has(input) || !host.isConnected) {
+        host.remove();
+        marks.delete(input);
+      }
+    }
+    for (const input of wanted) {
+      if (!marks.has(input)) {
+        const host = makeMark();
+        marks.set(input, { host });
+        layerFor(input).append(host);
+      }
+    }
+    placeAll();
+  }
+
+  let scanning = null;
+  function scanSoon(changes) {
+    // Our own marks and list are changes to the page as well.
+    if (changes?.every(({ target, addedNodes, removedNodes }) =>
+      isOurs(target) || (addedNodes.length + removedNodes.length > 0 && [...addedNodes, ...removedNodes].every(isOurs)))) {
+      return;
+    }
+    scanning ??= setTimeout(() => {
+      scanning = null;
+      scan();
+    }, SCAN_MS);
+  }
+
+  // --- The list ---
+
+  function closeList(focus) {
+    ++opening;
+    if (!list) {
+      return;
+    }
+    const { host, input } = list;
+    list = null;
+    host.remove();
+    if (focus) {
+      input.focus({ preventScroll: true });
+    }
+  }
+
+  async function openList(input) {
+    closeList();
+    const form = forms.find(({ username, password }) => username === input || password === input);
+    if (!form) {
+      return;
+    }
+    const turn = ++opening;
+    const reply = await send({ type: "open", wants: form.kind });
+    if (turn !== opening || !reply?.list || !input.isConnected) {
+      return;
+    }
+    const host = makeHost(
+      "vaultwerk-list", Math.min(LIST.width, innerWidth - 8), Math.min(LIST.height, innerHeight - 8),
+    );
+    const root = host.attachShadow({ mode: "closed" });
+    const frame = document.createElement("iframe");
+    frame.title = "Vaultwerk logins";
+    frame.style.cssText = "display: block; width: 100%; height: 100%; border: 0; border-radius: 8px;";
+    frame.src = `${chrome.runtime.getURL("list.html")}#${reply.list}`;
+    frame.addEventListener("load", () => frame.focus(), { once: true });
+    root.append(frame);
+    list = { host, id: reply.list, form, input };
+    layerFor(input).append(host);
+    setShown(host, true);
+    placeAll();
+  }
+
+  // The form as it is now: a page that draws itself again has new fields for the same form.
+  function currentForm(form) {
+    const fields = [form.username, form.password].filter(Boolean);
+    if (fields.every(isShown)) {
+      return form;
+    }
+    scan();
+    const same = forms.filter(({ kind }) => kind === form.kind);
+    return same.length === 1 ? same[0] : null;
+  }
+
+  async function fill(id) {
+    if (list?.id !== id) {
+      return;
+    }
+    const { form } = list;
+    const login = await send({ type: "take", list: id });
+    if (!login || list?.id !== id) {
+      return;
+    }
+    closeList();
+    const { username, password } = login;
+    let now = currentForm(form);
+    if (now?.username && username) {
+      fillField(now.username, username);
+      // Lets the page draw itself again before the next field.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      now = currentForm(form);
+    }
+    if (now?.password && password) {
+      fillField(now.password, password);
+    }
+  }
+
+  // --- What comes in ---
+
+  // Before the page's own listeners, so that a click on the mark neither closes a menu of the page nor is blocked by it.
+  function onPointer(event) {
+    const mark = [...marks].find(([, { host }]) => host === event.target);
+    if (mark) {
+      event.stopImmediatePropagation();
+      event.preventDefault();
+      if (event.type === "click" && event.isTrusted) {
+        const [input] = mark;
+        list?.input === input ? closeList(true) : openList(input);
+      }
+    } else if (event.type === "pointerdown" && event.isTrusted && event.target !== list?.host) {
+      closeList();
+    }
+  }
+
+  function focusedField() {
+    let active = document.activeElement;
+    while (active?.shadowRoot?.activeElement) {
+      active = active.shadowRoot.activeElement;
+    }
+    return active;
+  }
+
+  chrome.runtime.onMessage.addListener((message, sender) => {
+    if (sender.id !== chrome.runtime.id) {
+      return;
+    }
+    if (message.type === "introduce") {
+      // The worker reads the address of the whole page from the sender of this.
+      send({ type: "top" });
+    } else if (!isAllowed) {
+      return;
+    } else if (message.type === "ready") {
+      fill(message.list);
+    } else if (message.type === "close" && list?.id === message.list) {
+      closeList(true);
+    } else if (message.type === "show" && document.hasFocus()) {
+      scan();
+      openList(focusedField());
+    }
+  });
+
+  if (!isAllowed) {
+    return;
+  }
+  for (const type of POINTER_EVENTS) {
+    addEventListener(type, onPointer, true);
+  }
+  function start() {
+    observe(document);
+    scan();
+    // A custom element can get its shadow root without any change that the observer sees.
+    addEventListener("focusin", () => scanSoon(), true);
+    addEventListener("scroll", placeSoon, { capture: true, passive: true });
+    addEventListener("resize", placeSoon);
+    // Animations and late styles move fields without an event.
+    setInterval(() => marks.size > 0 && !document.hidden && placeAll(), 500);
+  }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", start, { once: true });
+  } else {
+    start();
+  }
+})();

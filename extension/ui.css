@@ -16,7 +16,8 @@
   box-sizing: border-box;
 }
 
-[hidden] {
+[hidden],
+p:empty {
   display: none !important;
 }
 
@@ -62,8 +63,12 @@ button.main {
   color: var(--on-accent);
 }
 
-button:disabled {
+button:disabled,
+button[aria-disabled="true"] {
   cursor: default;
+}
+
+button:disabled {
   opacity: 0.6;
 }
 
@@ -83,4 +88,52 @@ button:disabled {
 
 .popup button {
   margin-bottom: 8px;
+}
+
+/* Fills its frame in the page: its size must not tell the page how much is in it. */
+.list {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.list header {
+  padding: 10px 12px 8px;
+}
+
+.list h1 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.list p {
+  margin: 0;
+}
+
+.list #rows {
+  flex: 1;
+  padding: 4px 8px 8px;
+  overflow-y: auto;
+}
+
+.list button {
+  display: block;
+  margin-bottom: 6px;
+  text-align: left;
+}
+
+.list button span {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.list .name {
+  font-weight: 600;
+}
+
+.list .host {
+  font-size: 13px;
 }

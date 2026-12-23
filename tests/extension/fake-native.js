@@ -135,7 +135,12 @@ chrome.runtime.connectNative = () => {
   return port;
 };
 
-const isWhole = (value) => Number.isInteger(value) && value >= 0;
+// The browser itself handles the shortcut's keys, so a test calls what they would call.
+chrome.commands.onCommand.addListener = (callback) => {
+  fake.showList = (tab) => callback("show-logins", tab);
+};
+
+const isWhole =(value) => Number.isInteger(value) && value >= 0;
 const isText = (value) => typeof value === "string";
 
 function parseSite(address) {

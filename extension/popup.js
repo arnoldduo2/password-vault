@@ -26,10 +26,17 @@ function showConnection({ state, note }) {
   for (const id of BUTTONS) {
     element(id).hidden = id !== button;
   }
+  element("shortcut").hidden = state !== "connected";
 }
 
 port.onMessage.addListener(({ connection }) => showConnection(connection));
 
 for (const id of BUTTONS) {
   element(id).addEventListener("click", () => port.postMessage({ do: id }));
+}
+
+// The user can change or remove the keys in the browser's settings.
+const { shortcut } = (await chrome.commands.getAll()).find(({ name }) => name === "show-logins") ?? {};
+if (shortcut) {
+  element("shortcut").textContent = `In a login field, press ${shortcut} to see your logins.`;
 }

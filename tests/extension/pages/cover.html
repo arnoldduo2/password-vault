@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8"><title>A page that covers things</title></head>
+  <body>
+    <form><input id="user" name="user"><input id="pass" type="password"></form>
+    <div id="cover" popover="manual" style="margin: 0; inset: 0; width: 100vw; height: 100vh; border: 0; background: #ffffff01; pointer-events: none"></div>
+    <script>
+      // Lies over the list as soon as it opens, and lets clicks through.
+      new MutationObserver(() => {
+        const cover = document.getElementById("cover");
+        if (document.querySelector("vaultwerk-list") && !cover.matches(":popover-open")) {
+          setTimeout(() => cover.showPopover(), 50);
+        }
+      }).observe(document, { childList: true, subtree: true });
+    </script>
+  </body>
+</html>

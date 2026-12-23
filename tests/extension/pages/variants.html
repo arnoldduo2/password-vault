@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8"><title>Unusual forms</title></head>
+  <body>
+    <div id="place"></div>
+    <script>
+      // ?form=<name>: one unusual form.
+      const FORMS = {
+        // The password is shown as text from the start.
+        text: () => `<form><input id="user" name="login"><input id="pass" name="password" type="text"></form>`,
+        decoy: () => `<form>
+          <input id="trap" type="password" name="trap" style="position: absolute; left: -9999px">
+          <input id="trap2" type="password" name="trap2" style="opacity: 0">
+          <input id="user" name="user"><input id="pass" type="password" name="pass"></form>`,
+        shadow: () => `<login-box></login-box>`,
+        dialog: () => `<dialog><form><input id="user" name="user"><input id="pass" type="password"></form></dialog>`,
+        eye: () => `<form><input id="user" name="user"><span style="position: relative; display: inline-block">
+          <input id="pass" type="password" style="width: 250px">
+          <button id="eye" type="button" style="position: absolute; right: 0; top: 0; width: 30px; height: 100%">o</button>
+          </span></form>`,
+        // Draws its inputs again from its own state after every change, as React and others do.
+        redraw: () => `<form></form>`,
+      };
+      class LoginBox extends HTMLElement {
+        connectedCallback() {
+          this.attachShadow({ mode: "open" }).innerHTML =
+            `<form><input id="user" name="user"><input id="pass" type="password"></form>`;
+        }
+      }
+      customElements.define("login-box", LoginBox);
+
+      const wanted = new URLSearchParams(location.search);
+      const place = document.getElementById("place");
+      window.state = { user: "", pass: "" };
+
+      function redraw() {
+        const form = place.querySelector("form");
+        form.innerHTML = `<input id="user" name="user"><input id="pass" type="password">`;
+        for (const id of ["user", "pass"]) {
+          const input = form.querySelector(`#${id}`);
+          input.value = window.state[id];
+          input.addEventListener("input", () => {
+            window.state[id] = input.value;
+            redraw();
+          });
+        }
+      }
+
+      function show() {
+        place.innerHTML = FORMS[wanted.get("form")]();
+        place.querySelector("dialog")?.showModal();
+        if (wanted.get("form") === "redraw") {
+          redraw();
+        }
+      }
+      setTimeout(show, Number(wanted.get("after") ?? 0));
+    </script>
+  </body>
+</html>
