@@ -35,7 +35,7 @@ Do steps 2 to 4 in each browser you use.
 - **Update a password.** When a password has changed, Vaultwerk offers to update the saved one and asks for the Vaultwerk PIN.
 - **Old passwords are kept.** Vaultwerk keeps the last 5 passwords of a login. Open the login and choose **Previous passwords** to see or restore one.
 - **2FA codes.** If a login has a linked 2FA seed, its code can be filled within 60 seconds after the password without asking again. After that, Vaultwerk asks for the PIN and Windows Hello.
-- **Strong passwords.** In a sign-up form, Vaultwerk can make a password and fill it. It offers to save it after you have sent the form.
+- **Strong passwords.** In a sign-up form, Vaultwerk can make a password and fill it. It keeps that password ready to save, and asks once you have sent the form. This also happens on a site where you chose **Never here**.
 
 ### How long it stays unlocked
 
@@ -82,7 +82,8 @@ The portable build has no uninstaller. Before you delete its folder, choose **Tu
 
 - Vaultwerk does not recognise every login form. If the mark does not appear, copy the password from Vaultwerk.
 - If the browser can't open the offer to save by itself, a number appears on the Vaultwerk icon. Click the icon.
-- A password that waits for you to unlock Vaultwerk is dropped after 5 minutes, or when the browser closes.
+- An offer to save that you don't answer is dropped after 5 minutes, with a message that the password was not saved. Closing the browser drops it too, without a message.
+- If a website takes longer than about a minute to answer a sign-in or sign-up, Vaultwerk may not offer to save the password you typed. Add it in Vaultwerk by hand then.
 - On some laptops, Windows does not tell programs that the PC goes to sleep. Vaultwerk then locks when the PC wakes, before it answers the browser. A sleep of less than a minute is not noticed.
 - The browser connection works only with your usual vault, not when Vaultwerk is started with **--data-directory**.
 - With Windows Hello protection on, keep the recovery key somewhere safe: you need it after replacing the PC, resetting Hello, or restoring on another machine.
