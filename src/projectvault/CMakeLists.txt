@@ -33,6 +33,7 @@ add_library(vaultwerk_ui STATIC
     OverviewPage.cpp
     Navigation.cpp
     PayloadStore.cpp
+    PaymentCompany.cpp
     PaymentData.cpp
     ProjectVaultWidget.cpp
     ProtectedClipboard.cpp

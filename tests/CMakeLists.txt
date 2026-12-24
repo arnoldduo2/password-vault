@@ -262,6 +262,12 @@ add_unit_test(NAME testprojectvaultsitematch
         LIBS Qt6::Core Qt6::Network Qt6::Test)
 target_include_directories(testprojectvaultsitematch PRIVATE ../src)
 
+add_unit_test(NAME testprojectvaultpaymentcompany
+        SOURCES projectvault/TestPaymentCompany.cpp ../src/projectvault/PaymentCompany.cpp
+                ../src/projectvault/SiteMatch.cpp
+        LIBS Qt6::Core Qt6::Network Qt6::Test)
+target_include_directories(testprojectvaultpaymentcompany PRIVATE ../src)
+
 if(WIN32)
     add_unit_test(NAME testprojectvaultcatalogui
             SOURCES projectvault/TestCatalogWindow.cpp ../src/projectvault/UpdateSigning.cpp
