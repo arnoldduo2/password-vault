@@ -4008,13 +4008,15 @@ void testBrowserSettings()
     check(statusLabel, "the Browser card");
     auto* card = statusLabel->parentWidget();
     check(anyLabelContains(*card, QStringLiteral("While Vaultwerk is unlocked for the browser, its key stays in memory for "
-                                                 "up to 4 hours. Filling a password asks for the Vaultwerk PIN and Windows "
+                                                 "up to 4 hours. Filling a password or a card asks for the Vaultwerk PIN and Windows "
                                                  "Hello, not for the Authenticator code. Filling only a user name, or a 2FA "
-                                                 "code within 60 seconds after its password, does not ask.")),
+                                                 "code within 60 seconds after its password, does not ask. On any payment page "
+                                                 "the names, banks and last four digits of your cards can be seen before "
+                                                 "that.")),
           "the card says what turning on means");
     const auto shared = QStringLiteral("Someone who uses your Windows account can change the extension's files, or load a "
-                                       "false one, and collect passwords you fill or type afterwards. They can't open the "
-                                       "vault with that. The only full protection is a separate Windows account for them, "
+                                       "false one, and collect passwords and cards you fill or type afterwards. They can't "
+                                       "open the vault with that. The only full protection is a separate Windows account for them, "
                                        "without administrator rights.");
     check(anyLabelContains(*card, shared), "the card warns about people who share the Windows account");
     const auto turnOn = QStringLiteral("Turn on the browser connection");
@@ -4406,7 +4408,7 @@ void testBrowserSettings()
     answerOff(QMessageBox::Yes);
     check(isOff(), "off again");
 
-    // The guide lists the logins that can't be filled, and warns about cards.
+    // The guide lists the logins that can't be filled, and has steps for cards.
     const auto add = [&window](const QString& name, const QString& address, bool account = true) {
         CatalogRecord record;
         record.name = name;
@@ -4436,9 +4438,17 @@ void testBrowserSettings()
         check(list->count() == 1 && list->item(0)->text() == QStringLiteral("App login (user of App login)")
                   && !list->accessibleName().isEmpty(),
               "the login without an address is listed");
-        check(anyLabelContains(*dialog, QStringLiteral("Cards are not moved. Keep them in the browser, or add them to "
-                                                       "Vaultwerk by hand first.")),
-              "the warning about cards");
+        check(!anyLabelContains(*dialog, QStringLiteral("Cards are not moved")), "cards can be moved now");
+        const auto cards = field<QLabel>(dialog, "guideCards")->text();
+        auto from = -1;
+        for (const auto& step : {QStringLiteral("1. Add each card in Vaultwerk"),
+                                 QStringLiteral("2. Turn on \"Stop the browser saving and filling cards\""),
+                                 QStringLiteral("3. Pay once with a card that Vaultwerk filled"),
+                                 QStringLiteral("4. Only then delete the cards in the browser and in your Google account")}) {
+            const auto at = cards.indexOf(step);
+            check(at > from, "the steps for cards are in order");
+            from = at;
+        }
         check(anyLabelContains(*dialog, QStringLiteral("Check that filling works before you delete anything")),
               "check before deleting");
         check(anyLabelContains(*dialog, QStringLiteral("Vaultwerk does not delete anything at Google")), "who deletes");

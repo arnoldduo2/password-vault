@@ -2206,7 +2206,14 @@ void ProjectVaultWidget::showLeavingGuide()
              "file: it holds every password in plain text. Vaultwerk does not delete anything at Google.")}) {
         layout->addWidget(label(step));
     }
-    auto* cards = label(tr("Cards are not moved. Keep them in the browser, or add them to Vaultwerk by hand first."));
+    // Google leaves cards out of its export.
+    layout->addWidget(label(tr("Cards are not in the exported file. To move them:")));
+    auto* cards = label(QStringList{
+        tr("1. Add each card in Vaultwerk, or save it when Vaultwerk offers it after a payment."),
+        tr("2. Turn on \"Stop the browser saving and filling cards\" in the same toolbar window."),
+        tr("3. Pay once with a card that Vaultwerk filled."),
+        tr("4. Only then delete the cards in the browser and in your Google account."),
+    }.join(QLatin1Char('\n')));
     cards->setObjectName(QStringLiteral("guideCards"));
     layout->addWidget(cards);
     QStringList logins;

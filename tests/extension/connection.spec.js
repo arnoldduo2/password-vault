@@ -115,58 +115,66 @@ test("says when the browser connection is not set up", async ({ browserApp }) =>
 });
 
 const SWITCH = "Stop the browser offering to save passwords";
-const saving = (app) => app.fake(() => chrome.privacy.services.passwordSavingEnabled.get({}));
+const CARD_SWITCH = "Stop the browser saving and filling cards";
+const settingOf = (app, name) => app.fake((wanted) => chrome.privacy.services[wanted].get({}), name);
+const FREE = { value: true, levelOfControl: "controllable_by_this_extension" };
+const STOPPED = { value: false, levelOfControl: "controlled_by_this_extension" };
 
-test("the switch stops the browser offering to save passwords, and gives it back", async ({ browserApp }) => {
-  await browserApp.start();
-  let popup = await browserApp.openPopup();
-  const toggle = () => popup.getByRole("checkbox", { name: SWITCH });
-  await expect(toggle()).toBeEnabled();
-  await expect(toggle()).not.toBeChecked();
-  // Nothing changes before the user's click.
-  expect(await saving(browserApp)).toMatchObject({ value: true, levelOfControl: "controllable_by_this_extension" });
-  await toggle().click();
-  await expect(toggle()).toBeChecked();
-  await expect.poll(() => saving(browserApp)).toMatchObject({
-    value: false, levelOfControl: "controlled_by_this_extension",
-  });
-  // Card saving is not Vaultwerk's business yet.
-  expect(await browserApp.fake(() => chrome.privacy.services.autofillCreditCardEnabled.get({}))).toMatchObject({
-    value: true, levelOfControl: "controllable_by_this_extension",
-  });
-
-  await popup.close();
-  popup = await browserApp.openPopup();
-  await expect(toggle()).toBeChecked();
-  await toggle().click();
-  await expect(toggle()).not.toBeChecked();
-  await expect.poll(() => saving(browserApp)).toMatchObject({
-    value: true, levelOfControl: "controllable_by_this_extension",
-  });
-});
-
-for (const [levelOfControl, value, text] of [
-  ["not_controllable", true, "The browser's settings don't let Vaultwerk change this. Turn it off there yourself."],
-  ["controlled_by_other_extensions", true, "Another extension decides this, so Vaultwerk can't change it."],
-  ["not_controllable", false, "The browser does not offer to save passwords. Vaultwerk can't change this."],
+for (const [name, setting, other] of [
+  [SWITCH, "passwordSavingEnabled", "autofillCreditCardEnabled"],
+  [CARD_SWITCH, "autofillCreditCardEnabled", "passwordSavingEnabled"],
 ]) {
-  test(`the switch is locked and says why: ${levelOfControl}, ${value}`, async ({ browserApp }) => {
+  test(`a switch works, gives it back, and leaves the other alone: ${name}`, async ({ browserApp }) => {
     await browserApp.start();
-    const popup = await browserApp.context.newPage();
-    // Only a policy or another extension could cause this for real.
-    await popup.addInitScript((details) => {
-      window.changes = 0;
-      const setting = chrome.privacy.services.passwordSavingEnabled;
-      setting.get = async () => details;
-      setting.set = setting.clear = async () => ++window.changes;
-    }, { levelOfControl, value });
-    await popup.goto(`chrome-extension://${EXTENSION_ID}/popup.html`);
-    const toggle = popup.getByRole("checkbox", { name: SWITCH });
-    await expect(toggle).toBeDisabled();
-    await expect(toggle).toBeChecked({ checked: !value });
-    await expect(toggle).toHaveAccessibleDescription(text);
-    expect(await popup.evaluate(() => window.changes)).toBe(0);
+    let popup = await browserApp.openPopup();
+    const toggle = () => popup.getByRole("checkbox", { name });
+    await expect(toggle()).toBeEnabled();
+    await expect(toggle()).not.toBeChecked();
+    // Nothing changes before the user's click.
+    expect(await settingOf(browserApp, setting)).toMatchObject(FREE);
+    await toggle().click();
+    await expect(toggle()).toBeChecked();
+    await expect.poll(() => settingOf(browserApp, setting)).toMatchObject(STOPPED);
+    expect(await settingOf(browserApp, other)).toMatchObject(FREE);
+    await expect(popup.getByRole("checkbox", { checked: true })).toHaveCount(1);
+
+    await popup.close();
+    popup = await browserApp.openPopup();
+    await expect(toggle()).toBeChecked();
+    await toggle().click();
+    await expect(toggle()).not.toBeChecked();
+    await expect.poll(() => settingOf(browserApp, setting)).toMatchObject(FREE);
+    expect(await settingOf(browserApp, other)).toMatchObject(FREE);
   });
+
+  const off =
+    name === SWITCH
+      ? "The browser does not offer to save passwords. Vaultwerk can't change this."
+      : "The browser does not save or fill cards. Vaultwerk can't change this.";
+  for (const [levelOfControl, value, text] of [
+    ["not_controllable", true, "The browser's settings don't let Vaultwerk change this. Turn it off there yourself."],
+    ["controlled_by_other_extensions", true, "Another extension decides this, so Vaultwerk can't change it."],
+    ["not_controllable", false, off],
+  ]) {
+    test(`a switch is locked and says why: ${name}, ${levelOfControl}, ${value}`, async ({ browserApp }) => {
+      await browserApp.start();
+      const popup = await browserApp.context.newPage();
+      // Only a policy or another extension could cause this for real.
+      await popup.addInitScript(({ wanted, details }) => {
+        window.changes = 0;
+        const own = chrome.privacy.services[wanted];
+        own.get = async () => details;
+        own.set = own.clear = async () => ++window.changes;
+      }, { wanted: setting, details: { levelOfControl, value } });
+      await popup.goto(`chrome-extension://${EXTENSION_ID}/popup.html`);
+      const toggle = popup.getByRole("checkbox", { name });
+      await expect(toggle).toBeDisabled();
+      await expect(toggle).toBeChecked({ checked: !value });
+      await expect(toggle).toHaveAccessibleDescription(text);
+      await expect(popup.getByRole("checkbox", { name: name === SWITCH ? CARD_SWITCH : SWITCH })).toBeEnabled();
+      expect(await popup.evaluate(() => window.changes)).toBe(0);
+    });
+  }
 }
 
 test("a status that does not come shows an error after 5 seconds", async ({ browserApp }) => {
@@ -192,23 +200,24 @@ test("an approval has 2 minutes, and its prompt is taken back after that", async
   expect(await browserApp.fake(() => fake.active)).toBe(null);
 });
 
-test("pair, fill, code and save get 2 minutes, the short requests 5 seconds", async ({ browserApp }) => {
-  await browserApp.start({ clock: true, silent: ["pair", "fill", "code", "save", "find", "never"] });
-  const answers = await browserApp.fake(async () => {
+test("what waits for the user or the vault gets 2 minutes, the short requests 5 seconds", async ({ browserApp }) => {
+  const long = ["pair", "fill", "code", "save", "fillCard", "checkCard", "saveCard"];
+  const short = ["find", "never", "findCards"];
+  await browserApp.start({ clock: true, silent: [...long, ...short] });
+  const answers = await browserApp.fake(async (types) => {
     const { request } = fake;
     const seen = {};
-    for (const type of ["pair", "fill", "code", "save", "find", "never"]) {
+    for (const type of types) {
       (async () => (seen[type] = (await request(type)).error))();
     }
     await fake.advance(5000);
     const early = { ...seen };
     await fake.advance(115_000);
     return { early, late: seen };
-  });
-  expect(answers.early).toEqual({ find: "timeout", never: "timeout" });
-  expect(answers.late).toEqual({
-    find: "timeout", never: "timeout", pair: "timeout", fill: "timeout", code: "timeout", save: "timeout",
-  });
+  }, [...long, ...short]);
+  const timedOut = (types) => Object.fromEntries(types.map((type) => [type, "timeout"]));
+  expect(answers.early).toEqual(timedOut(short));
+  expect(answers.late).toEqual(timedOut([...long, ...short]));
 });
 
 test("after the helper leaves, it tries again after 30 seconds", async ({ browserApp }) => {

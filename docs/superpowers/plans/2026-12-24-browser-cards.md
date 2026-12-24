@@ -270,3 +270,33 @@ export async function topPage(tab);
 - [ ] **Step 4: Package and test** the setup as in 1.3, also over an installed 1.3.0 with the helper running, using a throwaway folder and vault.
 - [ ] **Step 5: Commit** "Prepare 1.4.0".
 - [ ] **Step 6: By hand with the owner:** Windows Hello; checkout pages of large shops and of software subscriptions, up to but not including the payment; a real renewal or purchase only if the owner wants to make one anyway. Cards are deleted at Google only after this. Signing, pushing and publishing wait for the owner.
+
+## Differences from the design
+
+Written while building tasks 1 to 8. Where the plan and the code left a choice, the one that is safest for the card was taken.
+
+**Companies**
+
+- **Shopify is not in the list.** No page of its own documentation names the domain of its card fields; only third parties do. A Shopify checkout therefore shows the warning for an unknown company, and can be filled after it.
+- Adyen's documentation does not name the domain either. It is taken from the source code Adyen publishes.
+- Another port is another party, and a company is known only on port 443.
+
+**Filling**
+
+- When no frame may have the number and the code, Vaultwerk does not send them at all.
+- A card that the window changes while the approval is open gives "expired", and nothing is filled.
+- The master password text also names the last four digits, the company and the warning.
+- A card whose stored value can't be read is left out of the list.
+- In a frame that has only a security code, that field has a mark too: the frame can't know that another one has the number.
+- After the approval the shop's page is filled last.
+- A script that has taken over the process of a frame can bring up the card list without a click, as for logins in 1.3. It can't read the list, and nothing is filled without the approval, which names that frame's address.
+
+**Saving**
+
+- A card with its own password, the same last four digits and another expiry counts as a guess, as it can't be compared. `saveCard` counts with `checkCard`.
+- Of several stored cards with the same number the one that expires last is updated. The stored name, bank and cardholder stay; a cardholder is added only when none is stored.
+- An update is `busy` after any change the window made to the vault since before the PIN.
+- When the guess limit is reached, a typed card can be tried again only after the next unlock.
+- What was typed is kept in the worker's memory while the page is open, for at most 10 minutes after the last change, and then for the 5 minutes of the prompt. The parts are joined only within one page of the shop and one address of the payment company, or with the shop's own page.
+- When a payment company draws its number frame again, the card is not offered until that field is gone too.
+- A payment that was refused can still bring up the offer, as nobody can tell. A site that empties the number field and stays on the page brings up none.

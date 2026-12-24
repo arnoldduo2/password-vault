@@ -136,7 +136,7 @@ The prompt is drawn in an extension page, not in the website's own content, so t
 - **Sleep.** Windows tells Vaultwerk when it locks, when the lid closes, and when a PC with classic sleep (S3) goes to sleep. With Modern Standby, desktop programs are suspended, and only those that registered for it are told ([Desktop Activity Moderator](https://learn.microsoft.com/windows/win32/w8cookbook/desktop-activity-moderator)). So Vaultwerk also looks at a clock that goes on during sleep: a gap of more than a minute locks everything before any request is answered, and the 4 hours include time asleep. In that case the protected key stays in memory until the PC wakes, and a sleep under a minute is not noticed.
 - **Windows Hello.** If Hello is not available or fails, filling asks for the master password instead of dropping to the PIN alone. Cancelling Hello cancels the fill.
 - **Usernames** are shown for the matching site while the vault is unlocked for the browser, without approval, to anyone at the unlocked PC. The owner accepted this. New logins are saved without approval too.
-- **A shared Windows account.** Someone who uses it can change the extension's files, or load a false one, and collect passwords filled or typed afterwards. They can't open the vault with that. No code closes this gap; the only full protection is a separate Windows account for them, without administrator rights.
+- **A shared Windows account.** Someone who uses it can change the extension's files, or load a false one, and collect passwords and cards filled or typed afterwards. They can't open the vault with that. No code closes this gap; the only full protection is a separate Windows account for them, without administrator rights.
 - **The helper** protects its process as Vaultwerk does: other programs of the user that are not elevated can't read its memory, and it loads no DLL from the folder it is started in.
 - **`check` cannot be used to guess passwords:** it only runs after a form was submitted, and after 5 different answers for one login within an hour it stops until the next unlock. Several logins with the same username give no more tries than one.
 - **In Vaultwerk and the helper:** after use, the password read from the vault, the password and token in a message, and the message bytes are overwritten. This is not a guarantee: the buffers of Windows and Qt (pipe, JSON, input field) can keep copies that can't be reached until that memory is used again.
@@ -159,11 +159,11 @@ A guided page in Settings:
 3. Try a few logins.
 4. Delete the passwords in the browser and in the Google account, then the exported file. The page explains how; Vaultwerk does not delete anything at Google.
 
-Cards stay in the browser until release B, unless they are typed into the vault by hand first. Google does not include them in the password export.
+Google does not include cards in the password export. Since 1.4 the same page has four steps for them: add each card or save it when Vaultwerk offers it, turn on "Stop the browser saving and filling cards", pay once with a filled card, then delete the cards in the browser and the Google account.
 
 ## Release B: cards
 
-Choose a card on a checkout page, approve with PIN and Hello, and fill the number, name and expiry. The security code is filled only if it is stored. Payment frames from another site need their own rule: the approval window names both the shop and the payment provider. New cards are offered for saving. The browser's own card saving is turned off at this point. This gets its own short design after release A works.
+Built in 1.4. The design is `project-vault-browser-cards-design.md`. It adds the messages `findCards`, `fillCard`, `checkCard` and `saveCard`, and it lets a card be filled in the frame of a payment company; logins are still never filled in a frame of another site.
 
 ## Getting the extension onto the PC
 
