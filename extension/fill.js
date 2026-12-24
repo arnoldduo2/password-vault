@@ -26,6 +26,8 @@ const MAX_FRAMES = 50;
 const lists = new Map();
 // By document: the parts of a card that wait there to be taken: { page, top, values }.
 const cardParts = new Map();
+// How often Vaultwerk was locked or went away. An approval doesn't outlast that.
+let locks = 0;
 // By tab: the account that was filled last, with the handle for its code: { origin, account, timer }.
 const codes = new Map();
 
@@ -162,8 +164,10 @@ async function giveCard(page, top, values) {
 async function deliverCard(name, reply) {
   const list = lists.get(name);
   const { page, top } = list;
+  const approvedAt = locks;
   const documents = await cardPages(page.tab);
-  if (lists.get(name) !== list || !isSamePage(await topPage(page.tab), top) || lists.get(name) !== list) {
+  const isSameShop = isSamePage(await topPage(page.tab), top);
+  if (lists.get(name) !== list || !isSameShop || locks !== approvedAt) {
     return "expired";
   }
   const shares = documents
@@ -179,6 +183,10 @@ async function deliverCard(name, reply) {
   lists.delete(name);
   await closeIn(top, name);
   for (const { page: one, values } of shares) {
+    // A document can take its time, and Vaultwerk can be locked meanwhile.
+    if (locks !== approvedAt) {
+      break;
+    }
     await giveCard(one, top, values);
   }
   return "";
@@ -369,6 +377,10 @@ export const isList = (sender) => isOwnPage(sender, "list.html", true);
 // The handles are gone after a lock, and there are new ones after an unlock.
 onState((state) => {
   [...codes.keys()].forEach(forgetCode);
+  if (state !== "unlocked") {
+    ++locks;
+    cardParts.clear();
+  }
   for (const [name, list] of lists) {
     if (state === "locked" || state === "unlocked") {
       load(name);

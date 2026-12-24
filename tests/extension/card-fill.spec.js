@@ -387,7 +387,31 @@ test("a frame for each field is filled, also when one comes during the approval"
   expect(await browserApp.fake(() => fake.approvals)).toBe(1);
 });
 
-test("the list is drawn in the shop's page below the frame, and closes again", async ({ browserApp }) => {
+test("a lock during the hand-over keeps the rest of the card back", async ({ browserApp }) => {
+  await browserApp.start({ cards: CARDS });
+  const [number, cvv] = ["number", "cvv"].map((part) => partOf(PAY, part));
+  const page = await browserApp.page(checkout([number, cvv]));
+  const frames = [await frameAt(page, number), await frameAt(page, cvv)];
+  // Each takes a while over what it gets, whichever is the first.
+  for (const frame of frames) {
+    await frame.evaluate(() => document.querySelector("input").addEventListener("input", () => {
+      const end = Date.now() + 2500;
+      while (Date.now() < end);
+    }));
+  }
+  const list = await openFrom(page, number);
+  await row(list, "Everyday card").click();
+  await noList(page);
+  await page.waitForTimeout(800);
+  await browserApp.fake(() => fake.emit("locked"));
+  await page.waitForTimeout(6000);
+  const got = await Promise.all(frames.map((frame) => frame.locator("input").inputValue()));
+  // The one that was being filled has its part.
+  expect(got.filter(Boolean)).toHaveLength(1);
+  await expect(page.locator("#holder")).toHaveValue("");
+});
+
+test("the list is drawn in the shop's page below the frame, and closes again",async ({ browserApp }) => {
   await browserApp.start({ cards: CARDS });
   const number = partOf(PAY, "number");
   const cvv = partOf(PAY, "cvv");
