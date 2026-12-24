@@ -973,7 +973,17 @@ test("the security code of a card is not taken for a password", async ({ browser
   expect(await browserApp.sent("check")).toHaveLength(0);
 });
 
-test("a login beside a card form is still offered", async ({ browserApp }) => {
+test("a login with the number of a card is saved with it", async ({ browserApp }) => {
+  const page = await start(browserApp);
+  // A published test number.
+  await signIn(page, "https://shop.test/card-variants.html?form=bankLogin", "4242424242424242");
+  const popup = await prompt(browserApp);
+  await button(popup, "Save").click();
+  await expect.poll(() => saves(browserApp)).toEqual([{ username: "4242424242424242", password: TYPED }]);
+  expect(await browserApp.sent("checkCard")).toHaveLength(0);
+});
+
+test("a login beside a card form is still offered",async ({ browserApp }) => {
   const page = await start(browserApp);
   await page.goto("https://shop.test/card-shop.html?login");
   await page.locator("#user").fill("arnold@mail.test");

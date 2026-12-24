@@ -142,6 +142,33 @@ test("a login beside a card form still works", async ({ browserApp }) => {
   await expect(page.locator("#holder")).toHaveValue("");
 });
 
+for (const form of ["bankLogin", "bankLoginLoose"]) {
+  test(`a login with the number of a card is a login: ${form}`, async ({ browserApp }) => {
+    await browserApp.start({ records: [LOGIN], cards: CARDS });
+    const page = await browserApp.page(`${SHOP}/card-variants.html?form=${form}`);
+    expect(await inContentScript(browserApp, page, FOUND)).toBeNull();
+    const list = await openList(page, "#user");
+    await list.getByRole("button", { name: /Shop login/ }).click();
+    await expect(page.locator("#pass")).toHaveValue(LOGIN.password);
+    await expect(page.locator("#user")).toHaveValue(LOGIN.username);
+    expect(await browserApp.sent("findCards")).toHaveLength(0);
+  });
+}
+
+for (const [form, parts] of [
+  ["passwordCode", ["number", "cvv"]],
+  ["hintedNumber", ["number"]],
+  ["withExpiry", ["number", "expires"]],
+]) {
+  test(`a card form with a password field stays one: ${form}`, async ({ browserApp }) => {
+    await browserApp.start();
+    const page = await browserApp.page(`${SHOP}/card-variants.html?form=${form}`);
+    expect(await inContentScript(browserApp, page, FOUND)).toEqual(Object.fromEntries(parts.map((part) => [part, part])));
+    // The number is no user name.
+    expect(await inContentScript(browserApp, page, "findForms(document).filter(({ username }) => username).length")).toBe(0);
+  });
+}
+
 // --- Filling a shop's own form ---
 
 const row = (list, name) => list.getByRole("button", { name: new RegExp(name) });

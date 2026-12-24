@@ -106,6 +106,19 @@
           <div style="isolation: isolate"><div style="position: relative; z-index: -1; width: 400px">${field}</div></div>`,
         wide: () => `<div style="width: 4000px; padding-left: 2500px">${field}</div>`,
 
+        // Banks let their customers sign in with the number of a card.
+        bankLogin: () => `
+          <input id="user" name="cardNumber"><input id="pass" type="password" name="pin">
+          <button formmethod="post" formaction="/post?to=/welcome.html">Sign in</button>`,
+        bankLoginLoose: () => `
+          <input id="user" name="cardNumber" form="none"><input id="pass" type="password" name="pin" form="none">`,
+        // Cards all the same.
+        passwordCode: () => `<input data-part="number" name="cardNumber"><input data-part="cvv" type="password" name="cvv">`,
+        hintedNumber: () => `
+          <input data-part="number" name="cardNumber" autocomplete="cc-number"><input type="password" name="secret">`,
+        withExpiry: () => `
+          <input data-part="number" name="cardNumber"><input data-part="expires" name="expiry"><input type="password" name="secret">`,
+
         loginScroller: () => `
           <div style="height: 60px; overflow: auto"><div style="height: 2000px"></div>
           <input name="user"><input type="password" name="pass"></div>`,

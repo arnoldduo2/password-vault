@@ -92,9 +92,25 @@ const { isCardField, findCard, findCardFields, cardParts, fillCard, isFilled, re
   const isAboutCard = () =>
     elementsIn("input").some((input) => look(input)?.part === "number") || SAYS_CARD.test(document.body?.innerText ?? "");
 
+  // Banks let their customers sign in with the number of a card. Whether that is what a field is for that only by its name
+  // is one for a number: with a password beside it, and nothing else of a card.
+  function isForLogin(element) {
+    if (element.localName !== "input" || hintsOf(element).some((hint) => Object.hasOwn(HINTS, hint))) {
+      return false;
+    }
+    const beside = elementsIn("input, select").filter((one) => one !== element && one.form === element.form);
+    return (
+      beside.some((one) => one.type === "password" && !look(one) && isThere(one)) &&
+      beside.every((one) => [undefined, "number"].includes(look(one)?.part))
+    );
+  }
+
   function partOf(element) {
     const found = look(element);
-    return found && (found.sure || isAboutCard()) ? found.part : null;
+    if (!found || (found.part === "number" && isForLogin(element))) {
+      return null;
+    }
+    return found.sure || isAboutCard() ? found.part : null;
   }
 
   const isCardField = (element) => partOf(element) !== null;

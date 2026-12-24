@@ -288,6 +288,7 @@ Written while building tasks 1 to 8. Where the plan and the code left a choice, 
 - The master password text also names the last four digits, the company and the warning.
 - A card whose stored value can't be read is left out of the list.
 - In a frame that has only a security code, that field has a mark too: the frame can't know that another one has the number.
+- A field that only by its name is one for a card number is a user name when a password field stands beside it and nothing else of a card does: some banks let their customers sign in that way.
 - After the approval the shop's page is filled last.
 - When Vaultwerk is locked or quits while a card is handed over, the frames that are still to come get nothing. What a frame already has stays there.
 - The approval says what each party can get. The name and the expiry are sent only when the shop's page or the payment company has card fields in the request, so that the text holds.
