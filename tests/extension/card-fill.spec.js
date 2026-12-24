@@ -124,7 +124,7 @@ for (const form of ["loginScroller", "loginBelow"]) {
   });
 }
 
-test("a security code in a password field is no login",async ({ browserApp }) => {
+test("a security code in a password field is no login", async ({ browserApp }) => {
   await browserApp.start({ records: [LOGIN] });
   const page = await browserApp.page(`${SHOP}/card-shop.html`);
   expect(await inContentScript(browserApp, page, "findForms(document).length")).toBe(0);
@@ -438,7 +438,22 @@ test("a lock during the hand-over keeps the rest of the card back", async ({ bro
   await expect(page.locator("#holder")).toHaveValue("");
 });
 
-test("the list is drawn in the shop's page below the frame, and closes again",async ({ browserApp }) => {
+test("a card that waits for a document is given to no other sender", async ({ browserApp }) => {
+  await browserApp.start({
+    cards: CARDS,
+    impostors: [{ tab: { id: 987654 } }, { frameId: 987654 }, { origin: ADS }, { documentId: "another" }],
+  });
+  const address = partOf(PAY, "number");
+  const page = await browserApp.page(checkout([address]));
+  const list = await openFrom(page, address);
+  await row(list, "Everyday card").click();
+  // The page itself still gets it.
+  await expect((await frameAt(page, address)).locator("input")).toHaveValue(EVERYDAY.number);
+  await expect(page.locator("#holder")).toHaveValue(EVERYDAY.cardholder);
+  expect(await browserApp.fake(() => fake.taken)).toEqual(Array(8).fill(null));
+});
+
+test("the list is drawn in the shop's page below the frame, and closes again", async ({ browserApp }) => {
   await browserApp.start({ cards: CARDS });
   const number = partOf(PAY, "number");
   const cvv = partOf(PAY, "cvv");

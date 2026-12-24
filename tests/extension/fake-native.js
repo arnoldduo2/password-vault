@@ -32,6 +32,8 @@ const fake = {
   approval: "ok",
   // Types that never get an answer.
   silent: [],
+  impostors: [],
+  taken: [],
   handleMs: 2 * 60 * 1000,
   codeMs: 60 * 1000,
   // How long a `check` takes. Anything else that needs the vault is `busy` meanwhile.
@@ -156,7 +158,25 @@ chrome.commands.onCommand.addListener = (callback) => {
   fake.showList = (tab) => callback("show-logins", tab);
 };
 
-const isWhole =(value) => Number.isInteger(value) && value >= 0;
+// Before a page takes its part of a card, the same request comes from each of `fake.impostors`, which say what is
+// different about their sender. The browser itself never mixes senders up like that. `fake.taken` has the answers.
+const addMessageListener = chrome.runtime.onMessage.addListener.bind(chrome.runtime.onMessage);
+chrome.runtime.onMessage.addListener = (callback) => {
+  addMessageListener((message, sender, sendResponse) => {
+    if (message?.type !== "takeCard" || fake.impostors.length === 0) {
+      return callback(message, sender, sendResponse);
+    }
+    (async () => {
+      for (const more of fake.impostors) {
+        fake.taken.push(await new Promise((resolve) => callback(message, { ...sender, ...more }, resolve)));
+      }
+      callback(message, sender, sendResponse);
+    })();
+    return true;
+  });
+};
+
+const isWhole = (value) => Number.isInteger(value) && value >= 0;
 const isText = (value) => typeof value === "string";
 
 function parseSite(address) {

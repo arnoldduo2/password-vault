@@ -983,7 +983,7 @@ test("a login with the number of a card is saved with it", async ({ browserApp }
   expect(await browserApp.sent("checkCard")).toHaveLength(0);
 });
 
-test("a login beside a card form is still offered",async ({ browserApp }) => {
+test("a login beside a card form is still offered", async ({ browserApp }) => {
   const page = await start(browserApp);
   await page.goto("https://shop.test/card-shop.html?login");
   await page.locator("#user").fill("arnold@mail.test");
