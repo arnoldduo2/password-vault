@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8"><title>Fields that are, or look like, card fields</title></head>
+  <body>
+    <div id="place"></div>
+    <script>
+      // ?form=<name>: one form. data-part says which part of a card a field is; one without it is none.
+      const months = (texts) => texts.map(([value, text]) => `<option value="${value}">${text}</option>`).join("");
+      const FORMS = {
+        hints: () => `
+          <input data-part="number" autocomplete="cc-number">
+          <input data-part="expires" autocomplete="cc-exp">
+          <input data-part="cvv" autocomplete="cc-csc" type="password">
+          <input data-part="cardholder" autocomplete="cc-name">`,
+        split: () => `
+          <input data-part="number" autocomplete="cc-number">
+          <input data-part="month" autocomplete="cc-exp-month">
+          <input data-part="year" autocomplete="cc-exp-year">
+          <input data-part="givenName" autocomplete="cc-given-name">
+          <input data-part="familyName" autocomplete="cc-family-name">`,
+        sections: () => `
+          <input data-part="number" autocomplete="section-pay billing cc-number">
+          <input data-part="expires" autocomplete="billing cc-exp">
+          <input data-part="cvv" autocomplete="section-pay cc-csc">`,
+        names: () => `
+          <input data-part="number" name="cardNumber">
+          <input data-part="month" name="expMonth">
+          <input data-part="year" name="expYear">
+          <input data-part="cvv" id="cvc" type="tel" maxlength="4">
+          <input data-part="cardholder" name="nameOnCard">`,
+        underscores: () => `
+          <input data-part="number" name="card_number" autocomplete="off">
+          <input data-part="expires" name="card_expiry" autocomplete="off">
+          <input data-part="cvv" name="security-code" type="password" autocomplete="new-password">
+          <input data-part="givenName" name="cardholder_first_name">
+          <input data-part="familyName" name="cardholder_last_name">`,
+        selects: () => `
+          <input data-part="number" name="cc-number">
+          <select data-part="month" name="exp-month">${months([["1", "01"], ["8", "08"]])}</select>
+          <select data-part="year" name="exp-year">${months([["2029", "2029"]])}</select>`,
+        // The shop knows the card and asks only for its code.
+        codeHint: () => `<input data-part="cvv" autocomplete="cc-csc">`,
+        codeName: () => `<p>Your card ending in 4242</p><input data-part="cvv" name="cvv" type="password">`,
+        codeWords: () => `<p>Your card ending in 4242</p><input data-part="cvv" name="securityCode">`,
+        gift: () => `<p>Gift card</p><input name="giftCardNumber"><input name="gift_card_code">`,
+        loyalty: () => `<input name="loyalty-card-number"><input id="memberCardNumber">`,
+        others: () => `
+          <p>Pay by card later</p>
+          <input name="phone" type="tel"><input name="postcode"><input name="orderNumber">
+          <input name="experience"><input name="account-number">`,
+        twoFactor: () => `
+          <p>Not a card.</p><input name="security-code" inputmode="numeric" maxlength="6">
+          <input name="cardCode" autocomplete="one-time-code">`,
+        codeWithoutCard: () => `<input name="security-code">`,
+        hidden: () => `
+          <input autocomplete="cc-number" style="position: absolute; left: -9999px">
+          <input autocomplete="cc-number" style="opacity: 0">
+          <input autocomplete="cc-number" disabled>
+          <input autocomplete="cc-number" readonly>
+          <input autocomplete="cc-csc" type="hidden">`,
+      };
+      document.getElementById("place").innerHTML =
+        `<form>${FORMS[new URLSearchParams(location.search).get("form")]()}</form>`;
+    </script>
+  </body>
+</html>

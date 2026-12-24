@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8"><title>Checkout</title></head>
+  <body>
+    <h1>Pay by card</h1>
+    <!-- A shop's own form. ?to=<page> and ?after=<ms> decide what the server answers with. ?login adds a login form.
+         ?then=gone takes the form away without loading a page, fail lets it stay, empty empties the fields. -->
+    <form id="card" method="post">
+      <p><label>Card number <input id="number" autocomplete="cc-number" inputmode="numeric"></label></p>
+      <p><label>Expires <input id="expires" autocomplete="cc-exp" placeholder="MM/YY"></label></p>
+      <p><label>Security code <input id="cvv" name="cvv" type="password" maxlength="4"></label></p>
+      <p><label>Name on card <input id="holder" name="nameOnCard"></label></p>
+      <button>Pay</button>
+    </form>
+    <div id="other"></div>
+    <script>
+      const form = document.getElementById("card");
+      const wanted = new URLSearchParams(location.search);
+      form.action = `/post?to=${wanted.get("to") ?? "/welcome.html"}&after=${wanted.get("after") ?? 0}`;
+      window.submits = 0;
+      form.addEventListener("submit", (event) => {
+        ++window.submits;
+        const then = wanted.get("then");
+        if (then) {
+          event.preventDefault();
+        }
+        if (then === "gone") {
+          form.remove();
+        } else if (then === "empty") {
+          form.reset();
+        }
+      });
+      if (wanted.has("login")) {
+        document.getElementById("other").innerHTML = `
+          <form id="login"><input id="user" name="email" type="email" autocomplete="username">
+          <input id="pass" type="password" autocomplete="current-password"><button>Sign in</button></form>`;
+        document.getElementById("login").addEventListener("submit", (event) => {
+          event.preventDefault();
+          event.target.remove();
+        });
+      }
+    </script>
+  </body>
+</html>

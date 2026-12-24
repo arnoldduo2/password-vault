@@ -8,7 +8,7 @@ const isAllowedPage =
   location.protocol === "https:" &&
   [...location.ancestorOrigins].every((origin) => origin === location.origin);
 
-const { findForms, lookForRoots, fillField, isShown, isThere } = (() => {
+const { findForms, lookForRoots, elementsIn, fillField, isShown, isThere } = (() => {
   const TEXT_TYPES = new Set(["text", "email", "tel", "url", ""]);
   const BOX_TYPES = new Set(["number", "password"]);
   const PASSWORD_NAME = /pass(?!age|port|enger|ive)|pwd|contrase|kennwort|senha/i;
@@ -89,8 +89,10 @@ const { findForms, lookForRoots, fillField, isShown, isThere } = (() => {
       return false;
     }
     const box = input.getBoundingClientRect();
+    // The month of a card can be a list, or a field for two digits.
+    const isSmall = (input.maxLength > 0 && input.maxLength <= 4) || saysCode(input) || input.localName === "select";
     return (
-      box.width >= (isBox(input) || saysCode(input) ? 16 : 40) &&
+      box.width >= (isSmall ? 16 : 40) &&
       box.height >= 8 &&
       box.right + scrollX > 0 &&
       box.bottom + scrollY > 0 &&
@@ -113,11 +115,14 @@ const { findForms, lookForRoots, fillField, isShown, isThere } = (() => {
     return shadowRoots;
   }
 
-  // All inputs, in page order within the document and each shadow root.
-  const inputsIn = (root) => [
-    ...root.getElementsByTagName("input"),
-    ...shadowRoots.filter(({ host }) => host.isConnected).flatMap((shadow) => [...shadow.querySelectorAll("input")]),
+  // In page order within the document and each shadow root.
+  const elementsIn = (selector, root = document) => [
+    ...root.querySelectorAll(selector),
+    ...shadowRoots.filter(({ host }) => host.isConnected).flatMap((shadow) => [...shadow.querySelectorAll(selector)]),
   ];
+
+  // All inputs but those for a card: some shops use a password field for its security code.
+  const inputsIn = (root) => elementsIn("input", root).filter((input) => !isCardField(input));
 
   // The part of the page an input belongs to: its form, or else the smallest part with another field in it.
   function groupOf(input, fields) {
@@ -235,5 +240,5 @@ const { findForms, lookForRoots, fillField, isShown, isThere } = (() => {
     input.dispatchEvent(new Event("change", { bubbles: true }));
   }
 
-  return { findForms, lookForRoots, fillField, isShown, isThere };
+  return { findForms, lookForRoots, elementsIn, fillField, isShown, isThere };
 })();
