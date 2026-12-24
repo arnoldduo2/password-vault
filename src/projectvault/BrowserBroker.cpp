@@ -1287,6 +1287,7 @@ QString BrowserBroker::approveFill(const ApprovalRequest& request)
                            : request.seed.isEmpty() ? tr("Fill the login %1 at %2.")
                                                     : tr("Fill the 2FA code of %1 at %2."))
                               .arg(request.name, request.site)};
+        lines.append(domainLines(request.site));
         if (request.card && !request.lastFour.isEmpty()) {
             lines.append(tr("It ends in %1.").arg(request.lastFour));
         }

@@ -66,6 +66,8 @@ It would be a failure if a card number reached the browser without approval, or 
 ```
 
    For a company that is not known: "Vaultwerk doesn't know this payment company. Go on only if you trust it." On a page without foreign frames only the one address is shown.
+
+   A long address is shown in full, over several lines, as it can begin like that of a known company. When it is more than the registered domain, a line of its own says "Belongs to: example.com". Both also hold for logins.
 3. The card is filled. The user checks it and pays. A field that Vaultwerk could not fill stays empty.
 
 A card with its own password asks for that too. An expired card can be picked, but says so.

@@ -4,6 +4,7 @@
 
 #include "BrowserPrompt.h"
 #include "PaymentData.h"
+#include "SiteMatch.h"
 
 #include <QCoreApplication>
 #include <QDialog>
@@ -11,6 +12,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QTextBoundaryFinder>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -33,12 +35,48 @@ QString titleFor(const ApprovalRequest& request)
                                     : message("Fill a 2FA code");
 }
 
+// A long address has nowhere to break, and its end, which says whose it is, would be cut off. So a line can break
+// anywhere in a long word. Only for a label: the text is no longer the address itself.
+QString breakable(const QString& text)
+{
+    // Shorter ones always fit.
+    constexpr qsizetype LongWord = 24;
+    constexpr QChar ZeroWidthSpace(0x200B);
+    QString result;
+    QString word;
+    const auto endWord = [&result, &word] {
+        if (word.size() > LongWord) {
+            QTextBoundaryFinder finder(QTextBoundaryFinder::Grapheme, word);
+            for (qsizetype from = 0, to = finder.toNextBoundary(); to > 0; from = to, to = finder.toNextBoundary()) {
+                result += QStringView(word).sliced(from, to - from);
+                result += ZeroWidthSpace;
+            }
+        } else {
+            result += word;
+        }
+        word.clear();
+    };
+    for (const auto character : text) {
+        if (character.isSpace()) {
+            endWord();
+            result += character;
+        } else {
+            word += character;
+        }
+    }
+    endWord();
+    return result;
+}
+
 QStringList requestLines(const ApprovalRequest& request)
 {
     if (request.card) {
-        return QStringList{cardText(request), message("Shop: %1").arg(request.site)} + payeeLines(request);
+        return QStringList{cardText(request), message("Shop: %1").arg(request.site)} + domainLines(request.site)
+               + payeeLines(request);
     }
-    QStringList lines{message("Site: %1").arg(request.site), message("Login: %1").arg(request.name)};
+    QStringList lines{message("Site: %1").arg(request.site)};
+    lines.append(domainLines(request.site));
+    lines.append(message("Login: %1").arg(request.name));
     if (!request.account.isEmpty()) {
         lines.append(message("Account: %1").arg(request.account));
     }
@@ -58,12 +96,21 @@ QString cardText(const ApprovalRequest& request)
     return request.lastFour.isEmpty() ? request.name : QStringLiteral("%1, ... %2").arg(request.name, request.lastFour);
 }
 
+QStringList domainLines(const QString& site)
+{
+    const auto parsed = parseSite(QStringLiteral("https://") + site);
+    return !parsed || parsed->domain.isEmpty() || parsed->domain == parsed->host
+               ? QStringList()
+               : QStringList{message("Belongs to: %1").arg(parsed->domain)};
+}
+
 QStringList payeeLines(const ApprovalRequest& request)
 {
     if (request.payee.isEmpty()) {
         return {};
     }
     QStringList lines{message("Card fields from: %1").arg(request.payee)};
+    lines.append(domainLines(request.payee));
     if (!request.knownPayee) {
         lines.append(message("Vaultwerk doesn't know this payment company. Go on only if you trust it."));
     }
@@ -135,7 +182,8 @@ std::optional<QString> BrowserPromptWindow::ask(const QString& title,
     layout->setContentsMargins(22, 20, 22, 20);
     layout->setSpacing(12);
     const auto addLine = [layout](const QString& text) {
-        auto* line = new QLabel(text);
+        auto* line = new QLabel(breakable(text));
+        line->setAccessibleName(text);
         // Site and account names come from outside.
         line->setTextFormat(Qt::PlainText);
         line->setWordWrap(true);

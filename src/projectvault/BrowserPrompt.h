@@ -46,6 +46,8 @@ struct ApprovalRequest
 
 // The card's name with its last four digits.
 QString cardText(const ApprovalRequest& request);
+// The registered domain of `site`, which can be hard to find in a long address. Empty when that is all there is to it.
+QStringList domainLines(const QString& site);
 // Whose fields the card goes into, with a warning for a company that is not known. Empty when they are the shop's.
 QStringList payeeLines(const ApprovalRequest& request);
 

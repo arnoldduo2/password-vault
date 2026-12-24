@@ -30,6 +30,7 @@
 #include <QLocalSocket>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QScreen>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
@@ -435,6 +436,7 @@ private slots:
     void isReachedOnlyWhileABrowserIsRegistered();
     void leavesThePipeToAnotherVaultwerk();
     void showsThePrompt();
+    void showsTheEndOfALongAddress();
 };
 
 namespace
@@ -2935,6 +2937,87 @@ void TestBrowserBroker::showsThePrompt()
         QVERIFY(!open);
     }
     prompt.dismiss();
+}
+
+// An address can begin like that of a known company. The end says whose it is.
+void TestBrowserBroker::showsTheEndOfALongAddress()
+{
+    const auto part = QString(60, QLatin1Char('a'));
+    const auto host = QStringLiteral("js.stripe.com.%1.%1.%1.evil.example").arg(part);
+    QVERIFY(host.size() > 200);
+    const auto belongs = QStringLiteral("Belongs to: evil.example");
+
+    BrowserPromptWindow prompt;
+    // What the open window shows, without the places to break a line, or nothing when any of it is cut off.
+    QString shown;
+    const auto look = [&shown] {
+        QTimer::singleShot(0, qApp, [&shown] {
+            shown.clear();
+            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            if (!dialog) {
+                qFatal("The prompt did not open");
+            }
+            QStringList lines;
+            bool cut = !dialog->screen()->availableGeometry().contains(QRect(dialog->pos(), dialog->size()));
+            for (const auto* label : dialog->findChildren<QLabel*>()) {
+                const auto needed = label->fontMetrics().boundingRect(QRect(0, 0, label->width(), 10000),
+                                                                      Qt::TextWordWrap, label->text());
+                cut = cut || needed.width() > label->width() || needed.height() > label->height()
+                      || !dialog->rect().contains(QRect(label->mapTo(dialog, QPoint()), label->size()));
+                lines.append(label->text().remove(QChar(0x200B)));
+            }
+            dialog->reject();
+            shown = cut ? QStringLiteral("cut off") : lines.join(QLatin1Char('\n'));
+        });
+    };
+
+    ApprovalRequest card{.site = QStringLiteral("shop.example"), .name = CardName};
+    card.card = true;
+    card.lastFour = QStringLiteral("4242");
+    card.payee = host;
+    look();
+    QVERIFY(!prompt.pin(card, {}));
+    QVERIFY2(shown.contains(QStringLiteral("Card fields from: %1\n%2").arg(host, belongs)), qPrintable(shown));
+    card.payee.clear();
+    card.site = host + QStringLiteral(":8443");
+    look();
+    QVERIFY(!prompt.ownPassword(card, {}));
+    QVERIFY2(shown.contains(QStringLiteral("Shop: %1:8443\n%2").arg(host, belongs)), qPrintable(shown));
+
+    // A login, with everything that can be long.
+    ApprovalRequest login{.site = host,
+                          .storedSite = QStringLiteral("other.") + host.mid(14),
+                          .name = QString(100, QLatin1Char('W')),
+                          .account = QString(200, QLatin1Char('W'))};
+    look();
+    QVERIFY(!prompt.pin(login, {}));
+    QVERIFY2(shown.contains(QStringLiteral("Site: %1\n%2").arg(host, belongs)), qPrintable(shown));
+    QVERIFY(shown.contains(QStringLiteral("Saved for %1, this page is %2.").arg(login.storedSite, host)));
+
+    // The master password text, as the broker puts it together.
+    Fixture f;
+    f.hello.reason = QStringLiteral("not set up");
+    addCard(f, CardName, WholeCard);
+    f.add(QStringLiteral("Work"), QStringLiteral("https://") + host, QStringLiteral("user"), Value);
+    fillCard(f, cardHandle(f, CardName, QStringLiteral("https://") + host));
+    // What is compared and passed on is the address itself.
+    QVERIFY(!f.prompt.lastReason.contains(QChar(0x200B)));
+    look();
+    QVERIFY(!prompt.masterPassword(f.prompt.lastReason, {}));
+    QVERIFY2(shown.contains(QStringLiteral("Card fields from: %1\n%2").arg(host, belongs)), qPrintable(shown));
+    const auto accounts = f.find(QStringLiteral("https://") + host);
+    f.fill(accounts.first().toObject().value(QStringLiteral("handle")).toString());
+    look();
+    QVERIFY(!prompt.masterPassword(f.prompt.lastReason, {}));
+    QVERIFY2(shown.contains(QStringLiteral("Fill the login Work at %1.\n%2").arg(host, belongs)), qPrintable(shown));
+
+    // Only when it says something new, and not for an address that has none.
+    for (const auto& plain : {QStringLiteral("shop.example"), QStringLiteral("192.0.2.7:8443")}) {
+        card.site = plain;
+        look();
+        QVERIFY(!prompt.pin(card, {}));
+        QVERIFY(shown.contains(QStringLiteral("Shop: ") + plain) && !shown.contains(QStringLiteral("Belongs to")));
+    }
 }
 
 int main(int argc, char* argv[])
