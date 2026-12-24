@@ -208,21 +208,47 @@ add_unit_test(NAME testprojectvaultpayload
 
 add_unit_test(NAME testprojectvaultcatalog
         SOURCES projectvault/TestCatalogStore.cpp ../src/projectvault/Authenticator.cpp ../src/projectvault/BackupService.cpp
-                ../src/projectvault/CatalogStore.cpp ../src/projectvault/Navigation.cpp ../src/projectvault/PayloadStore.cpp
-        LIBS keepassxc_core)
+                ../src/projectvault/BrowserAccess.cpp
+                ../src/projectvault/CatalogStore.cpp ../src/projectvault/ItemTypes.cpp ../src/projectvault/Navigation.cpp
+                ../src/projectvault/PayloadStore.cpp
+        LIBS keepassxc_core Crypt32)
+
+add_unit_test(NAME testprojectvaultimport
+        SOURCES projectvault/TestImport.cpp ../src/projectvault/CatalogStore.cpp ../src/projectvault/ImportParsers.cpp
+                ../src/projectvault/ImportService.cpp ../src/projectvault/ItemTypes.cpp ../src/projectvault/PayloadStore.cpp
+                ../src/projectvault/PaymentData.cpp
+        LIBS keepassxc_core Crypt32)
+
+add_unit_test(NAME testprojectvaulthello
+        SOURCES projectvault/TestHelloProtection.cpp ../src/projectvault/BackupService.cpp
+                ../src/projectvault/CatalogStore.cpp ../src/projectvault/HelloProtection.cpp
+                ../src/projectvault/ImportParsers.cpp ../src/projectvault/ImportService.cpp
+                ../src/projectvault/ItemTypes.cpp ../src/projectvault/PayloadStore.cpp
+                ../src/projectvault/PaymentData.cpp ../src/projectvault/SignInPolicy.cpp
+        LIBS keepassxc_core Crypt32)
 
 add_unit_test(NAME testprojectvaultnavigation
-        SOURCES projectvault/TestNavigation.cpp ../src/projectvault/Navigation.cpp
+        SOURCES projectvault/TestNavigation.cpp ../src/projectvault/ItemTypes.cpp ../src/projectvault/Navigation.cpp
         LIBS Qt6::Core)
 target_include_directories(testprojectvaultnavigation PRIVATE ../src)
 
+add_unit_test(NAME testprojectvaultitemtypes
+        SOURCES projectvault/TestItemTypes.cpp ../src/projectvault/ItemTypes.cpp
+        LIBS Qt6::Core)
+target_include_directories(testprojectvaultitemtypes PRIVATE ../src)
+
+add_unit_test(NAME testprojectvaultpayment
+        SOURCES projectvault/TestPaymentData.cpp ../src/projectvault/ItemTypes.cpp ../src/projectvault/PaymentData.cpp
+        LIBS Qt6::Core)
+target_include_directories(testprojectvaultpayment PRIVATE ../src)
+
 add_unit_test(NAME testprojectvaultaudit
-        SOURCES projectvault/TestAuditEngine.cpp ../src/projectvault/AuditEngine.cpp
+        SOURCES projectvault/TestAuditEngine.cpp ../src/projectvault/AuditEngine.cpp ../src/projectvault/ItemTypes.cpp
         LIBS Qt6::Core)
 target_include_directories(testprojectvaultaudit PRIVATE ../src)
 
 add_unit_test(NAME testprojectvaultenvline
-        SOURCES projectvault/TestEnvLine.cpp ../src/projectvault/EnvLine.cpp
+        SOURCES projectvault/TestEnvLine.cpp ../src/projectvault/EnvLine.cpp ../src/projectvault/ItemTypes.cpp
         LIBS Qt6::Core)
 target_include_directories(testprojectvaultenvline PRIVATE ../src)
 
@@ -231,20 +257,49 @@ add_unit_test(NAME testprojectvaultaccess
         LIBS Qt6::Core)
 target_include_directories(testprojectvaultaccess PRIVATE ../src/projectvault)
 
+add_unit_test(NAME testprojectvaultsitematch
+        SOURCES projectvault/TestSiteMatch.cpp ../src/projectvault/SiteMatch.cpp
+        LIBS Qt6::Core Qt6::Network Qt6::Test)
+target_include_directories(testprojectvaultsitematch PRIVATE ../src)
+
 if(WIN32)
     add_unit_test(NAME testprojectvaultcatalogui
-            SOURCES projectvault/TestCatalogWindow.cpp
-            LIBS vaultwerk_ui)
+            SOURCES projectvault/TestCatalogWindow.cpp ../src/projectvault/UpdateSigning.cpp
+            LIBS vaultwerk_ui Qt6::Network Qt6::Test)
     set_property(TEST testprojectvaultcatalogui APPEND PROPERTY ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    add_unit_test(NAME testprojectvaultpaymentui
+            SOURCES projectvault/TestPaymentWindow.cpp
+            LIBS vaultwerk_ui)
+    set_property(TEST testprojectvaultpaymentui APPEND PROPERTY ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     add_unit_test(NAME testprojectvaultclipboard
             SOURCES projectvault/TestProtectedClipboard.cpp ../src/projectvault/ProtectedClipboard.cpp
             LIBS Qt6::Core User32)
     set_tests_properties(testprojectvaultclipboard PROPERTIES SKIP_RETURN_CODE 77)
+    add_unit_test(NAME testprojectvaultsession
+            SOURCES projectvault/TestVaultSession.cpp
+            LIBS vaultwerk_ui Qt6::Test)
+    add_unit_test(NAME testprojectvaultbroker
+            SOURCES projectvault/TestBrowserBroker.cpp
+            LIBS vaultwerk_ui Qt6::Network Qt6::Test)
+    set_property(TEST testprojectvaultbroker APPEND PROPERTY ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    add_unit_test(NAME testprojectvaultupdate
+            SOURCES projectvault/TestUpdate.cpp ../src/projectvault/UpdateSigning.cpp
+            LIBS vaultwerk_ui Qt6::Test)
     add_executable(testprojectvaultcloud projectvault/TestCloudBackup.cpp)
     target_link_libraries(testprojectvaultcloud PRIVATE vaultwerk_ui Qt6::Network)
     add_unit_test(NAME testprojectvaultcloudtransfer
             SOURCES projectvault/TestCloudBackupTransfer.cpp ../src/projectvault/CloudBackupTransfer.cpp
             LIBS Qt6::Core)
+    add_unit_test(NAME testprojectvaultbridge
+            SOURCES projectvault/TestBridge.cpp ../src/projectvault/BridgeProtocol.cpp
+                    ../src/projectvault/BridgeServer.cpp ../src/projectvault/BrowserRegistration.cpp
+            LIBS Qt6::Core Qt6::Network Qt6::Test Advapi32)
+    target_include_directories(testprojectvaultbridge PRIVATE ../src)
+    target_compile_definitions(testprojectvaultbridge PRIVATE VAULTWERK_BRIDGE="$<TARGET_FILE:vaultwerk-bridge>"
+            VAULTWERK_EXTENSION="${CMAKE_SOURCE_DIR}/extension")
+    add_dependencies(testprojectvaultbridge vaultwerk-bridge)
+    # Both write and remove the same browser connection file in Qt's test folder, so they can't run at the same time.
+    set_tests_properties(testprojectvaultcatalogui testprojectvaultbridge PROPERTIES RESOURCE_LOCK browser_registration)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
         set(vaultwerk_gateway_test "${CMAKE_CURRENT_SOURCE_DIR}/projectvault/test_mystorage_gateway.py")

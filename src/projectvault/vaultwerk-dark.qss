@@ -149,7 +149,10 @@ QLabel#muted {
     color: #BDC9C6;
 }
 
-QLabel#errorText {
+QLabel#errorText,
+QLabel#browserPinProblem,
+QLabel#browserProblem,
+QLabel#promptProblem {
     color: #FFB4AB;
     font-weight: 500;
 }
@@ -407,7 +410,8 @@ QPushButton#navFooter:hover {
     color: #E0E3E1;
 }
 
-QPushButton#navItem:checked {
+QPushButton#navItem:checked,
+QPushButton#navFooter:checked {
     background-color: #3E4947;
     color: #80D5CB;
     font-weight: 600;
@@ -500,19 +504,6 @@ QTabBar::tab:selected {
     font-weight: 600;
 }
 
-QMenuBar {
-    background-color: #181C1C;
-    color: #E0E3E1;
-    border-bottom: 1px solid #3E4947;
-    padding: 2px 6px;
-}
-
-QMenuBar::item:selected {
-    background-color: #262B2A;
-    color: #80D5CB;
-    border-radius: 4px;
-}
-
 QMenu {
     background-color: #1C2020;
     color: #E0E3E1;
@@ -557,6 +548,8 @@ QScrollBar::sub-line:vertical {
 QWidget#sidebarBrand,
 QWidget#sidebarContent,
 QWidget#sidebarTags,
+QWidget#browserDetails,
+QWidget#browserRows,
 QWidget#filterPills,
 QWidget#inspectorContent,
 QStackedWidget#inspectorStack,
@@ -775,14 +768,18 @@ QWidget#auditPage {
 QWidget#overviewPage,
 QWidget#overviewBody,
 QWidget#overviewContent,
-QScrollArea#overviewScroll {
+QScrollArea#overviewScroll,
+QWidget#settingsPage,
+QWidget#settingsBody,
+QScrollArea#settingsScroll {
     background-color: #101414;
     border: none;
 }
 
 QFrame#metricCard,
 QFrame#overviewSection,
-QFrame#overviewEmpty {
+QFrame#overviewEmpty,
+QFrame#settingsSection {
     background-color: #181C1C;
     border: 1px solid #3E4947;
     border-radius: 8px;
@@ -1117,6 +1114,13 @@ QFrame#generatorCard QCheckBox {
     background: transparent;
 }
 
+/* Fusion draws the empty box in the colour of the window behind it. */
+QDialog QCheckBox::indicator:unchecked {
+    background-color: #1C2020;
+    border: 1px solid #4B5A57;
+    border-radius: 3px;
+}
+
 QScrollArea#inspectorScroll,
 QScrollArea#inspectorScroll QWidget#qt_scrollarea_viewport,
 QWidget#credentialsPage,
@@ -1264,6 +1268,12 @@ QDialog#recordDialog QPushButton {
     border-radius: 6px;
 }
 
+/* The value and the recovery codes keep a few lines when the form is full. */
+QDialog#recordDialog QPlainTextEdit#recordValue,
+QDialog#recordDialog QPlainTextEdit#recordCodes {
+    min-height: 84px;
+}
+
 QDialog#recordDialog QSpinBox {
     background-color: #1C2020;
     color: #E0E3E1;
@@ -1310,4 +1320,16 @@ QLabel#recordFile {
     color: #BDC9C6;
     font-family: "Geist Mono", "Cascadia Mono", Consolas, monospace;
     font-size: 9pt;
+}
+
+/* Toast: a short confirmation over the workspace. */
+QFrame#toast {
+    background-color: #1C2020;
+    border: 1px solid #3E4947;
+    border-radius: 8px;
+}
+
+QLabel#toastText {
+    color: #E0E3E1;
+    font-weight: 500;
 }

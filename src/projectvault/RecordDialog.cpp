@@ -4,6 +4,7 @@
 
 #include "RecordDialog.h"
 #include "EnvLine.h"
+#include "ItemTypes.h"
 #include "core/PasswordGenerator.h"
 
 #include <QAbstractItemView>
@@ -37,6 +38,7 @@
 #include <QStyle>
 #include <QTimer>
 #include <QVBoxLayout>
+#include <QWheelEvent>
 
 #include <algorithm>
 
@@ -47,21 +49,16 @@ namespace
 constexpr qint64 MaxValueBytes = 16 * 1024 * 1024;
 constexpr int MaxHistory = 20;
 const auto IndependentVault = QStringLiteral("Independent vault");
-const auto ConfigJson = QStringLiteral("Config (JSON)");
 
-QStringList secretTypes()
+QStringList typeNames(bool payment)
 {
-    return {QStringLiteral("API key"),
-            QStringLiteral("OAuth token"),
-            QStringLiteral("Password"),
-            QStringLiteral("SSH private key"),
-            QStringLiteral("Certificate"),
-            QStringLiteral("Encryption key"),
-            ConfigJson,
-            QStringLiteral("Env file"),
-            QStringLiteral("OTP seed"),
-            QStringLiteral("Recovery codes"),
-            QStringLiteral("Secure note")};
+    QStringList names;
+    for (const auto& type : itemTypes()) {
+        if (type.payment == payment) {
+            names.append(type.name);
+        }
+    }
+    return names;
 }
 
 // The type a new developer secret starts with when created from a sidebar category.
@@ -69,15 +66,15 @@ QString typeForCategory(Category category)
 {
     switch (category) {
     case Category::SshCerts:
-        return QStringLiteral("SSH private key");
+        return TypeName::SshKey;
     case Category::EnvBundles:
-        return QStringLiteral("Env file");
+        return TypeName::EnvFile;
     case Category::RecoveryCodes:
-        return QStringLiteral("Recovery codes");
+        return TypeName::RecoveryCodes;
     case Category::Notes:
-        return QStringLiteral("Secure note");
+        return TypeName::SecureNote;
     default:
-        return QStringLiteral("API key");
+        return TypeName::ApiKey;
     }
 }
 
@@ -122,6 +119,45 @@ QLabel* label(const QString& text, const QString& role)
     return widget;
 }
 
+// Scrolling the form must not change what a record is linked to.
+class LinkCombo final : public QComboBox
+{
+public:
+    LinkCombo()
+    {
+        // A long record name must not widen the dialog.
+        setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        setMinimumContentsLength(20);
+        setFocusPolicy(Qt::StrongFocus);
+    }
+
+protected:
+    void wheelEvent(QWheelEvent* event) override
+    {
+        event->ignore();
+    }
+};
+
+QVector<LinkOption> optionsFor(QVector<CatalogRecord> records)
+{
+    std::stable_sort(records.begin(), records.end(), [](const CatalogRecord& a, const CatalogRecord& b) {
+        return a.name.compare(b.name, Qt::CaseInsensitive) < 0;
+    });
+    QVector<LinkOption> options;
+    QStringList labels;
+    for (const auto& record : std::as_const(records)) {
+        const auto name = record.username.isEmpty() ? record.name
+                                                    : QStringLiteral("%1 (%2)").arg(record.name, record.username);
+        auto text = name;
+        for (int copy = 2; labels.contains(text); ++copy) {
+            text = QStringLiteral("%1 #%2").arg(name, QString::number(copy));
+        }
+        labels.append(text);
+        options.append({text, record.id});
+    }
+    return options;
+}
+
 class RecordDialog final : public QDialog
 {
     Q_DECLARE_TR_FUNCTIONS(RecordDialog)
@@ -133,23 +169,57 @@ public:
                  const QStringList& knownProjects,
                  const QStringList& knownApps,
                  const QStringList& environments,
-                 bool sample);
+                 bool sample,
+                 const QVector<CatalogRecord>& records,
+                 const QUuid& linkItem);
     ~RecordDialog() override;
     // Moves the secret material out of the editors into a draft and clears them.
     RecordDraft takeDraft();
     void clearSecrets();
+    // Picks "Enter a new setup key", so that the key field is there to take the focus.
+    void chooseNewSeed();
 
 private:
+    // How an account gets its 2FA seed or recovery codes: item 0 changes nothing, item 1 creates one from the
+    // text in `input`, and every further item is an existing record (its id is the item data).
+    struct LinkField
+    {
+        QComboBox* choice = nullptr;
+        QWidget* input = nullptr;
+        QLabel* hint = nullptr;
+        // The names of what is linked already.
+        QString linked;
+    };
+    static constexpr int CreateNew = 1;
+    QWidget* linkBox(LinkField& link, LinkKind kind, QWidget* input, const QUuid& linkItem);
+    void updateLink(LinkField& link, LinkKind kind);
+    QComboBox* loginPicker(QLabel*& hint);
+    void loginPicked();
+    void updateLoginHint();
     QWidget* tagPicker(const QString& kind, const QStringList& known, QComboBox*& input, QGridLayout*& chips);
     void addTag(bool project, const QString& tag);
     void removeTag(bool project, const QString& tag);
     void fillChips(bool project);
+    // One encrypted field of one payment type. A stored field is never read here: blank keeps it, `clear` removes it.
+    struct PaymentRow
+    {
+        QString type;
+        PaymentField field;
+        QWidget* box = nullptr;
+        QLineEdit* input = nullptr;
+        QPushButton* clear = nullptr;
+    };
+    void addPaymentRows();
+    void applyPayment();
+    bool checkPayment();
+    PaymentChange takePayment() const;
     void applyKind();
     bool account() const;
+    bool payment() const;
     void importFile();
     void clearFile();
     void validateLater();
-    bool valueFits() const;
+    static bool fits(const QPlainTextEdit* edit);
     void showJsonStatus();
     void save();
     void fail(const QString& message);
@@ -164,9 +234,29 @@ private:
     QStringList m_projects;
     QStringList m_apps;
     QString m_filePath;
+    QString m_importedName;
+    // The catalog's records, for the link choices (metadata only).
+    QVector<CatalogRecord> m_records;
+    LinkField m_seedLink;
+    LinkField m_codesLink;
+    QWidget* m_seedBox = nullptr;
+    QWidget* m_codesBox = nullptr;
+    QPlainTextEdit* m_codes = nullptr;
+    QWidget* m_loginBox = nullptr;
+    QComboBox* m_login = nullptr;
+    QLabel* m_loginHint = nullptr;
+    int m_startLogin = 0;
     QFormLayout* m_form = nullptr;
     QPushButton* m_accountKind = nullptr;
     QPushButton* m_secretKind = nullptr;
+    QPushButton* m_paymentKind = nullptr;
+    QComboBox* m_paymentType = nullptr;
+    QLineEdit* m_expires = nullptr;
+    QLineEdit* m_network = nullptr;
+    QVector<PaymentRow> m_paymentRows;
+    QLabel* m_walletNote = nullptr;
+    // The warnings the user has seen; a second Save with the same ones goes ahead.
+    QStringList m_seenWarnings;
     QLineEdit* m_name = nullptr;
     QLineEdit* m_username = nullptr;
     QLabel* m_urlLabel = nullptr;
@@ -206,9 +296,12 @@ RecordDialog::RecordDialog(QWidget* parent,
                            const QStringList& knownProjects,
                            const QStringList& knownApps,
                            const QStringList& environments,
-                           bool sample)
+                           bool sample,
+                           const QVector<CatalogRecord>& records,
+                           const QUuid& linkItem)
     : QDialog(parent)
     , m_sample(sample)
+    , m_records(records)
 {
     if (existing) {
         m_existing = *existing;
@@ -223,7 +316,7 @@ RecordDialog::RecordDialog(QWidget* parent,
     outer->setSpacing(14);
     outer->addWidget(label(windowTitle(), QStringLiteral("dialogTitle")));
 
-    // Account or developer secret: a two-segment control.
+    // Account, developer secret or payment: a three-segment control.
     auto* kinds = new QWidget();
     kinds->setObjectName(QStringLiteral("segmentedControl"));
     auto* kindLayout = new QHBoxLayout(kinds);
@@ -231,8 +324,9 @@ RecordDialog::RecordDialog(QWidget* parent,
     kindLayout->setSpacing(2);
     m_accountKind = new QPushButton(tr("Account"));
     m_secretKind = new QPushButton(tr("Developer secret"));
+    m_paymentKind = new QPushButton(tr("Payment"));
     auto* kindGroup = new QButtonGroup(this);
-    for (auto* segment : {m_accountKind, m_secretKind}) {
+    for (auto* segment : {m_accountKind, m_secretKind, m_paymentKind}) {
         segment->setObjectName(QStringLiteral("segment"));
         segment->setCheckable(true);
         segment->setAccessibleName(segment->text());
@@ -273,12 +367,36 @@ RecordDialog::RecordDialog(QWidget* parent,
     m_type = new QComboBox();
     m_type->setObjectName(QStringLiteral("recordType"));
     m_type->setAccessibleName(tr("Type"));
-    m_type->addItems(secretTypes());
-    if (existing && !existing->isAccount && m_type->findText(existing->type) < 0) {
+    m_type->addItems(typeNames(false));
+    const bool secret = existing && !existing->isAccount && !isPayment(*existing);
+    if (secret && m_type->findText(existing->type) < 0) {
         m_type->addItem(existing->type);
     }
-    m_type->setCurrentText(existing && !existing->isAccount ? existing->type : typeForCategory(context.category));
+    m_type->setCurrentText(secret ? existing->type : typeForCategory(context.category));
     m_form->addRow(tr("&Type"), m_type);
+
+    m_paymentType = new QComboBox();
+    m_paymentType->setObjectName(QStringLiteral("recordPaymentType"));
+    m_paymentType->setAccessibleName(tr("Type"));
+    m_paymentType->addItems(typeNames(true));
+    if (existing && isPayment(*existing)) {
+        m_paymentType->setCurrentText(itemType(existing->type).name);
+        // The stored fields belong to this type.
+        m_paymentType->setEnabled(false);
+    }
+    m_form->addRow(tr("&Type"), m_paymentType);
+
+    m_loginBox = new QWidget();
+    m_loginBox->setObjectName(QStringLiteral("chipHost"));
+    auto* loginLayout = new QVBoxLayout(m_loginBox);
+    loginLayout->setContentsMargins(0, 0, 0, 0);
+    loginLayout->setSpacing(6);
+    m_login = loginPicker(m_loginHint);
+    loginLayout->addWidget(m_login);
+    loginLayout->addWidget(m_loginHint);
+    auto* loginLabel = new QLabel(tr("&Belongs to login"));
+    loginLabel->setBuddy(m_login);
+    m_form->addRow(loginLabel, m_loginBox);
 
     m_variable = new QLineEdit(existing ? existing->variable : QString());
     m_variable->setObjectName(QStringLiteral("recordVariable"));
@@ -291,8 +409,19 @@ RecordDialog::RecordDialog(QWidget* parent,
     m_service = new QLineEdit(existing ? existing->service : QString());
     m_service->setObjectName(QStringLiteral("recordService"));
     m_service->setMaxLength(100);
-    m_service->setPlaceholderText(tr("Optional, such as Stripe or GitHub"));
     m_form->addRow(tr("&Service"), m_service);
+
+    m_expires = new QLineEdit(existing ? displayExpiry(existing->expires) : QString());
+    m_expires->setObjectName(QStringLiteral("recordExpires"));
+    m_expires->setMaxLength(9);
+    m_expires->setPlaceholderText(tr("Optional: MM/YY"));
+    m_form->addRow(tr("E&xpires"), m_expires);
+    m_network = new QLineEdit(existing ? existing->network : QString());
+    m_network->setObjectName(QStringLiteral("recordNetwork"));
+    m_network->setMaxLength(100);
+    m_network->setPlaceholderText(tr("Optional, such as Bitcoin or Ethereum"));
+    m_form->addRow(tr("Net&work"), m_network);
+    addPaymentRows();
 
     m_environment = new QComboBox();
     m_environment->setObjectName(QStringLiteral("recordEnvironment"));
@@ -357,6 +486,11 @@ RecordDialog::RecordDialog(QWidget* parent,
                           "password, asked for when you save."),
                        QStringLiteral("muted"));
     m_form->addRow(QString(), m_tierNote);
+    m_walletNote = label(tr("Anyone who opens the vault can reach this wallet's recovery phrase and private key, and take "
+                            "the funds for good. An own password for this item, or Windows Hello under Settings, adds "
+                            "protection."),
+                         QStringLiteral("muted"));
+    m_form->addRow(QString(), m_walletNote);
 
     // Value: typed, pasted or imported. One value per record.
     m_valueBox = new QWidget();
@@ -419,8 +553,23 @@ RecordDialog::RecordDialog(QWidget* parent,
     m_otpSeed->setEchoMode(QLineEdit::Password);
     m_otpSeed->setMaxLength(512);
     m_otpSeed->setAccessibleName(tr("2FA seed"));
-    m_otpSeed->setPlaceholderText(tr("Optional: the site's authenticator setup key"));
-    m_form->addRow(tr("&2FA seed"), m_otpSeed);
+    m_otpSeed->setPlaceholderText(tr("The site's authenticator setup key"));
+    m_seedBox = linkBox(m_seedLink, LinkKind::Seed, m_otpSeed, linkItem);
+    auto* seedLabel = new QLabel(tr("&2FA"));
+    seedLabel->setBuddy(m_seedLink.choice);
+    m_form->addRow(seedLabel, m_seedBox);
+
+    m_codes = new QPlainTextEdit();
+    m_codes->setObjectName(QStringLiteral("recordCodes"));
+    m_codes->setAccessibleName(tr("New recovery codes"));
+    m_codes->setUndoRedoEnabled(false);
+    m_codes->setTabChangesFocus(true);
+    m_codes->setFixedHeight(110);
+    m_codes->setPlaceholderText(tr("Paste or type the codes, one per line."));
+    m_codesBox = linkBox(m_codesLink, LinkKind::Codes, m_codes, linkItem);
+    auto* codesLabel = new QLabel(tr("Recover&y codes"));
+    codesLabel->setBuddy(m_codesLink.choice);
+    m_form->addRow(codesLabel, m_codesBox);
 
     m_notes = new QPlainTextEdit(existing ? existing->notes : QString());
     m_notes->setObjectName(QStringLiteral("recordNotes"));
@@ -449,10 +598,17 @@ RecordDialog::RecordDialog(QWidget* parent,
         applyKind();
         validateLater();
     });
-    connect(kindGroup, &QButtonGroup::buttonClicked, this, [this] { applyKind(); });
+    connect(kindGroup, &QButtonGroup::buttonClicked, this, [this] {
+        followDefaultTier();
+        applyKind();
+    });
+    connect(m_paymentType, &QComboBox::currentTextChanged, this, [this] { applyKind(); });
     connect(m_tier, &QComboBox::activated, this, [this] { m_tierChosen = true; });
     connect(m_environment, &QComboBox::currentTextChanged, this, [this] { followDefaultTier(); });
-    connect(m_type, &QComboBox::currentTextChanged, this, [this] { followDefaultTier(); });
+    connect(m_type, &QComboBox::currentTextChanged, this, [this] {
+        followDefaultTier();
+        applyKind();
+    });
     connect(m_paste, &QPushButton::clicked, this, [this] {
         auto text = QGuiApplication::clipboard()->text();
         if (!text.isEmpty()) {
@@ -475,16 +631,14 @@ RecordDialog::RecordDialog(QWidget* parent,
     connect(buttons, &QDialogButtonBox::accepted, this, [this] { save(); });
 
     const bool startAsAccount = existing ? existing->isAccount : context.category == Category::Logins;
-    (startAsAccount ? m_accountKind : m_secretKind)->setChecked(true);
+    const bool startAsPayment = existing ? isPayment(*existing) : context.category == Category::Payments;
+    (startAsAccount ? m_accountKind : startAsPayment ? m_paymentKind : m_secretKind)->setChecked(true);
     // The kind of an existing record is fixed; only a new item chooses it.
     m_accountKind->setEnabled(!existing);
     m_secretKind->setEnabled(!existing);
+    m_paymentKind->setEnabled(!existing);
     applyKind();
     followDefaultTier();
-
-    // Value rows are absent in sample mode; the "mark rotated" choice only applies to a stored value.
-    m_form->setRowVisible(m_valueBox, !sample);
-    m_form->setRowVisible(m_markRotated, !sample && stored);
 
     const auto* screen = parent ? parent->screen() : QGuiApplication::primaryScreen();
     const auto available = screen ? screen->availableGeometry().size() : QSize(1280, 800);
@@ -496,6 +650,144 @@ RecordDialog::RecordDialog(QWidget* parent,
 RecordDialog::~RecordDialog()
 {
     clearSecrets();
+}
+
+QWidget* RecordDialog::linkBox(LinkField& link, LinkKind kind, QWidget* input, const QUuid& linkItem)
+{
+    const bool seed = kind == LinkKind::Seed;
+    QStringList linked;
+    if (m_existing) {
+        for (const auto& record : std::as_const(m_records)) {
+            if (linkKind(record) == kind && record.linkedId == m_existing->id) {
+                linked.append(record.name);
+            }
+        }
+    }
+    link.linked = linked.join(QStringLiteral(", "));
+    link.input = input;
+    link.choice = new LinkCombo();
+    link.choice->setObjectName(seed ? QStringLiteral("recordSeedChoice") : QStringLiteral("recordCodesChoice"));
+    link.choice->setAccessibleName(seed ? tr("2FA") : tr("Recovery codes"));
+    link.choice->addItem(linked.isEmpty() ? tr("None") : tr("Keep %1").arg(link.linked));
+    link.choice->addItem(seed ? tr("Enter a new setup key") : tr("Create new"));
+    for (const auto& option : unlinkedOptions(m_records, kind)) {
+        link.choice->addItem(tr("Use existing: %1").arg(option.label), option.id);
+    }
+    if (const auto start = linkItem.isNull() ? -1 : link.choice->findData(linkItem); start > CreateNew) {
+        link.choice->setCurrentIndex(start);
+    }
+    link.hint = label({}, QStringLiteral("muted"));
+    auto* box = new QWidget();
+    box->setObjectName(QStringLiteral("chipHost"));
+    // The hidden input must not leave its space behind.
+    box->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
+    auto* layout = new QVBoxLayout(box);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(6);
+    layout->addWidget(link.choice);
+    layout->addWidget(input);
+    layout->addWidget(link.hint);
+    connect(link.choice, &QComboBox::currentIndexChanged, this, [this, &link, kind] {
+        updateLink(link, kind);
+        if (link.choice->currentIndex() == CreateNew) {
+            // Focus stays on the list, so that the arrow keys still reach the existing items.
+            QTimer::singleShot(0, this, [this, box = link.input->parentWidget()] {
+                // The scroll range must include the box that was just shown.
+                QCoreApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest);
+                if (auto* scroll = findChild<QScrollArea*>(QStringLiteral("recordScroll"))) {
+                    // The whole box: for an editor Qt would only bring its cursor into view.
+                    scroll->ensureWidgetVisible(box);
+                }
+            });
+        }
+    });
+    updateLink(link, kind);
+    return box;
+}
+
+void RecordDialog::updateLink(LinkField& link, LinkKind kind)
+{
+    const bool seed = kind == LinkKind::Seed;
+    const auto choice = link.choice->currentIndex();
+    link.input->setVisible(choice == CreateNew);
+    QString hint;
+    if (!link.linked.isEmpty() && choice != 0) {
+        hint = !seed                 ? tr("\"%1\" stays linked too.").arg(link.linked)
+               : choice == CreateNew ? tr("The new key replaces the one stored in \"%1\".").arg(link.linked)
+                                     : tr("\"%1\" will be unlinked, not deleted.").arg(link.linked);
+    } else if (choice == 0 && link.linked.isEmpty() && link.choice->count() == CreateNew + 1) {
+        hint = seed ? tr("No saved 2FA seed is free to choose. Pick \"Enter a new setup key\" to add one.")
+                    : tr("No saved recovery codes are free to choose. Pick \"Create new\" to add them.");
+    }
+    link.hint->setText(hint);
+    link.hint->setVisible(!hint.isEmpty());
+}
+
+void RecordDialog::chooseNewSeed()
+{
+    m_seedLink.choice->setCurrentIndex(CreateNew);
+}
+
+QComboBox* RecordDialog::loginPicker(QLabel*& hint)
+{
+    auto* picker = new LinkCombo();
+    picker->setObjectName(QStringLiteral("recordLogin"));
+    picker->setAccessibleName(tr("Belongs to login"));
+    picker->addItem(tr("No login"), QUuid());
+    for (const auto& option : loginOptions(m_records)) {
+        picker->addItem(option.label, option.id);
+    }
+    if (m_existing && !m_existing->linkedId.isNull()) {
+        picker->setCurrentIndex(std::max(0, picker->findData(m_existing->linkedId)));
+    }
+    m_startLogin = picker->currentIndex();
+    hint = label({}, QStringLiteral("muted"));
+    hint->hide();
+    connect(picker, &QComboBox::currentIndexChanged, this, [this] { loginPicked(); });
+    return picker;
+}
+
+// New codes or a new seed take their name, username and service from the login, unless something was typed.
+void RecordDialog::loginPicked()
+{
+    updateLoginHint();
+    const auto kind = linkKind(m_type->currentText());
+    const auto login = std::find_if(m_records.cbegin(), m_records.cend(), [this](const CatalogRecord& record) {
+        return record.isAccount && record.id == m_login->currentData().toUuid();
+    });
+    if (m_existing || !kind || login == m_records.cend()) {
+        return;
+    }
+    const auto fill = [](QLineEdit* edit, const QString& text) {
+        if (edit->text().isEmpty() || edit->text() == edit->property("filledFromLogin").toString()) {
+            edit->setText(text);
+            edit->setProperty("filledFromLogin", edit->text());
+        }
+    };
+    fill(m_name, linkedName(*kind, *login));
+    fill(m_service, login->service.isEmpty() ? login->name : login->service);
+    if (*kind == LinkKind::Codes) {
+        fill(m_username, login->username);
+    }
+}
+
+// A login has one 2FA seed: say so before another one takes its place.
+void RecordDialog::updateLoginHint()
+{
+    const auto login = m_login->currentData().toUuid();
+    QString text;
+    if (m_login->count() == 1) {
+        text = tr("There are no logins yet. You can link this later.");
+    } else if (!login.isNull() && linkKind(m_type->currentText()) == LinkKind::Seed) {
+        for (const auto& record : std::as_const(m_records)) {
+            if (linkKind(record) == LinkKind::Seed && record.linkedId == login
+                && (!m_existing || record.id != m_existing->id)) {
+                text = tr("\"%1\" will be unlinked from this login, not deleted.").arg(record.name);
+            }
+        }
+    }
+    m_loginHint->setText(text);
+    m_loginHint->setVisible(!text.isEmpty());
 }
 
 QWidget* RecordDialog::tagPicker(const QString& kind, const QStringList& known, QComboBox*& input, QGridLayout*& chips)
@@ -589,9 +881,10 @@ void RecordDialog::fillChips(bool project)
 // Standard otherwise.
 int RecordDialog::defaultTier() const
 {
-    static const QStringList highImpact{QStringLiteral("SSH private key"), QStringLiteral("Encryption key"),
-                                        QStringLiteral("Recovery codes")};
-    return isProductionEnvironment(m_environment->currentText()) && highImpact.contains(m_type->currentText()) ? 1 : 0;
+    if (payment()) {
+        return 0;
+    }
+    return isProductionEnvironment(m_environment->currentText()) && itemType(m_type->currentText()).highImpact ? 1 : 0;
 }
 
 void RecordDialog::followDefaultTier()
@@ -606,36 +899,207 @@ bool RecordDialog::account() const
     return m_accountKind->isChecked();
 }
 
+bool RecordDialog::payment() const
+{
+    return m_paymentKind->isChecked();
+}
+
+void RecordDialog::addPaymentRows()
+{
+    // A new item can become any of the types; a stored one has its own.
+    if (m_sample || (m_existing && !isPayment(*m_existing))) {
+        return;
+    }
+    const bool stored = m_existing && m_existing->hasPayload;
+    for (const auto& type : itemTypes()) {
+        if (!type.payment || (m_existing && itemType(m_existing->type).name != type.name)) {
+            continue;
+        }
+        for (const auto& field : paymentFields(type.name)) {
+            const auto name = QObject::tr(field.label);
+            PaymentRow row{type.name, field};
+            row.input = new QLineEdit();
+            row.input->setObjectName(QStringLiteral("paymentInput"));
+            row.input->setProperty("field", field.id);
+            row.input->setAccessibleName(name);
+            connect(row.input, &QLineEdit::textEdited, this, [this] { m_seenWarnings.clear(); });
+            if (field.maskTyping) {
+                row.input->setEchoMode(QLineEdit::Password);
+            }
+            if (field.format == PaymentFormat::Words) {
+                row.input->setPlaceholderText(tr("The words in order, with spaces between them"));
+            }
+            row.box = row.input;
+            if (stored) {
+                row.input->setPlaceholderText(tr("Leave blank to keep"));
+                row.clear = new QPushButton(tr("Clear"));
+                row.clear->setObjectName(QStringLiteral("paymentClear"));
+                row.clear->setProperty("field", field.id);
+                row.clear->setCheckable(true);
+                row.clear->setAccessibleName(tr("Clear %1").arg(name));
+                row.clear->setToolTip(tr("Remove the stored value when you save."));
+                row.box = new QWidget();
+                row.box->setObjectName(QStringLiteral("chipHost"));
+                auto* layout = new QHBoxLayout(row.box);
+                layout->setContentsMargins(0, 0, 0, 0);
+                layout->setSpacing(8);
+                layout->addWidget(row.input, 1);
+                layout->addWidget(row.clear);
+                connect(row.clear, &QPushButton::toggled, this, [this, input = row.input, clear = row.clear](bool on) {
+                    wipeLine(input);
+                    input->setEnabled(!on);
+                    input->setPlaceholderText(on ? tr("Removed when you save") : tr("Leave blank to keep"));
+                    clear->setText(on ? tr("Keep") : tr("Clear"));
+                });
+            }
+            auto* caption = new QLabel(name);
+            caption->setBuddy(row.input);
+            m_form->addRow(caption, row.box);
+            m_paymentRows.append(row);
+        }
+    }
+}
+
+// Shows the rows of the chosen payment type, or none.
+void RecordDialog::applyPayment()
+{
+    const bool shown = payment();
+    const auto type = m_paymentType->currentText();
+    const bool wallet = type == TypeName::OnlineWallet;
+    const bool crypto = type == TypeName::CryptoWallet;
+    m_form->setRowVisible(m_paymentType, shown);
+    m_form->setRowVisible(m_expires, shown && type == TypeName::PaymentCard);
+    m_form->setRowVisible(m_network, shown && crypto);
+    m_form->setRowVisible(m_walletNote, shown && crypto && !m_sample);
+    for (const auto& row : std::as_const(m_paymentRows)) {
+        m_form->setRowVisible(row.box, shown && row.type == type);
+    }
+    if (auto* caption = qobject_cast<QLabel*>(m_form->labelForField(m_service))) {
+        caption->setText(!shown   ? tr("&Service")
+                         : crypto ? tr("Wallet app")
+                         : wallet ? tr("Provider")
+                                  : tr("Bank"));
+    }
+    m_service->setPlaceholderText(!shown   ? tr("Optional, such as Stripe or GitHub")
+                                  : crypto ? tr("Optional, such as Electrum or MetaMask")
+                                  : wallet ? tr("Optional, such as PayPal or M-Pesa")
+                                           : tr("Optional: the bank's name"));
+    m_name->setPlaceholderText(!shown   ? tr("Stripe live key, GitHub login...")
+                               : crypto ? tr("Savings wallet...")
+                               : wallet ? tr("My PayPal...")
+                                        : tr("Everyday card, joint account..."));
+}
+
+PaymentChange RecordDialog::takePayment() const
+{
+    PaymentChange change;
+    for (const auto& row : m_paymentRows) {
+        if (row.type != m_paymentType->currentText()) {
+            continue;
+        }
+        if (row.clear && row.clear->isChecked()) {
+            change.cleared.append(row.field.id);
+        } else if (auto text = row.input->text(); !blank(text)) {
+            change.values.insert(row.field.id, std::move(text));
+        }
+    }
+    return change;
+}
+
+bool RecordDialog::checkPayment()
+{
+    const auto type = m_paymentType->currentText();
+    if (type == TypeName::PaymentCard && !m_expires->text().trimmed().isEmpty() && parseExpiry(m_expires->text()).isEmpty()) {
+        fail(tr("Enter the expiry as month and year, such as 09/27."));
+        m_expires->setFocus();
+        return false;
+    }
+    if (m_sample) {
+        return true;
+    }
+    auto change = takePayment();
+    if (m_existing && !m_existing->hasPayload && change.isEmpty()) {
+        // Saved earlier without its details: its name, bank and the like can change without adding them now.
+        return true;
+    }
+    const auto warnings = paymentWarnings(type, change.values);
+    // A stored field that is not cleared counts as filled in: the form does not know which ones are.
+    auto filled = change.values;
+    if (m_existing && m_existing->hasPayload) {
+        for (const auto& field : paymentFields(type)) {
+            if (!filled.contains(field.id) && !change.cleared.contains(field.id)) {
+                filled.insert(field.id, QStringLiteral("stored"));
+            }
+        }
+    }
+    const auto problem = paymentProblem(type, filled);
+    filled.clear();
+    if (!problem.isEmpty()) {
+        fail(problem);
+        const auto main = std::find_if(m_paymentRows.cbegin(), m_paymentRows.cend(), [&type](const PaymentRow& row) {
+            return row.type == type && row.field.main;
+        });
+        if (main != m_paymentRows.cend()) {
+            (main->input->isEnabled() ? static_cast<QWidget*>(main->input) : main->clear)->setFocus();
+        }
+        return false;
+    }
+    if (!warnings.isEmpty() && warnings != m_seenWarnings) {
+        m_seenWarnings = warnings;
+        fail(tr("%1 Press Save again to keep it as it is.").arg(warnings.join(QLatin1Char(' '))));
+        return false;
+    }
+    return true;
+}
+
 void RecordDialog::applyKind()
 {
     const bool isAccount = account();
-    if (isAccount && !m_filePath.isEmpty()) {
-        // Accounts hold a typed password, never a file.
+    const bool isPaymentItem = payment();
+    if ((isAccount || isPaymentItem) && !m_filePath.isEmpty()) {
+        // Accounts and payment items hold typed text, never a file.
         clearFile();
         return;
     }
-    for (QWidget* field : {static_cast<QWidget*>(m_username), static_cast<QWidget*>(m_otpSeed)}) {
-        m_form->setRowVisible(field, isAccount);
-    }
+    const bool secret = !isAccount && !isPaymentItem;
+    applyPayment();
+    // Recovery codes keep the username of the login they belong to.
+    m_form->setRowVisible(m_username, isAccount || (secret && m_type->currentText() == TypeName::RecoveryCodes));
+    // Sample mode stores no values, so there is nothing to create here.
+    m_form->setRowVisible(m_seedBox, isAccount && !m_sample);
+    m_form->setRowVisible(m_codesBox, isAccount && !m_sample);
+    m_form->setRowVisible(m_loginBox, secret && linkKind(m_type->currentText()).has_value());
+    updateLoginHint();
     for (QWidget* field : {static_cast<QWidget*>(m_type),
                            static_cast<QWidget*>(m_variable),
-                           static_cast<QWidget*>(m_service),
                            static_cast<QWidget*>(m_environment),
                            m_projectPicker,
                            m_appPicker,
-                           static_cast<QWidget*>(m_rotation),
+                           static_cast<QWidget*>(m_rotation)}) {
+        m_form->setRowVisible(field, secret);
+    }
+    for (QWidget* field : {static_cast<QWidget*>(m_service),
                            static_cast<QWidget*>(m_tier),
                            static_cast<QWidget*>(m_tierNote)}) {
         m_form->setRowVisible(field, !isAccount);
     }
+    m_form->setRowVisible(m_url, !isPaymentItem);
+    // Value rows are absent in sample mode; the "mark rotated" choice only applies to a stored value.
+    m_form->setRowVisible(m_valueBox, !isPaymentItem && !m_sample);
+    m_form->setRowVisible(m_markRotated, !isPaymentItem && !m_sample && m_existing && m_existing->hasPayload);
     m_urlLabel->setText(isAccount ? tr("&Website") : tr("&Console URL"));
     m_valueLabel->setText(isAccount ? tr("Pass&word") : tr("&Value"));
-    m_generate->setVisible(m_value->isEnabled() && (isAccount || m_type->currentText() == QStringLiteral("Password")));
+    m_generate->setVisible(m_value->isEnabled() && (isAccount || m_type->currentText() == TypeName::Password));
     m_import->setVisible(!isAccount);
+    // A password needs little room, and the 2FA and recovery codes choices below it should be in view.
+    m_value->setMaximumHeight(isAccount ? 110 : QWIDGETSIZE_MAX);
 }
 
 void RecordDialog::clearFile()
 {
+    if (!m_filePath.isEmpty()) {
+        m_importedName.clear();
+    }
     m_filePath.clear();
     m_file->clear();
     m_file->hide();
@@ -663,13 +1127,14 @@ void RecordDialog::importFile()
     case ImportedFile::Kind::Text:
         clearFile();
         m_value->setPlainText(imported.text);
+        m_importedName = info.fileName();
         imported.text.fill(QChar());
         if (!m_existing && !account()) {
             const auto suffix = info.suffix().toLower();
             if (suffix == QStringLiteral("json")) {
-                m_type->setCurrentText(ConfigJson);
+                m_type->setCurrentText(TypeName::ConfigJson);
             } else if (suffix == QStringLiteral("env") || info.fileName().startsWith(QStringLiteral(".env"))) {
-                m_type->setCurrentText(QStringLiteral("Env file"));
+                m_type->setCurrentText(TypeName::EnvFile);
             }
         }
         m_error->hide();
@@ -683,6 +1148,7 @@ void RecordDialog::importFile()
     m_paste->setEnabled(false);
     m_generate->hide();
     m_filePath = path;
+    m_importedName = info.fileName();
     m_file->setText(tr("%1 will be stored as a file.").arg(info.fileName()));
     m_file->show();
     m_clearFile->show();
@@ -690,19 +1156,19 @@ void RecordDialog::importFile()
 }
 
 // The limit is in UTF-8 bytes, as stored. Short values skip the (copying) byte count.
-bool RecordDialog::valueFits() const
+bool RecordDialog::fits(const QPlainTextEdit* edit)
 {
-    const auto characters = m_value->document()->characterCount() - 1;
+    const auto characters = edit->document()->characterCount() - 1;
     if (characters <= MaxValueBytes / 3) {
         return true;
     }
     if (characters > MaxValueBytes) {
         return false;
     }
-    auto text = m_value->toPlainText();
-    const bool fits = utf8Size(text) <= MaxValueBytes;
+    auto text = edit->toPlainText();
+    const bool small = utf8Size(text) <= MaxValueBytes;
     text.fill(QChar());
-    return fits;
+    return small;
 }
 
 void RecordDialog::validateLater()
@@ -720,7 +1186,7 @@ void RecordDialog::showJsonStatus()
     auto text = m_value->toPlainText();
     const auto start = std::find_if_not(text.cbegin(), text.cend(), [](QChar c) { return c.isSpace(); });
     const bool looksJson = start != text.cend() && (*start == QLatin1Char('{') || *start == QLatin1Char('['));
-    if (m_type->currentText() != ConfigJson && !looksJson) {
+    if (m_type->currentText() != TypeName::ConfigJson && !looksJson) {
         text.fill(QChar());
         m_jsonStatus->hide();
         return;
@@ -751,7 +1217,8 @@ void RecordDialog::save()
         return;
     }
     const auto url = m_url->text().trimmed();
-    if (!url.isEmpty() && !validConsoleUrl(url)) {
+    // A payment item has no address: what was typed before the kind changed is hidden and not saved.
+    if (!payment() && !url.isEmpty() && !validConsoleUrl(url)) {
         fail(tr("Enter an HTTPS address without sign-in information, a query, or a fragment."));
         m_url->setFocus();
         return;
@@ -760,19 +1227,54 @@ void RecordDialog::save()
         fail(tr("Keep notes under 4000 characters."));
         return;
     }
-    if (!valueFits()) {
+    if (payment()) {
+        if (checkPayment()) {
+            accept();
+        }
+        return;
+    }
+    if (!fits(m_value)) {
         fail(tr("Keep the value under 16 MiB."));
         return;
     }
-    // A linked 2FA seed belongs to its account and needs no tag.
-    const bool linkedSeed = m_existing && !m_existing->linkedId.isNull() && m_existing->type == QStringLiteral("OTP seed");
+    if (isAccount && !m_sample) {
+        if (m_seedLink.choice->currentIndex() == CreateNew) {
+            const auto locked =
+                std::find_if(m_records.cbegin(), m_records.cend(), [this](const CatalogRecord& record) {
+                    return m_existing && linkKind(record) == LinkKind::Seed && record.linkedId == m_existing->id
+                           && seedValueLocked(record);
+                });
+            if (locked != m_records.cend()) {
+                fail(tr("\"%1\" has its own password, so its key cannot be replaced here. Edit that item, or unlink it first.")
+                         .arg(locked->name));
+                m_seedLink.choice->setFocus();
+                return;
+            }
+            if (blank(m_otpSeed->text())) {
+                fail(tr("Enter the authenticator setup key, or make another choice under 2FA."));
+                m_otpSeed->setFocus();
+                return;
+            }
+        }
+        if (m_codesLink.choice->currentIndex() == CreateNew) {
+            auto text = m_codes->toPlainText();
+            const bool empty = blank(text);
+            text.fill(QChar());
+            if (empty || !fits(m_codes)) {
+                fail(empty ? tr("Enter the recovery codes, or make another choice under Recovery codes.")
+                           : tr("Keep the recovery codes under 16 MiB."));
+                m_codes->setFocus();
+                return;
+            }
+        }
+    }
     if (!isAccount) {
         // A typed but not yet added tag counts.
         addTag(true, m_projectInput->currentText());
         addTag(false, m_appInput->currentText());
         m_projectInput->clearEditText();
         m_appInput->clearEditText();
-        if (m_projects.isEmpty() && m_apps.isEmpty() && !linkedSeed) {
+        if (m_projects.isEmpty() && m_apps.isEmpty() && !linkKind(m_type->currentText())) {
             fail(tr("Add at least one project or app tag."));
             m_projectInput->setFocus();
             return;
@@ -787,7 +1289,7 @@ void RecordDialog::save()
             fail(tr("Keep the environment name to 40 characters or fewer."));
             return;
         }
-        if (m_type->currentText() == ConfigJson && !m_value->document()->isEmpty()) {
+        if (m_type->currentText() == TypeName::ConfigJson && !m_value->document()->isEmpty()) {
             auto text = m_value->toPlainText();
             int line = 0;
             const bool valid = validateJson(text, line);
@@ -812,12 +1314,24 @@ RecordDraft RecordDialog::takeDraft()
     const bool isAccount = account();
     record.name = m_name->text().trimmed();
     record.isAccount = isAccount;
-    record.consoleUrl = m_url->text().trimmed();
     record.notes = m_notes->toPlainText().trimmed();
+    if (payment()) {
+        record.type = m_paymentType->currentText();
+        record.service = m_service->text().trimmed();
+        record.expires = record.type == TypeName::PaymentCard ? parseExpiry(m_expires->text()) : QString();
+        record.network = record.type == TypeName::CryptoWallet ? m_network->text().trimmed() : QString();
+        if (!record.hasPayload) {
+            record.protection = m_tier->currentIndex() == 1 ? IndependentVault : QStringLiteral("Standard");
+        }
+        draft.payment = takePayment();
+        clearSecrets();
+        return draft;
+    }
+    record.consoleUrl = m_url->text().trimmed();
     if (isAccount) {
         record.username = m_username->text().trimmed();
         if (!m_existing || !m_existing->isAccount) {
-            record.type = QStringLiteral("Password");
+            record.type = TypeName::Password;
         }
         if (!record.hasPayload && (!m_existing || !m_existing->isAccount)) {
             record.protection = QStringLiteral("Standard");
@@ -830,6 +1344,21 @@ RecordDraft RecordDialog::takeDraft()
         record.projects = m_projects;
         record.apps = m_apps;
         record.rotationDays = m_rotation->value();
+        // Only recovery codes show the username; other secrets keep whatever they already had.
+        if (record.type == TypeName::RecoveryCodes) {
+            record.username = m_username->text().trimmed();
+        } else if (m_existing && m_existing->type == TypeName::RecoveryCodes) {
+            record.username.clear();
+        }
+        // Seeds and recovery codes belong to the chosen login; any other type loses the link when it changes.
+        const bool typeChanged = !m_existing || record.type != m_existing->type;
+        if (linkKind(record.type)) {
+            if (typeChanged || m_login->currentIndex() != m_startLogin) {
+                record.linkedId = m_login->currentData().toUuid();
+            }
+        } else if (typeChanged) {
+            record.linkedId = {};
+        }
         if (!record.hasPayload) {
             record.protection = m_tier->currentIndex() == 1 ? IndependentVault : QStringLiteral("Standard");
         }
@@ -845,8 +1374,20 @@ RecordDraft RecordDialog::takeDraft()
             // The document hands over its text; the editor is cleared right after.
             draft.value = m_value->toPlainText();
         }
-        if (isAccount && !blank(m_otpSeed->text())) {
-            draft.otpSeed = m_otpSeed->text();
+        if (!draft.filePath.isEmpty() || !draft.value.isEmpty()) {
+            draft.originalName = m_importedName;
+        }
+        if (isAccount) {
+            if (m_seedLink.choice->currentIndex() == CreateNew) {
+                draft.otpSeed = m_otpSeed->text();
+            } else {
+                draft.seedToLink = m_seedLink.choice->currentData().toUuid();
+            }
+            if (m_codesLink.choice->currentIndex() == CreateNew) {
+                draft.codes = m_codes->toPlainText();
+            } else {
+                draft.codesToLink = m_codesLink.choice->currentData().toUuid();
+            }
         }
     }
     clearSecrets();
@@ -858,9 +1399,50 @@ void RecordDialog::clearSecrets()
 {
     m_jsonTimer->stop();
     m_value->clear();
+    m_codes->clear();
     wipeLine(m_otpSeed);
+    for (const auto& row : std::as_const(m_paymentRows)) {
+        wipeLine(row.input);
+    }
 }
 } // namespace
+
+QVector<LinkOption> loginOptions(const QVector<CatalogRecord>& records)
+{
+    QVector<CatalogRecord> logins;
+    std::copy_if(records.cbegin(), records.cend(), std::back_inserter(logins),
+                 [](const CatalogRecord& record) { return record.isAccount; });
+    return optionsFor(std::move(logins));
+}
+
+QVector<LinkOption> unlinkedOptions(const QVector<CatalogRecord>& records, LinkKind kind)
+{
+    QVector<CatalogRecord> free;
+    for (const auto& record : records) {
+        // A link to a login that is gone counts as none.
+        const bool linked = !record.linkedId.isNull()
+                            && std::any_of(records.cbegin(), records.cend(), [&record](const CatalogRecord& login) {
+                                   return login.isAccount && login.id == record.linkedId;
+                               });
+        if (linkKind(record) == kind && !linked) {
+            free.append(record);
+        }
+    }
+    return optionsFor(std::move(free));
+}
+
+QString linkedName(LinkKind kind, const CatalogRecord& login)
+{
+    return (kind == LinkKind::Seed ? QCoreApplication::translate("RecordDialog", "%1 2FA seed")
+                                   : QCoreApplication::translate("RecordDialog", "%1 recovery codes"))
+        .arg(login.name)
+        .left(100);
+}
+
+bool seedValueLocked(const CatalogRecord& seed)
+{
+    return seed.hasPayload ? !seed.payloadShared || seed.payloadFile : seed.protection == IndependentVault;
+}
 
 ImportedFile readImportFile(const QString& path, bool recordHoldsFile, bool recordHoldsText)
 {
@@ -875,8 +1457,11 @@ ImportedFile readImportFile(const QString& path, bool recordHoldsFile, bool reco
     }
     if (textFile(info) && !recordHoldsFile) {
         auto bytes = input.read(MaxValueBytes + 1);
-        // CR or NUL would not survive the text editor (CRLF becomes LF): keep such files byte-exact as files.
-        const bool exactBytes = bytes.contains('\r') || bytes.contains('\0');
+        // The text editor changes CR, NUL, no-break spaces and Unicode line or paragraph separators, and the decoder
+        // drops a byte order mark: keep such files byte-exact as files.
+        const bool exactBytes = bytes.contains('\r') || bytes.contains('\0') || bytes.contains("\xEF\xBB\xBF")
+                                || bytes.contains("\xC2\xA0") || bytes.contains("\xE2\x80\xA8")
+                                || bytes.contains("\xE2\x80\xA9");
         QStringDecoder decoder(QStringDecoder::Utf8);
         QString text = exactBytes ? QString() : QString(decoder.decode(bytes));
         const bool readable = !exactBytes && !decoder.hasError() && bytes.size() <= MaxValueBytes && input.atEnd();
@@ -905,6 +1490,9 @@ void wipeDraft(RecordDraft& draft)
     draft.value.clear();
     draft.otpSeed.fill(QChar());
     draft.otpSeed.clear();
+    draft.codes.fill(QChar());
+    draft.codes.clear();
+    draft.payment.wipe();
     draft.filePath.clear();
 }
 
@@ -943,10 +1531,15 @@ std::optional<RecordDraft> editRecord(QWidget* parent,
                                       const QStringList& knownApps,
                                       const QStringList& environments,
                                       bool sample,
-                                      const QString& focusField)
+                                      const QString& focusField,
+                                      const QVector<CatalogRecord>& records,
+                                      const QUuid& linkItem)
 {
-    RecordDialog dialog(parent, existing, context, knownProjects, knownApps, environments, sample);
+    RecordDialog dialog(parent, existing, context, knownProjects, knownApps, environments, sample, records, linkItem);
     if (!focusField.isEmpty()) {
+        if (focusField == QStringLiteral("recordOtpSeed")) {
+            dialog.chooseNewSeed();
+        }
         if (auto* target = dialog.findChild<QWidget*>(focusField); target && target->isEnabled()) {
             target->setFocus();
         }

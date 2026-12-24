@@ -1,0 +1,34 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <title>Vaultwerk</title>
+    <link rel="stylesheet" href="ui.css">
+  </head>
+  <body class="popup">
+    <main id="connection">
+      <h1>Vaultwerk</h1>
+      <p id="status" role="status">Checking the connection.</p>
+      <button id="launch" type="button" class="main" hidden>Start Vaultwerk</button>
+      <button id="pair" type="button" class="main" hidden>Connect this browser</button>
+      <button id="unlock" type="button" class="main" hidden>Unlock Vaultwerk</button>
+      <button id="refresh" type="button" hidden>Try again</button>
+      <p id="shortcut" class="quiet" hidden></p>
+      <label id="saving-label"><input id="saving" type="checkbox" aria-describedby="saving-note" disabled>Stop the browser offering to save passwords</label>
+      <p id="saving-note" class="quiet"></p>
+    </main>
+    <main id="prompt" aria-labelledby="title" hidden>
+      <h1 id="title"></h1>
+      <p id="site" class="quiet"></p>
+      <p id="note" role="status"></p>
+      <p id="name"><label for="username">Username</label><input id="username" type="text" maxlength="1024" autocomplete="off" spellcheck="false"></p>
+      <fieldset id="choices"><legend id="question"></legend></fieldset>
+      <button id="main" type="button" class="main"></button>
+      <button id="second" type="button"></button>
+      <button id="later" type="button">Not now</button>
+      <button id="never" type="button">Never here</button>
+    </main>
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

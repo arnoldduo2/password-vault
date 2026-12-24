@@ -161,6 +161,7 @@ Sidebar::Sidebar(QWidget* parent)
     addEntry(tr("Env bundles"), NavIcon::EnvBundle, listSelection(Category::EnvBundles));
     addEntry(tr("Recovery codes"), NavIcon::RecoveryCodes, listSelection(Category::RecoveryCodes));
     addEntry(tr("Secure notes"), NavIcon::SecureNote, listSelection(Category::Notes));
+    addEntry(tr("Payments"), NavIcon::Payment, listSelection(Category::Payments));
 
     // Projects and Apps & Tools: collapsible tag sections, each with its own count of entries.
     const auto addTagSection = [this, nav](const QString& title, QPushButton*& header, QLabel*& count,
@@ -228,6 +229,7 @@ Sidebar::Sidebar(QWidget* parent)
     m_themeToggle->setToolTip(tr("Toggle light or dark theme"));
     m_themeToggle->setAccessibleName(tr("Toggle light or dark theme"));
     m_settings = footerButton(tr("Settings"));
+    m_settings->setCheckable(true);
     footerLayout->addWidget(m_themeToggle);
     footerLayout->addWidget(m_settings);
     auto* vaultRow = new QHBoxLayout();
@@ -387,6 +389,7 @@ void Sidebar::setSelection(const NavSelection& selection)
     for (auto* entry : allEntries()) {
         entry->button->setChecked(sameSelection(entry->selection, selection));
     }
+    m_settings->setChecked(selection.page == Page::Settings);
     refreshIcons();
 }
 
@@ -445,11 +448,6 @@ void Sidebar::setDarkMode(bool dark)
 void Sidebar::setVaultLabel(const QString& text)
 {
     m_vaultLabel->setText(text);
-}
-
-QPoint Sidebar::settingsMenuPosition() const
-{
-    return m_settings->mapToGlobal(QPoint(m_settings->width() + 4, 0));
 }
 
 QVector<Sidebar::Entry*> Sidebar::allEntries()

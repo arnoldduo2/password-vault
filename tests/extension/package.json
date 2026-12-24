@@ -1,0 +1,12 @@
+{
+  "name": "vaultwerk-extension-tests",
+  "private": true,
+  "description": "Tests of the Vaultwerk browser extension, in Playwright's own Chromium.",
+  "license": "GPL-3.0-only",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1"
+  }
+}

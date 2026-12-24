@@ -3,6 +3,7 @@
  */
 
 #include "Navigation.h"
+#include "ItemTypes.h"
 
 #include <QStringList>
 
@@ -10,49 +11,19 @@
 
 namespace ProjectVault
 {
-namespace
-{
-// Category that lists a developer secret of this type, or All when the type has no dedicated category.
-Category categoryForType(const QString& type)
-{
-    const auto is = [&type](const char* name) { return type.compare(QLatin1String(name), Qt::CaseInsensitive) == 0; };
-    if (is("API key") || is("OAuth token")) {
-        return Category::ApiKeys;
-    }
-    if (is("SSH private key") || is("Certificate") || is("Encryption key")) {
-        return Category::SshCerts;
-    }
-    if (is("Config (JSON)") || is("Env file")) {
-        return Category::EnvBundles;
-    }
-    if (is("Recovery codes") || is("OTP seed")) {
-        return Category::RecoveryCodes;
-    }
-    if (is("Secure note")) {
-        return Category::Notes;
-    }
-    // Legacy type "Password" on a developer secret has no secrets category of its own; it is listed
-    // under Logins (and All) so that no record is orphaned from the sidebar.
-    if (is("Password")) {
-        return Category::Logins;
-    }
-    return Category::All;
-}
-} // namespace
-
 bool inSelection(const CatalogRecord& record, const NavSelection& selection)
 {
     switch (selection.category) {
     case Category::All:
         return true;
     case Category::Logins:
-        return record.isAccount || categoryForType(record.type) == Category::Logins;
+        return record.isAccount || itemType(record.type).category == Category::Logins;
     case Category::Project:
         return !record.isAccount && record.projects.contains(selection.tag, Qt::CaseInsensitive);
     case Category::App:
         return !record.isAccount && record.apps.contains(selection.tag, Qt::CaseInsensitive);
     default:
-        return !record.isAccount && categoryForType(record.type) == selection.category;
+        return !record.isAccount && itemType(record.type).category == selection.category;
     }
 }
 
@@ -69,6 +40,8 @@ QVector<int> itemsFor(const QVector<CatalogRecord>& records, const NavSelection&
             const QStringList searchable{record.name,
                                          record.username,
                                          record.service,
+                                         record.lastFour,
+                                         record.network,
                                          record.variable,
                                          record.environment,
                                          record.projects.join(QLatin1Char(' ')),
@@ -109,7 +82,7 @@ NavCounts countRecords(const QVector<CatalogRecord>& records)
             counts.categories[Category::Logins] += 1;
             continue;
         }
-        const auto category = categoryForType(record.type);
+        const auto category = itemType(record.type).category;
         if (category != Category::All) {
             counts.categories[category] += 1;
         }

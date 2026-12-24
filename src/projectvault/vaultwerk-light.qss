@@ -149,7 +149,10 @@ QLabel#muted {
     color: #3E4947;
 }
 
-QLabel#errorText {
+QLabel#errorText,
+QLabel#browserPinProblem,
+QLabel#browserProblem,
+QLabel#promptProblem {
     color: #BA1A1A;
     font-weight: 500;
 }
@@ -407,7 +410,8 @@ QPushButton#navFooter:hover {
     color: #181C1C;
 }
 
-QPushButton#navItem:checked {
+QPushButton#navItem:checked,
+QPushButton#navFooter:checked {
     background-color: #D9E5E2;
     color: #005C55;
     font-weight: 600;
@@ -500,19 +504,6 @@ QTabBar::tab:selected {
     font-weight: 600;
 }
 
-QMenuBar {
-    background-color: #F1F4F3;
-    color: #181C1C;
-    border-bottom: 1px solid #BDC9C6;
-    padding: 2px 6px;
-}
-
-QMenuBar::item:selected {
-    background-color: #D9E5E2;
-    color: #005C55;
-    border-radius: 4px;
-}
-
 QMenu {
     background-color: #FFFFFF;
     color: #181C1C;
@@ -557,6 +548,8 @@ QScrollBar::sub-line:vertical {
 QWidget#sidebarBrand,
 QWidget#sidebarContent,
 QWidget#sidebarTags,
+QWidget#browserDetails,
+QWidget#browserRows,
 QWidget#filterPills,
 QWidget#inspectorContent,
 QStackedWidget#inspectorStack,
@@ -775,14 +768,18 @@ QWidget#auditPage {
 QWidget#overviewPage,
 QWidget#overviewBody,
 QWidget#overviewContent,
-QScrollArea#overviewScroll {
+QScrollArea#overviewScroll,
+QWidget#settingsPage,
+QWidget#settingsBody,
+QScrollArea#settingsScroll {
     background-color: #F7FAF8;
     border: none;
 }
 
 QFrame#metricCard,
 QFrame#overviewSection,
-QFrame#overviewEmpty {
+QFrame#overviewEmpty,
+QFrame#settingsSection {
     background-color: #F1F4F3;
     border: 1px solid #BDC9C6;
     border-radius: 8px;
@@ -1264,6 +1261,12 @@ QDialog#recordDialog QPushButton {
     border-radius: 6px;
 }
 
+/* The value and the recovery codes keep a few lines when the form is full. */
+QDialog#recordDialog QPlainTextEdit#recordValue,
+QDialog#recordDialog QPlainTextEdit#recordCodes {
+    min-height: 84px;
+}
+
 QDialog#recordDialog QSpinBox {
     background-color: #FFFFFF;
     color: #181C1C;
@@ -1310,4 +1313,16 @@ QLabel#recordFile {
     color: #3E4947;
     font-family: "Geist Mono", "Cascadia Mono", Consolas, monospace;
     font-size: 9pt;
+}
+
+/* Toast: a short confirmation over the workspace. */
+QFrame#toast {
+    background-color: #FFFFFF;
+    border: 1px solid #BDC9C6;
+    border-radius: 8px;
+}
+
+QLabel#toastText {
+    color: #181C1C;
+    font-weight: 500;
 }

@@ -1,0 +1,158 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-only
+ */
+
+#include "BrowserPrompt.h"
+
+#include <QCoreApplication>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QLabel>
+#include <QLineEdit>
+#include <QPushButton>
+#include <QTimer>
+#include <QVBoxLayout>
+
+namespace ProjectVault
+{
+namespace
+{
+constexpr int MaxTyped = 4096;
+
+QString message(const char* text)
+{
+    return QCoreApplication::translate("BrowserPrompt", text);
+}
+
+QString titleFor(const ApprovalRequest& request)
+{
+    return request.update             ? message("Update a password")
+           : request.seed.isEmpty() ? message("Fill a login")
+                                    : message("Fill a 2FA code");
+}
+
+QStringList requestLines(const ApprovalRequest& request)
+{
+    QStringList lines{message("Site: %1").arg(request.site), message("Login: %1").arg(request.name)};
+    if (!request.account.isEmpty()) {
+        lines.append(message("Account: %1").arg(request.account));
+    }
+    if (!request.seed.isEmpty()) {
+        lines.append(message("2FA item: %1").arg(request.seed));
+    }
+    const auto other = otherSiteText(request);
+    if (!other.isEmpty()) {
+        lines.append(other);
+    }
+    return lines;
+}
+} // namespace
+
+QString otherSiteText(const ApprovalRequest& request)
+{
+    return request.storedSite == request.site
+               ? QString()
+               : message("Saved for %1, this page is %2.").arg(request.storedSite, request.site);
+}
+
+std::optional<QString> BrowserPromptWindow::pin(const ApprovalRequest& request, const QString& problem)
+{
+    auto lines = requestLines(request);
+    if (request.update) {
+        lines.append(!request.replaces
+                         ? message("This login has no password yet. The new one is saved in it.")
+                     : request.needsOwnPassword
+                         ? message("The new password replaces the saved one, which is kept as a previous password. "
+                                   "The password of this item comes next.")
+                         : message("The new password replaces the saved one, which is kept as a previous password."));
+    } else {
+        lines.append(request.needsOwnPassword
+                         ? request.seed.isEmpty() ? message("Windows Hello comes next, then the password of this item.")
+                                                  : message("Windows Hello comes next, then the password of the 2FA item.")
+                         : message("Windows Hello comes next."));
+    }
+    return ask(titleFor(request), lines, message("Vaultwerk PIN"), problem);
+}
+
+std::optional<QString> BrowserPromptWindow::masterPassword(const QString& reason, const QString& problem)
+{
+    return ask(message("Vaultwerk"), {reason}, message("Master password"), problem);
+}
+
+std::optional<QString> BrowserPromptWindow::ownPassword(const ApprovalRequest& request, const QString& problem)
+{
+    return ask(titleFor(request), requestLines(request),
+               request.seed.isEmpty() ? message("Password of this item") : message("Password of the 2FA item"), problem);
+}
+
+void BrowserPromptWindow::dismiss()
+{
+    if (m_dialog) {
+        m_dialog->reject();
+    }
+}
+
+std::optional<QString> BrowserPromptWindow::ask(const QString& title,
+                                                const QStringList& lines,
+                                                const QString& field,
+                                                const QString& problem)
+{
+    // No parent: the Vaultwerk window can be hidden, and must not come forward with it.
+    QDialog dialog(nullptr, Qt::WindowTitleHint | Qt::WindowSystemMenuHint | Qt::WindowCloseButtonHint
+                                | Qt::WindowStaysOnTopHint);
+    m_dialog = &dialog;
+    dialog.setWindowTitle(title);
+    auto* layout = new QVBoxLayout(&dialog);
+    layout->setContentsMargins(22, 20, 22, 20);
+    layout->setSpacing(12);
+    const auto addLine = [layout](const QString& text) {
+        auto* line = new QLabel(text);
+        // Site and account names come from outside.
+        line->setTextFormat(Qt::PlainText);
+        line->setWordWrap(true);
+        layout->addWidget(line);
+        return line;
+    };
+    for (const auto& line : lines) {
+        addLine(line);
+    }
+    auto* name = addLine(field);
+    auto* input = new QLineEdit();
+    input->setEchoMode(QLineEdit::Password);
+    input->setInputMethodHints(Qt::ImhHiddenText | Qt::ImhNoPredictiveText);
+    input->setMaxLength(MaxTyped);
+    input->setAccessibleName(field);
+    name->setBuddy(input);
+    layout->addWidget(input);
+    if (!problem.isEmpty()) {
+        addLine(problem)->setObjectName(QStringLiteral("promptProblem"));
+    }
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    auto* accept = buttons->button(QDialogButtonBox::Ok);
+    accept->setText(message("Continue"));
+    accept->setEnabled(false);
+    QObject::connect(input, &QLineEdit::textChanged, accept,
+                     [accept](const QString& text) { accept->setEnabled(!text.isEmpty()); });
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(buttons);
+    dialog.setMinimumWidth(420);
+    // The size it would take by itself cuts off a long text.
+    dialog.adjustSize();
+    dialog.setMinimumHeight(layout->totalHeightForWidth(dialog.width()));
+    input->setFocus();
+    // Once it is shown: the browser is in front.
+    QTimer::singleShot(0, &dialog, [&dialog] {
+        dialog.raise();
+        dialog.activateWindow();
+    });
+    const bool accepted = dialog.exec() == QDialog::Accepted;
+    m_dialog.clear();
+    std::optional<QString> typed;
+    if (accepted) {
+        typed = input->text();
+    }
+    input->clear();
+    return typed;
+}
+} // namespace ProjectVault

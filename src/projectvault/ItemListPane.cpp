@@ -4,6 +4,7 @@
 
 #include "ItemListPane.h"
 #include "ElidedLabel.h"
+#include "ItemTypes.h"
 #include "VaultIcons.h"
 
 #include <QAbstractItemView>
@@ -27,31 +28,7 @@ namespace ProjectVault
 {
 NavIcon recordIcon(const CatalogRecord& record)
 {
-    if (record.isAccount) {
-        return NavIcon::Login;
-    }
-    const auto is = [&record](const char* type) {
-        return record.type.compare(QLatin1String(type), Qt::CaseInsensitive) == 0;
-    };
-    if (is("API key") || is("OAuth token")) {
-        return NavIcon::ApiKey;
-    }
-    if (is("SSH private key") || is("Certificate") || is("Encryption key")) {
-        return NavIcon::SshCert;
-    }
-    if (is("Config (JSON)") || is("Env file")) {
-        return NavIcon::EnvBundle;
-    }
-    if (is("Recovery codes") || is("OTP seed")) {
-        return NavIcon::RecoveryCodes;
-    }
-    if (is("Secure note")) {
-        return NavIcon::SecureNote;
-    }
-    if (is("Password")) {
-        return NavIcon::Login;
-    }
-    return NavIcon::Vault;
+    return record.isAccount ? NavIcon::Login : itemType(record.type).icon;
 }
 
 namespace
@@ -60,11 +37,18 @@ constexpr int PaneWidth = 360;
 constexpr int IdRole = Qt::UserRole;
 constexpr int IconRole = Qt::UserRole + 1;
 
-// Second row line: the username for an account; for a secret, its variable (or a masked hint) and environment.
+// Second row line: the username for an account; for a secret, its variable (or a masked hint) and environment;
+// for a payment item, its bank or provider and what its number ends in.
 QString subtitleFor(const CatalogRecord& record)
 {
     if (record.isAccount) {
         return record.username.isEmpty() ? record.service : record.username;
+    }
+    if (isPayment(record)) {
+        QStringList parts{record.service, record.network,
+                          record.lastFour.isEmpty() ? QString() : QString(4, QChar(0x2022)) + QLatin1Char(' ') + record.lastFour};
+        parts.removeAll(QString());
+        return parts.isEmpty() ? record.type : parts.join(QStringLiteral(" · "));
     }
     auto subtitle = record.variable.isEmpty() ? QString(8, QChar(0x2022)) : record.variable;
     if (!record.environment.isEmpty()) {

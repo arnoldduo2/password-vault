@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8"><title>Two-step verification</title></head>
+  <body>
+    <div id="place"></div>
+    <script>
+      // ?form=<name>: a field that asks for a one-time code, or one that only looks like it.
+      const box = (type, count) => `<input class="box" type="${type}" inputmode="numeric" maxlength="1">`.repeat(count);
+      const FORMS = {
+        hint: `<input id="code" autocomplete="one-time-code">`,
+        six: `<input id="code" name="challenge" inputmode="numeric" maxlength="6">`,
+        pattern: `<input id="code" name="challenge" pattern="[0-9]{6}">`,
+        zip: `<input id="code" name="zipcode" inputmode="numeric" maxlength="6">`,
+        two: `<input id="code" name="from" inputmode="numeric" maxlength="6"><input name="to" inputmode="numeric" maxlength="6">`,
+        // One character each, as numbers, hidden like a password, and with a first field that also takes a pasted code.
+        split: box("text", 6),
+        dots: box("password", 6),
+        first: `<input id="code" autocomplete="one-time-code" maxlength="6" class="box">${box("text", 5)}`,
+        initials: box("text", 3),
+        // Everything in one form.
+        login: `<input id="user" name="email" type="email" autocomplete="username"><input id="pass" type="password"
+          autocomplete="current-password"><input id="code" autocomplete="one-time-code">`,
+      };
+      const wanted = new URLSearchParams(location.search);
+      window.submits = 0;
+      document.getElementById("place").innerHTML =
+        `<form method="post" action="/post?to=/welcome.html">${FORMS[wanted.get("form") ?? "hint"]}<button>Verify</button></form>`;
+      document.querySelector("form").addEventListener("submit", () => ++window.submits);
+      // As such sites do: on to the next field after each character.
+      const boxes = [...document.querySelectorAll(".box")];
+      for (const [i, field] of boxes.entries()) {
+        field.style.width = "30px";
+        field.addEventListener("input", () => boxes[i + 1]?.focus());
+      }
+    </script>
+  </body>
+</html>

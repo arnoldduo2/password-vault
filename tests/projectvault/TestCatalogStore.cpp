@@ -5,6 +5,7 @@
 #include "projectvault/CatalogStore.h"
 #include "projectvault/Navigation.h"
 #include "projectvault/BackupService.h"
+#include "projectvault/BrowserAccess.h"
 #include "projectvault/Authenticator.h"
 #include "projectvault/PayloadStore.h"
 #include "crypto/Crypto.h"
@@ -23,6 +24,9 @@
 #include <QDate>
 #include <QDir>
 #include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QMap>
 #include <QTemporaryDir>
 
@@ -69,12 +73,162 @@ void writeFixture(const QString& path,
     KeePass2Writer writer;
     require(file.open(QIODevice::WriteOnly) && writer.writeDatabase(&file, &db), "write schema 1 fixture");
 }
+
+// One value of the catalog's metadata, as another program with the password would read it.
+QString storedMetadata(const QString& path, const QString& password, const QString& name)
+{
+    QFile raw(path);
+    Database db;
+    KeePass2Reader reader;
+    auto key = QSharedPointer<CompositeKey>::create();
+    key->addKey(QSharedPointer<PasswordKey>::create(password));
+    require(raw.open(QIODevice::ReadOnly) && reader.readDatabase(&raw, key, &db), "read the raw catalog");
+    return db.metadata()->customData()->value(name);
+}
+
+void testPinRules()
+{
+    using namespace ProjectVault;
+    for (const auto* refused : {"", "12345", "111111", "123456", "654321", "234567", "12a456", "402 718", "-402718",
+                                "\xd9\xa4\xd9\xa0\xd9\xa2\xd9\xa7\xd9\xa1\xd9\xa8"}) {
+        require(!pinProblem(QString::fromUtf8(refused)).isEmpty(), "a weak or malformed PIN is refused");
+    }
+    require(pinProblem(QStringLiteral("402718")).isEmpty() && pinProblem(QStringLiteral("112233")).isEmpty()
+                && pinProblem(QStringLiteral("40271890")).isEmpty(),
+            "a six-digit PIN is accepted");
+
+    const auto pin = QStringLiteral("402718");
+    // A failed hash is no object at all, so it can't be saved over the paired browsers.
+    static_assert(std::is_same_v<decltype(withPin({}, pin)), std::optional<QJsonObject>>);
+    const auto one = withPin({}, pin).value_or(QJsonObject());
+    const auto two = withPin({}, pin).value_or(QJsonObject());
+    require(hasPin(one) && !hasPin({}) && one != two, "the same PIN gives two different stored hashes");
+    require(pinMatches(one, pin) && pinMatches(two, pin), "the right PIN matches");
+    require(!pinMatches(one, QStringLiteral("402719")) && !pinMatches(one, {}) && !pinMatches({}, pin)
+                && !pinMatches({}, {}),
+            "a wrong or missing PIN does not match");
+    require(!QJsonDocument(one).toJson().contains(pin.toUtf8()), "the PIN is not stored");
+}
+
+// Schemas 1 to 4 open and become 5, and what the browser connection stores survives everything done to a vault.
+void testBrowserAccess()
+{
+    using namespace ProjectVault;
+    QTemporaryDir directory;
+    require(directory.isValid(), "browser fixture directory");
+    const auto password = QStringLiteral("dummy-browser-password");
+    const auto schemaKey = QStringLiteral("Vaultwerk.Catalog.Schema");
+    QString error;
+    for (int schema = 1; schema <= 4; ++schema) {
+        const auto path = directory.filePath(QStringLiteral("schema%1.kdbx").arg(schema));
+        writeFixture(path, password,
+                     {{{QStringLiteral("Title"), QStringLiteral("Login")}, {QStringLiteral("Type"), QStringLiteral("Password")},
+                       {QStringLiteral("Project"), QStringLiteral("Website")},
+                       {QStringLiteral("ProjectTags"), QStringLiteral("[\"Website\"]")}}},
+                     QString::number(schema));
+        CatalogStore store(path);
+        require(store.open(password, false, error) && store.loadedSchema() == schema && store.browserAccess().isEmpty(),
+                "an older schema opens and says which it is");
+        store.close();
+        require(storedMetadata(path, password, schemaKey) == QString::number(schema), "opening alone changes nothing");
+        require(store.open(password, false, error), "open the older schema again");
+        auto record = store.records().first();
+        require(store.saveRecord(record, error), "save the older schema");
+        store.close();
+        require(storedMetadata(path, password, schemaKey) == QStringLiteral("5"), "an older schema is saved as 5");
+        require(store.open(password, false, error) && store.loadedSchema() == 5 && store.records().size() == 1,
+                "schema 5 opens");
+    }
+
+    const auto path = directory.filePath(QStringLiteral("browser.kdbx"));
+    CatalogStore store(path);
+    require(!store.saveBrowserAccess({{QStringLiteral("a"), 1}}, error), "a locked catalog takes no browser data");
+    require(store.open(password, true, error) && store.loadedSchema() == 5, "a new catalog has schema 5");
+    const auto pin = QStringLiteral("402718");
+    const QByteArray token("dummy-pairing-token-0123456789ab");
+    auto access = withPin({{QStringLiteral("later"), QStringLiteral("kept")}}, pin).value_or(QJsonObject());
+    access = withBrowser(access, QStringLiteral("Chrome"), token);
+    access = withBrowser(access, QStringLiteral("Edge"), QByteArray("dummy-second-token"));
+    access = withNever(access, QStringLiteral("Example.com"), true);
+    access = withNever(access, QStringLiteral("example.com"), true);
+    require(store.saveBrowserAccess(access, error), "save the browser data");
+
+    const auto intact = [&](const CatalogStore& opened) {
+        const auto& kept = opened.browserAccess();
+        return kept == access && pinMatches(kept, pin) && knowsToken(kept, token)
+               && !knowsToken(kept, QByteArray("another-token")) && !knowsToken(kept, {})
+               && isNever(kept, QStringLiteral("EXAMPLE.com")) && !isNever(kept, QStringLiteral("www.example.com"))
+               && kept.value(QStringLiteral("later")).toString() == QStringLiteral("kept");
+    };
+    store.close();
+    require(store.browserAccess().isEmpty(), "locking forgets the browser data");
+    const auto stored = storedMetadata(path, password, QStringLiteral("Vaultwerk.Browser")).toUtf8();
+    require(!stored.isEmpty() && !stored.contains(pin.toUtf8()) && !stored.contains(token)
+                && !stored.contains(token.toBase64()) && !stored.contains(token.toHex()),
+            "the catalog holds neither the PIN nor a token");
+
+    require(store.open(password, false, error) && intact(store), "the browser data loads back");
+    CatalogRecord record;
+    record.name = QStringLiteral("Login");
+    record.type = QStringLiteral("Password");
+    record.isAccount = true;
+    require(store.saveRecord(record, error) && intact(store), "saving a record keeps it");
+    const auto second = QStringLiteral("dummy-second-browser-password");
+    require(store.changePassword(second, error), "change the password");
+    store.close();
+    require(store.open(second, false, error) && intact(store), "a password change keeps it");
+    const QByteArray secret(32, 's');
+    require(store.setProtection(second, secret, QByteArray("dummy-blob"), error), "turn the second factor on");
+    store.close();
+    require(store.open(second, false, error, secret) && intact(store), "re-keying keeps it");
+    require(store.setProtection(second, {}, {}, error), "turn the second factor off");
+
+    const auto backup = directory.filePath(QStringLiteral("browser.vwbak"));
+    const auto recovery = QStringLiteral("dummy-browser-recovery");
+    require(BackupService::save(backup, recovery, store, store.payloadDirectory(), error), "back up the browser data");
+    const QDir root(directory.filePath(QStringLiteral("restore")));
+    const auto third = QStringLiteral("dummy-third-browser-password");
+    auto prepared = BackupService::prepare(root, backup, recovery, second, third, error);
+    require(prepared && prepared->activate(root, error), "restore the browser data");
+    CatalogStore restored(BackupService::activeCatalog(root, error));
+    require(restored.open(third, false, error) && intact(restored), "a restored backup keeps it");
+
+    // Removing one browser or site leaves the rest alone.
+    const auto first = QUuid(access.value(QStringLiteral("browsers")).toArray().first().toObject()
+                                 .value(QStringLiteral("id")).toString());
+    require(!first.isNull(), "a paired browser has an id");
+    const auto fewer = withoutBrowser(access, first);
+    require(!knowsToken(fewer, token) && knowsToken(fewer, QByteArray("dummy-second-token")) && pinMatches(fewer, pin),
+            "one browser is forgotten");
+    const auto allowed = withNever(access, QStringLiteral("example.com"), false);
+    require(!isNever(allowed, QStringLiteral("example.com")) && knowsToken(allowed, token), "a site is allowed again");
+
+    const auto paired = pairedBrowsers(access);
+    require(paired.size() == 2 && paired.first().id == first && paired.first().name == QStringLiteral("Chrome")
+                && paired.first().added == QDate::currentDate() && paired.last().name == QStringLiteral("Edge"),
+            "the paired browsers are listed");
+    require(neverSites(withNever(access, QStringLiteral("a.example.com"), true))
+                == QStringList({QStringLiteral("a.example.com"), QStringLiteral("example.com")}),
+            "the excluded sites are listed by name");
+    const auto off = withoutConnection(access);
+    require(!hasPin(off) && !pinMatches(off, pin) && !knowsToken(off, token) && pairedBrowsers(off).isEmpty()
+                && isNever(off, QStringLiteral("example.com"))
+                && off.value(QStringLiteral("later")).toString() == QStringLiteral("kept"),
+            "turning off forgets the PIN and the browsers, not the sites");
+
+    const auto damaged = directory.filePath(QStringLiteral("damaged.kdbx"));
+    writeFixture(damaged, password, {}, QStringLiteral("5"), {{QStringLiteral("Vaultwerk.Browser"), QStringLiteral("[1]")}});
+    CatalogStore broken(damaged);
+    require(!broken.open(password, false, error), "damaged browser data is refused");
+}
 } // namespace
 
 int main(int argc, char** argv)
 {
     QCoreApplication application(argc, argv);
     require(Crypto::init(), "cryptography initialization");
+    testPinRules();
+    testBrowserAccess();
     QTemporaryDir directory;
     require(directory.isValid(), "fixture directory");
     const auto path = directory.filePath(QStringLiteral("catalog.kdbx"));
@@ -501,8 +655,8 @@ int main(int argc, char** argv)
             auto key = QSharedPointer<CompositeKey>::create();
             key->addKey(QSharedPointer<PasswordKey>::create(schemaPassword));
             require(raw.open(QIODevice::ReadOnly) && reader.readDatabase(&raw, key, &db), "read raw schema 2 catalog");
-            require(db.metadata()->customData()->value(QStringLiteral("Vaultwerk.Catalog.Schema")) == QStringLiteral("2"),
-                    "schema2IsWritten");
+            require(db.metadata()->customData()->value(QStringLiteral("Vaultwerk.Catalog.Schema")) == QStringLiteral("5"),
+                    "schema5IsWritten");
         }
 
 
@@ -612,6 +766,159 @@ int main(int argc, char** argv)
             clamp.close();
         }
 
+        // Schema 2 (1.0.0) opens and is upgraded to 5 on the next save, so 1.0.0 refuses it rather than
+        // dropping the original file name. Newer schemas are refused.
+        {
+            const auto upgradePath = schemaRoot.filePath(QStringLiteral("upgrade.kdbx"));
+            const QMap<QString, QString> stored{{QStringLiteral("Title"), QStringLiteral("Env")},
+                                                {QStringLiteral("Type"), QStringLiteral("Env file")},
+                                                {QStringLiteral("ProjectTags"), QStringLiteral("[\"Website\"]")}};
+            writeFixture(upgradePath, schemaPassword, {stored}, QStringLiteral("2"));
+            ProjectVault::CatalogStore upgrade(upgradePath);
+            require(upgrade.open(schemaPassword, false, error) && upgrade.records().size() == 1
+                        && upgrade.records().first().originalName.isEmpty(),
+                    "schema 2 catalog opens");
+            auto named = upgrade.records().first();
+            named.originalName = QStringLiteral(".env.production");
+            require(upgrade.saveRecord(named, error), "save upgraded record");
+            upgrade.close();
+            require(upgrade.open(schemaPassword, false, error)
+                        && upgrade.records().first().originalName == QStringLiteral(".env.production"),
+                    "the upgraded catalog keeps the original file name");
+            upgrade.close();
+            QFile raw(upgradePath);
+            Database db;
+            KeePass2Reader reader;
+            auto key = QSharedPointer<CompositeKey>::create();
+            key->addKey(QSharedPointer<PasswordKey>::create(schemaPassword));
+            require(raw.open(QIODevice::ReadOnly) && reader.readDatabase(&raw, key, &db)
+                        && db.metadata()->customData()->value(QStringLiteral("Vaultwerk.Catalog.Schema"))
+                               == QStringLiteral("5"),
+                    "schema 2 to 5 upgrade is written");
+            const auto futurePath = schemaRoot.filePath(QStringLiteral("future.kdbx"));
+            writeFixture(futurePath, schemaPassword, {stored}, QStringLiteral("6"));
+            ProjectVault::CatalogStore future(futurePath);
+            require(!future.open(schemaPassword, false, error), "a newer schema is refused");
+        }
+
+        // Schema 3 (1.1.0) opens unchanged and becomes 5 on the next save, which keeps the payment summary.
+        {
+            const auto paymentPath = schemaRoot.filePath(QStringLiteral("payments.kdbx"));
+            const QMap<QString, QString> stored{{QStringLiteral("Title"), QStringLiteral("Env")},
+                                                {QStringLiteral("Type"), QStringLiteral("Env file")},
+                                                {QStringLiteral("OriginalName"), QStringLiteral(".env.local")},
+                                                {QStringLiteral("LastFour"), QStringLiteral("9999")},
+                                                {QStringLiteral("ProjectTags"), QStringLiteral("[\"Website\"]")}};
+            writeFixture(paymentPath, schemaPassword, {stored}, QStringLiteral("3"));
+            ProjectVault::CatalogStore payments(paymentPath);
+            require(payments.open(schemaPassword, false, error) && payments.records().size() == 1
+                        && payments.records().first().originalName == QStringLiteral(".env.local")
+                        && payments.records().first().lastFour.isEmpty(),
+                    "schema 3 catalog opens, and only payment items have a payment summary");
+            // A backup made by 1.1.0 holds a schema 3 catalog: nothing was saved here yet.
+            const auto oldBackup = schemaRoot.filePath(QStringLiteral("schema3.vwbak"));
+            const auto recovery = QStringLiteral("dummy-schema3-recovery");
+            require(ProjectVault::BackupService::save(oldBackup, recovery, payments, payments.payloadDirectory(), error),
+                    "back up a schema 3 catalog");
+            const QDir oldRoot(schemaRoot.filePath(QStringLiteral("schema3-restore")));
+            auto oldRestore =
+                ProjectVault::BackupService::prepare(oldRoot, oldBackup, recovery, schemaPassword, {}, error);
+            require(oldRestore && oldRestore->activate(oldRoot, error), "restore a schema 3 backup");
+            {
+                ProjectVault::CatalogStore restored(ProjectVault::BackupService::activeCatalog(oldRoot, error));
+                require(restored.open(schemaPassword, false, error) && restored.records().size() == 1
+                            && restored.records().first().originalName == QStringLiteral(".env.local")
+                            && restored.records().first().projects == QStringList{QStringLiteral("Website")},
+                        "the restored schema 3 catalog opens");
+                ProjectVault::CatalogRecord added;
+                added.name = QStringLiteral("Test card");
+                added.type = QStringLiteral("Payment card");
+                added.lastFour = QStringLiteral("1111");
+                require(restored.saveRecord(added, error), "it takes a payment item");
+                restored.close();
+                require(restored.open(schemaPassword, false, error) && restored.records().size() == 2,
+                        "and opens again after the upgrade");
+            }
+            ProjectVault::CatalogRecord card;
+            card.name = QStringLiteral("Test card");
+            card.type = QStringLiteral("Payment card");
+            card.service = QStringLiteral("Example Bank");
+            card.lastFour = QStringLiteral("1111");
+            card.expires = QStringLiteral("2027-09");
+            require(payments.saveRecord(card, error), "a payment item needs no tag");
+            ProjectVault::CatalogRecord wallet;
+            wallet.name = QStringLiteral("Test wallet");
+            wallet.type = QStringLiteral("Crypto wallet");
+            wallet.network = QStringLiteral("Bitcoin");
+            // More than the end of a number, or anything but a month, never reaches the catalog.
+            wallet.lastFour = QStringLiteral("4111111111111111");
+            wallet.expires = QStringLiteral("2027-09-01");
+            require(payments.saveRecord(wallet, error), "save a crypto wallet");
+            payments.close();
+            require(payments.open(schemaPassword, false, error) && payments.records().size() == 3, "reopen schema 5 catalog");
+            for (const auto& record : payments.records()) {
+                if (record.id == card.id) {
+                    require(record.lastFour == QStringLiteral("1111") && record.expires == QStringLiteral("2027-09")
+                                && record.service == QStringLiteral("Example Bank"),
+                            "the payment summary is kept");
+                }
+                if (record.id == wallet.id) {
+                    require(record.network == QStringLiteral("Bitcoin") && record.lastFour.isEmpty()
+                                && record.expires.isEmpty(),
+                            "a malformed summary is dropped");
+                }
+            }
+            payments.close();
+            QFile raw(paymentPath);
+            Database db;
+            KeePass2Reader reader;
+            auto key = QSharedPointer<CompositeKey>::create();
+            key->addKey(QSharedPointer<PasswordKey>::create(schemaPassword));
+            require(raw.open(QIODevice::ReadOnly) && reader.readDatabase(&raw, key, &db)
+                        && db.metadata()->customData()->value(QStringLiteral("Vaultwerk.Catalog.Schema"))
+                               == QStringLiteral("5"),
+                    "schema 3 to 5 upgrade is written");
+        }
+
+        // The suggested export name: the imported file's own name, else the record name plus an extension by type.
+        {
+            const auto name = [](const QString& record, const QString& type, const QString& original = {}) {
+                ProjectVault::CatalogRecord exported;
+                exported.name = record;
+                exported.type = type;
+                exported.originalName = original;
+                return ProjectVault::exportFileName(exported);
+            };
+            require(name(QStringLiteral("Website env"), QStringLiteral("Env file"), QStringLiteral(".env"))
+                        == QStringLiteral(".env"),
+                    "original name preserved");
+            require(name(QStringLiteral("Key"), QStringLiteral("API key"), QStringLiteral("notes.txt"))
+                        == QStringLiteral("notes.txt"),
+                    "original name beats the type");
+            require(name(QStringLiteral("Website"), QStringLiteral("Env file")) == QStringLiteral("Website.env"), "env");
+            require(name(QStringLiteral("App config"), QStringLiteral("Config (JSON)"))
+                        == QStringLiteral("App config.json"),
+                    "json");
+            require(name(QStringLiteral("Deploy"), QStringLiteral("SSH private key")) == QStringLiteral("Deploy.pem")
+                        && name(QStringLiteral("TLS"), QStringLiteral("Certificate")) == QStringLiteral("TLS.pem"),
+                    "pem");
+            require(name(QStringLiteral("GitHub codes"), QStringLiteral("Recovery codes"))
+                        == QStringLiteral("GitHub codes.txt"),
+                    "txt");
+            require(name(QStringLiteral("Blob"), QStringLiteral("API key")) == QStringLiteral("Blob.bin"), "bin");
+            require(name(QStringLiteral("prod.env"), QStringLiteral("Env file")) == QStringLiteral("prod.env"),
+                    "extension not doubled");
+            // A name never becomes a path or an invalid Windows file name.
+            require(name(QStringLiteral("a/b\\c:d*e?"), QStringLiteral("API key")) == QStringLiteral("a_b_c_d_e_.bin"),
+                    "unsafe characters replaced");
+            require(name(QStringLiteral("x"), QStringLiteral("API key"), QStringLiteral("..\\..\\evil.exe"))
+                        == QStringLiteral("evil.exe"),
+                    "stored path reduced to its file name");
+            require(name(QStringLiteral("CON"), QStringLiteral("API key")) == QStringLiteral("_CON.bin"), "device name");
+            require(name(QStringLiteral(". . ."), QStringLiteral("API key")) == QStringLiteral("credential.bin"),
+                    "nothing usable left");
+        }
+
         ProjectVault::CatalogStore fresh(schemaRoot.filePath(QStringLiteral("fresh.kdbx")));
         require(fresh.open(schemaPassword, true, error), "create schema 2 catalog");
         ProjectVault::CatalogRecord untagged;
@@ -692,7 +999,26 @@ int main(int argc, char** argv)
             linkedSeed.type = QStringLiteral("OTP seed");
             linkedSeed.linkedId = fresh.records()[0].id;
             require(fresh.saveRecord(linkedSeed, error), "linkedSeedNeedsNoTag");
-            // Only an OTP seed is exempt: any other developer secret with a linkedId still needs a tag.
+            // Unlinking leaves the seed without a tag, which is fine too.
+            linkedSeed.linkedId = QUuid();
+            require(fresh.saveRecord(linkedSeed, error), "unlinkedSeedNeedsNoTag");
+            // Several records change in one commit: all or none.
+            auto renamed = fresh.records()[0];
+            renamed.notes = QStringLiteral("changed together");
+            linkedSeed.linkedId = renamed.id;
+            ProjectVault::CatalogRecord gone;
+            gone.id = QUuid::createUuid();
+            gone.name = QStringLiteral("Not in this catalog");
+            gone.type = QStringLiteral("OTP seed");
+            QVector<ProjectVault::CatalogRecord> batch{renamed, linkedSeed, gone};
+            require(!fresh.saveRecords(batch, error) && fresh.records()[0].notes != renamed.notes
+                        && fresh.records().last().linkedId.isNull(),
+                    "a refused batch changes nothing");
+            batch.removeLast();
+            require(fresh.saveRecords(batch, error) && fresh.records()[0].notes == renamed.notes
+                        && fresh.records().last().linkedId == renamed.id,
+                    "a batch saves every record");
+            // Only seeds and recovery codes are exempt: any other developer secret with a linkedId still needs a tag.
             ProjectVault::CatalogRecord linkedKey;
             linkedKey.name = QStringLiteral("Linked but untagged key");
             linkedKey.type = QStringLiteral("API key");
@@ -700,6 +1026,45 @@ int main(int argc, char** argv)
             require(!fresh.saveRecord(linkedKey, error), "linkedIdExemptsOnlyOtpSeeds");
             fresh.close();
             require(fresh.open(schemaPassword, false, error) && fresh.records().size() == 5, "linked seed loads back");
+
+            // Recovery codes may be personal: no project or app tag, linked or not.
+            const auto find = [&fresh](const QUuid& id) {
+                for (const auto& record : fresh.records()) {
+                    if (record.id == id) {
+                        return record;
+                    }
+                }
+                return ProjectVault::CatalogRecord();
+            };
+            const auto account = fresh.records()[0].id;
+            ProjectVault::CatalogRecord codes;
+            codes.name = QStringLiteral("Hosting recovery codes");
+            codes.type = QStringLiteral("Recovery codes");
+            codes.username = QStringLiteral("someone@example.test");
+            require(fresh.saveRecord(codes, error), "personal recovery codes need no tag");
+            // Link, unlink, link again; each survives a reload.
+            codes.linkedId = account;
+            require(fresh.saveRecord(codes, error), "link codes to a login");
+            fresh.close();
+            require(fresh.open(schemaPassword, false, error) && find(codes.id).linkedId == account
+                        && find(codes.id).username == codes.username,
+                    "link loads back");
+            codes.linkedId = QUuid();
+            require(fresh.saveRecord(codes, error) && find(codes.id).linkedId.isNull(), "unlink codes");
+            codes.linkedId = account;
+            require(fresh.saveRecord(codes, error), "relink codes");
+            // Deleting the login keeps its codes and unlinks them in the same commit; its seed goes with it.
+            QVector<QUuid> removed{account};
+            for (const auto& record : fresh.records()) {
+                if (record.linkedId == account && record.type == QStringLiteral("OTP seed")) {
+                    removed.append(record.id);
+                }
+            }
+            require(fresh.removeRecords(removed, error), "delete a login with linked codes");
+            fresh.close();
+            require(fresh.open(schemaPassword, false, error) && find(codes.id).id == codes.id
+                        && find(codes.id).linkedId.isNull() && find(account).id.isNull(),
+                    "codes are kept and unlinked");
         }
     }
     return 0;

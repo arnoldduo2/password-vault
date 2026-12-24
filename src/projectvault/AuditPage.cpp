@@ -4,6 +4,7 @@
 
 #include "AuditPage.h"
 #include "ElidedLabel.h"
+#include "PaymentData.h"
 
 #include <QButtonGroup>
 #include <QFrame>
@@ -66,6 +67,8 @@ bool inTab(FindingKind kind, AuditPage::Tab tab)
         return kind == FindingKind::Reused;
     case AuditPage::Tab::NoTwoFactor:
         return kind == FindingKind::NoTwoFactor;
+    case AuditPage::Tab::Cards:
+        return kind == FindingKind::CardExpired || kind == FindingKind::CardExpiresSoon;
     }
     return false;
 }
@@ -75,14 +78,18 @@ int rank(FindingKind kind)
     switch (kind) {
     case FindingKind::RotationOverdue:
         return 0;
-    case FindingKind::Reused:
+    case FindingKind::CardExpired:
         return 1;
-    case FindingKind::NoTwoFactor:
+    case FindingKind::Reused:
         return 2;
-    case FindingKind::RotationSoon:
+    case FindingKind::NoTwoFactor:
         return 3;
+    case FindingKind::RotationSoon:
+        return 4;
+    case FindingKind::CardExpiresSoon:
+        return 5;
     }
-    return 4;
+    return 6;
 }
 
 QString kindName(FindingKind kind)
@@ -96,6 +103,10 @@ QString kindName(FindingKind kind)
         return QStringLiteral("reused");
     case FindingKind::NoTwoFactor:
         return QStringLiteral("noTwoFactor");
+    case FindingKind::CardExpired:
+        return QStringLiteral("cardExpired");
+    case FindingKind::CardExpiresSoon:
+        return QStringLiteral("cardSoon");
     }
     return {};
 }
@@ -126,7 +137,7 @@ AuditPage::AuditPage(QWidget* parent)
     auto* titles = new QVBoxLayout();
     titles->setSpacing(4);
     titles->addWidget(plainLabel(tr("Security audit"), QStringLiteral("heading")));
-    titles->addWidget(plainLabel(tr("Rotation and 2FA come from catalog details. Run audit compares Standard account "
+    titles->addWidget(plainLabel(tr("Rotation, card expiry and 2FA come from catalog details. Run audit compares Standard account "
                                      "passwords in memory and shows only names."),
                                  QStringLiteral("muted")));
     header->addLayout(titles, 1);
@@ -212,11 +223,13 @@ void AuditPage::rebuild()
     int reused = 0;
     int rotation = 0;
     int noTwoFactor = 0;
+    int cards = 0;
     for (const Finding& finding : m_findings) {
         flagged.insert(finding.record);
         reused += finding.kind == FindingKind::Reused ? 1 : 0;
         rotation += inTab(finding.kind, Tab::Rotation) ? 1 : 0;
         noTwoFactor += finding.kind == FindingKind::NoTwoFactor ? 1 : 0;
+        cards += inTab(finding.kind, Tab::Cards) ? 1 : 0;
     }
 
     // Metric cards.
@@ -266,6 +279,7 @@ void AuditPage::rebuild()
     addTab(Tab::Rotation, tr("Rotation"), rotation);
     addTab(Tab::Reused, tr("Reused passwords"), m_checked ? reused : -1);
     addTab(Tab::NoTwoFactor, tr("No 2FA"), noTwoFactor);
+    addTab(Tab::Cards, tr("Cards"), cards);
     tabRow->addStretch(1);
     layout->addLayout(tabRow);
 
@@ -286,7 +300,8 @@ void AuditPage::rebuild()
             return rank(a->kind) < rank(b->kind);
         }
         if (a->days != b->days) {
-            return a->kind == FindingKind::RotationOverdue ? a->days > b->days : a->days < b->days;
+            const bool past = a->kind == FindingKind::RotationOverdue || a->kind == FindingKind::CardExpired;
+            return past ? a->days > b->days : a->days < b->days;
         }
         return byId.value(a->record)->name.compare(byId.value(b->record)->name, Qt::CaseInsensitive) < 0;
     });
@@ -328,6 +343,14 @@ void AuditPage::rebuild()
             detail = tr("No 2FA");
             action = tr("Add 2FA");
             break;
+        case FindingKind::CardExpired:
+            detail = tr("Card expired: last valid month %1").arg(displayExpiry(record.expires));
+            action = tr("Open card");
+            break;
+        case FindingKind::CardExpiresSoon:
+            detail = tr("Card expires soon: last valid month %1").arg(displayExpiry(record.expires));
+            action = tr("Open card");
+            break;
         }
 
         auto* row = new QFrame();
@@ -351,9 +374,11 @@ void AuditPage::rebuild()
         connect(open, &QPushButton::clicked, this, [this, id] { emit openRecord(id); });
         auto* what = new ElidedLabel(QStringLiteral("auditRowDetail"));
         what->setFullText(detail);
-        what->setProperty("severity", finding->kind == FindingKind::RotationOverdue ? QStringLiteral("high")
-                                      : finding->kind == FindingKind::RotationSoon  ? QStringLiteral("low")
-                                                                                    : QStringLiteral("medium"));
+        const bool high = finding->kind == FindingKind::RotationOverdue || finding->kind == FindingKind::CardExpired;
+        const bool low = finding->kind == FindingKind::RotationSoon || finding->kind == FindingKind::CardExpiresSoon;
+        what->setProperty("severity", high  ? QStringLiteral("high")
+                                      : low ? QStringLiteral("low")
+                                            : QStringLiteral("medium"));
         auto* button = new QPushButton(action);
         button->setObjectName(QStringLiteral("auditAction"));
         button->setAccessibleDescription(record.name);
@@ -364,6 +389,8 @@ void AuditPage::rebuild()
                 emit generateUnique(id);
             } else if (kind == FindingKind::NoTwoFactor) {
                 emit addTwoFactor(id);
+            } else if (kind == FindingKind::CardExpired || kind == FindingKind::CardExpiresSoon) {
+                emit openRecord(id);
             } else {
                 emit rotate(id);
             }

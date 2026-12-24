@@ -32,7 +32,8 @@ public:
         All,
         Rotation,
         Reused,
-        NoTwoFactor
+        NoTwoFactor,
+        Cards
     };
 
     explicit AuditPage(QWidget* parent = nullptr);

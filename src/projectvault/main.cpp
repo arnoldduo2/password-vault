@@ -4,7 +4,17 @@
 
 #include "ProjectVaultWidget.h"
 #include "BackupService.h"
+#include "BridgeServer.h"
+#include "BrowserBroker.h"
+#include "BrowserLink.h"
+#include "BrowserPrompt.h"
+#include "BrowserRegistration.h"
+#include "HelloProtection.h"
+#include "RunningInstance.h"
+#include "UpdateInstaller.h"
+#include "UpdateService.h"
 #include "VaultFonts.h"
+#include "VaultSession.h"
 #include "core/Bootstrap.h"
 #include "crypto/Crypto.h"
 
@@ -17,8 +27,18 @@
 #include <QLockFile>
 #include <QStandardPaths>
 
+#include <cstdio>
+#include <cstring>
+#include <memory>
+
 int main(int argc, char* argv[])
 {
+    // For Package-Vaultwerk.ps1: what this executable itself carries. Opens no window and no vault.
+    if (argc == 2 && std::strcmp(argv[1], "--build-info") == 0) {
+        const auto key = ProjectVault::defaultUpdateOptions(QStringLiteral(VAULTWERK_VERSION)).publicKey.toHex();
+        std::printf("version %s\npublickey %s\n", VAULTWERK_VERSION, key.constData());
+        return 0;
+    }
     // Harden the process before any window or plugin exists: restrict the process DACL so other
     // non-elevated processes cannot read vault memory, disable crash dumps, and stop DLL loading
     // from the current directory. Bootstrap::bootstrap() is not used because it installs
@@ -29,7 +49,7 @@ int main(int argc, char* argv[])
     Bootstrap::setupSearchPaths();
     QApplication app(argc, argv);
     QApplication::setApplicationName(QStringLiteral("Vaultwerk"));
-    QApplication::setApplicationVersion(QStringLiteral("1.0.0"));
+    QApplication::setApplicationVersion(QStringLiteral(VAULTWERK_VERSION));
     QApplication::setStyle(QStringLiteral("Fusion"));
     // Bundled fonts register before any stylesheet applies; without them the UI stays on Segoe UI.
     const bool hasGeist = ProjectVault::loadBundledFonts().contains(QStringLiteral("Geist"));
@@ -57,15 +77,61 @@ int main(int argc, char* argv[])
     QLockFile instance(root.filePath(QStringLiteral("vaultwerk.instance")));
     instance.setStaleLockTime(0);
     if (!instance.tryLock(0)) {
+        // It can run with its window hidden, so a second start is how to find it.
+        if (ProjectVault::RunningInstance::show(directory)) {
+            return 0;
+        }
         QMessageBox::warning(nullptr, QObject::tr("Vaultwerk"), QObject::tr("The vault is already open or its directory is unavailable."));
         return 1;
     }
+    // Before the slower steps below, so that a second start meanwhile is answered.
+    ProjectVault::RunningInstance running(directory);
+    running.listen();
     QString error;
     const auto catalogPath = ProjectVault::BackupService::activeCatalog(root, error);
     if (catalogPath.isEmpty()) {
         QMessageBox::warning(nullptr, QObject::tr("Vaultwerk"), error);
     }
-    ProjectVault::ProjectVaultWidget window(catalogPath, directory);
-    window.show();
-    return app.exec();
+    std::unique_ptr<ProjectVault::StagedInstaller> installer;
+    int result = 0;
+    {
+        ProjectVault::ProjectVaultWidget window(catalogPath, directory);
+        QObject::connect(&running, &ProjectVault::RunningInstance::showRequested, &window,
+                         &ProjectVault::ProjectVaultWidget::bringForward);
+        // Only for the vault in the usual place. Otherwise someone else at this PC could start Vaultwerk with a vault of
+        // their own, connect the browser to it, and get what is saved from then on.
+        const bool usual = !parser.isSet(dataDirectory);
+        if (usual) {
+            window.allowBrowserConnection();
+        }
+        window.show();
+        window.startUpdates();
+
+        std::unique_ptr<ProjectVault::HelloProvider> hello;
+        std::unique_ptr<ProjectVault::BrowserPromptWindow> prompt;
+        std::unique_ptr<ProjectVault::BrowserBroker> broker;
+        std::unique_ptr<ProjectVault::BrowserLink> link;
+        if (usual) {
+            hello = ProjectVault::createWindowsHelloProvider();
+            prompt = std::make_unique<ProjectVault::BrowserPromptWindow>();
+            broker = std::make_unique<ProjectVault::BrowserBroker>(window.session(), *hello, *prompt);
+            broker->showWindow = [&window] { window.bringForward(); };
+            link = std::make_unique<ProjectVault::BrowserLink>(
+                window.session(), *broker,
+                [](quint32 pid) { return ProjectVault::isNeighbour(pid, QStringLiteral("vaultwerk-bridge.exe")); },
+                ProjectVault::bridgePipeName(), [] { return !ProjectVault::registeredBrowsers().isEmpty(); });
+            QObject::connect(link.get(), &ProjectVault::BrowserLink::takenChanged, &window,
+                             &ProjectVault::ProjectVaultWidget::setBrowserTaken);
+            link->refresh();
+        }
+        result = app.exec();
+        installer = window.takePendingInstaller();
+    }
+    // The vault is closed and its lock released before the setup touches the program files.
+    instance.unlock();
+    if (installer && !installer->launch(error)) {
+        QMessageBox::warning(nullptr, QObject::tr("Vaultwerk"), error);
+        return 1;
+    }
+    return result;
 }

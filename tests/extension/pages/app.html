@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8"><title>One page application</title></head>
+  <body>
+    <div id="view"></div>
+    <script>
+      // ?then=<name>, with no page load at all:
+      //   gone: signed in, fail: the form stays, second: only the second try works, swap: a second step in the same page,
+      //   slow: signed in after 5 seconds, slowlock: the same with the fields disabled meanwhile,
+      //   slowload: the same, and then it does load a page,
+      //   slowfail: refused after 5 seconds, with the fields disabled meanwhile,
+      //   blink: refused, with the form taken away for a second,
+      //   login: a sign-up that ends on the login form.
+      const then = new URLSearchParams(location.search).get("then");
+      let tried = false;
+      const view = document.getElementById("view");
+      const done = () => (view.textContent = "Signed in.");
+      function refuse() {
+        for (const field of view.querySelectorAll("input")) {
+          field.disabled = false;
+        }
+        view.append("Wrong password.");
+        view.insertAdjacentHTML("beforeend", ` <a id="help" href="/welcome.html">Need help?</a>
+          <a id="forgot" href="#">Forgot password?</a> <span id="close" style="cursor: pointer">Close</span>`);
+        document.getElementById("forgot").onclick = (event) => {
+          event.preventDefault();
+          view.innerHTML = `<form><input id="mail" type="email"><button>Send me a link</button></form>`;
+        };
+        // A dialog that fades out.
+        const close = () => setTimeout(() => (view.textContent = "Closed."), 300);
+        document.getElementById("close").onclick = close;
+        onkeydown = ({ key }) => key === "Escape" && close();
+      }
+      function askPassword(withUser) {
+        view.innerHTML = `
+          ${withUser ? `<div><input id="user" name="username"></div>` : ""}
+          <div><input id="pass" type="password"></div>
+          <div><button id="show" type="button">Show</button><button id="go" type="button">Continue</button></div>`;
+        document.getElementById("show").onclick = () => (document.getElementById("pass").type = "text");
+        document.getElementById("go").onclick = () => {
+          if (then === "fail" || (then === "second" && !tried)) {
+            tried = true;
+            refuse();
+          } else if (then === "slow") {
+            setTimeout(done, 5000);
+          } else if (then === "slowlock") {
+            for (const field of view.querySelectorAll("input")) {
+              field.disabled = true;
+            }
+            setTimeout(done, 5000);
+          } else if (then === "slowload") {
+            setTimeout(() => (location.href = "/welcome.html"), 5000);
+          } else if (then === "slowfail") {
+            for (const field of view.querySelectorAll("input")) {
+              field.disabled = true;
+            }
+            setTimeout(refuse, 5000);
+          } else if (then === "blink") {
+            view.textContent = "Please wait.";
+            setTimeout(() => {
+              askPassword(true);
+              refuse();
+            }, 1000);
+          } else {
+            setTimeout(done, 300);
+          }
+        };
+      }
+      function askSignup() {
+        view.innerHTML = `
+          <form id="register"><input id="user" type="email"><input id="pass" type="password">
+          <input id="again" type="password"><button>Create account</button></form>`;
+        view.firstElementChild.onsubmit = (event) => {
+          event.preventDefault();
+          setTimeout(() => askPassword(true), 300);
+        };
+      }
+      if (then === "swap") {
+        view.innerHTML = `<form><input id="user" name="username" autocomplete="username"><button>Next</button></form>`;
+        view.firstChild.onsubmit = (event) => {
+          event.preventDefault();
+          askPassword(false);
+        };
+      } else if (then === "login") {
+        askSignup();
+      } else {
+        askPassword(true);
+      }
+    </script>
+  </body>
+</html>

@@ -384,6 +384,13 @@ QIcon renderNavIcon(NavIcon kind, const QColor& color, int size)
         p.drawLine(QPointF(s * 0.54, s * 0.62), QPointF(s * 0.68, s * 0.62));
         break;
     }
+    case NavIcon::Payment: {
+        // Bank card: stripe across the top, a short line for the number.
+        p.drawRoundedRect(QRectF(m, m + w * 0.12, w, w * 0.76), 2.5, 2.5);
+        p.drawLine(QPointF(m, s * 0.42), QPointF(s - m, s * 0.42));
+        p.drawLine(QPointF(s * 0.30, s * 0.62), QPointF(s * 0.46, s * 0.62));
+        break;
+    }
     }
 
     p.end();

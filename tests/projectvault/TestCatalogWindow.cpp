@@ -2,18 +2,39 @@
  * SPDX-License-Identifier: GPL-3.0-only
  */
 
+#include "FakeHello.h"
 #include "core/PassphraseGenerator.h"
 #include "projectvault/AuditEngine.h"
+#include "projectvault/Authenticator.h"
 #include "projectvault/AuditPage.h"
+#include "projectvault/BackupService.h"
+#include "projectvault/BrowserAccess.h"
+#include "projectvault/BrowserBroker.h"
+#include "projectvault/BrowserPrompt.h"
+#include "projectvault/BrowserRegistration.h"
 #include "projectvault/GeneratorPage.h"
+#include "projectvault/ImportDialog.h"
 #include "projectvault/InspectorPane.h"
 #include "projectvault/Navigation.h"
 #include "projectvault/OverviewPage.h"
 #include "projectvault/PayloadStore.h"
 #include "projectvault/ProjectVaultWidget.h"
 #include "projectvault/RecordDialog.h"
+#include "projectvault/RunningInstance.h"
+#include "projectvault/UpdateService.h"
+#include "projectvault/UpdateSigning.h"
 #include "projectvault/VaultFonts.h"
+#include "projectvault/VaultSession.h"
+#include "core/CustomData.h"
+#include "core/Database.h"
+#include "core/Entry.h"
+#include "core/EntryAttachments.h"
+#include "core/Group.h"
+#include "core/Metadata.h"
+#include "core/Totp.h"
 #include "crypto/Crypto.h"
+#include "format/KeePass2Reader.h"
+#include "format/KeePass2Writer.h"
 #include "keys/CompositeKey.h"
 #include "keys/PasswordKey.h"
 
@@ -26,6 +47,7 @@
 #include <QDateEdit>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
 #include <QFontDatabase>
@@ -36,13 +58,25 @@
 #include <QLocale>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMenuBar>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QRegularExpression>
 #include <QSettings>
 #include <QFile>
+#include <QEventLoop>
+#include <QFileDialog>
+#include <QMenu>
+#include <QStandardPaths>
+#include <QUrl>
+#include <QUuid>
+#include <QSystemTrayIcon>
 #include <QTemporaryDir>
+#include <QTest>
+#include <QThread>
 #include <QTimer>
 
 #include <QSet>
@@ -59,6 +93,77 @@ namespace ProjectVault
 class ProjectVaultWidgetTestAccess
 {
 public:
+    static void setUpdates(ProjectVaultWidget& widget, std::unique_ptr<UpdateService> updates)
+    {
+        widget.setUpdateService(std::move(updates));
+    }
+    // Every test that reaches a Windows Hello action uses a fake; the widget then never talks to Windows.
+    static FakeHello* useFakeHello(ProjectVaultWidget& widget)
+    {
+        auto fake = std::make_unique<FakeHello>();
+        auto* raw = fake.get();
+        widget.m_hello = std::move(fake);
+        return raw;
+    }
+    // Enrolls as of a minute ago, so that the current code is still unused.
+    static void enrollAuthenticator(ProjectVaultWidget& widget, const QString& seed, const QString& recovery,
+                                    const QString& code, qint64 then)
+    {
+        QString error;
+        if (!Authenticator::enroll(*widget.m_store, seed, recovery, {}, code, then, error)) {
+            qFatal("Test enrollment failed: %s", qPrintable(error));
+        }
+    }
+    static void restoreFrom(ProjectVaultWidget& widget, const QString& source)
+    {
+        widget.restoreBackupFrom(source);
+    }
+    // Turns the browser connection on as the Settings page will: by giving the vault a PIN.
+    static void turnBrowserOn(ProjectVaultWidget& widget)
+    {
+        QString error;
+        const auto access = withPin(widget.m_store->browserAccess(), QStringLiteral("402718"));
+        if (!access || !widget.m_store->saveBrowserAccess(*access, error)) {
+            qFatal("Test PIN failed: %s", qPrintable(error));
+        }
+        // Where no browser is ever registered, and never the real place.
+        useProgram(widget, QStringLiteral("Software\\VaultwerkTest-none"), widget.m_programFolder.path());
+        widget.m_session->setEnabled(true);
+    }
+    // Registers browsers under a private registry path, for a program in `folder`.
+    static void useProgram(ProjectVaultWidget& widget, const QString& registryRoot, const QString& folder)
+    {
+        widget.m_registryRoot = registryRoot;
+        widget.m_programFolder.setPath(folder);
+        widget.m_browserAllowed = true;
+    }
+    // Not allowed is what a copy with another data directory gets.
+    static void allowBrowsers(ProjectVaultWidget& widget, bool allowed)
+    {
+        widget.m_browserAllowed = allowed;
+    }
+    static void setFolderOpener(ProjectVaultWidget& widget, std::function<void(const QUrl&)> opener)
+    {
+        widget.m_openFolder = std::move(opener);
+    }
+    // Acts as if Windows had a notification area; `exits` counts how often the application would end.
+    static void useTray(ProjectVaultWidget& widget, int* exits)
+    {
+        widget.m_trayAvailable = [] { return true; };
+        widget.m_exit = [exits] { ++*exits; };
+    }
+    static QSystemTrayIcon* tray(const ProjectVaultWidget& widget)
+    {
+        return widget.m_tray.get();
+    }
+    static CatalogStore& store(ProjectVaultWidget& widget)
+    {
+        return *widget.m_store;
+    }
+    static bool isProtected(const ProjectVaultWidget& widget)
+    {
+        return widget.m_store->isProtected();
+    }
     static void setPublisher(ProjectVaultWidget& widget, std::function<bool(const QString&)> publisher)
     {
         widget.m_publishOverride = std::move(publisher);
@@ -356,31 +461,12 @@ void answerStore(const QStringList& passwords)
         });
 }
 
-// Opens Settings > Backup & Restore > Automatic backups, then hands the resulting window to action.
+// Opens Settings > Automatic backups from the sidebar, then hands the resulting window to action.
 void openAutomaticBackups(QWidget& window, const std::function<void(QWidget*)>& action)
 {
-    whenShown(
-        [] { return QApplication::activePopupWidget(); },
-        [](QWidget* menu) {
-            for (auto* entry : menu->actions()) {
-                if (entry->text() == QStringLiteral("Backup && Restore")) {
-                    menu->hide();
-                    entry->trigger();
-                    return;
-                }
-            }
-            qFatal("Settings menu has no Backup & Restore entry");
-        });
-    whenShown(modal(QStringLiteral("Backup & Restore")),
-              [](QWidget* dialog) { button(*dialog, QStringLiteral("Automatic backups"))->click(); });
+    button(window, QStringLiteral("Settings"))->click();
     whenShown(modal(QStringLiteral("Automatic backups")), action);
-    for (auto* candidate : window.findChildren<QPushButton*>()) {
-        if (candidate->isVisible() && candidate->accessibleName() == QStringLiteral("Settings")) {
-            candidate->click();
-            return;
-        }
-    }
-    qFatal("Settings button missing");
+    button(window, QStringLiteral("Automatic backups"))->click();
 }
 
 // A visible label with exactly this text, or nullptr.
@@ -1157,6 +1243,7 @@ void testRecordDialog()
             field<QLineEdit>(dialog, "recordName")->setText(QStringLiteral("Synthetic account"));
             field<QLineEdit>(dialog, "recordUsername")->setText(QStringLiteral("someone@example.test"));
             value->setPlainText(QStringLiteral("dummy account password"));
+            field<QComboBox>(dialog, "recordSeedChoice")->setCurrentIndex(1);
             field<QLineEdit>(dialog, "recordOtpSeed")->setText(seed);
             saveDialog(dialog);
         });
@@ -1306,6 +1393,54 @@ void testRecordDialog()
         large.close();
         if (ProjectVault::readImportFile(large.fileName(), false, false).kind != Kind::Refused) {
             qFatal("A file over 16 MiB was not refused");
+        }
+        // Characters the editor would change or lose keep the file byte-exact.
+        for (const auto* bytes : {"\xEF\xBB\xBF{}", "a\xC2\xA0""b", "a\xE2\x80\xA8""b", "a\xE2\x80\xA9""b"}) {
+            if (ProjectVault::readImportFile(write(QStringLiteral("exact.txt"), bytes), false, false).kind != Kind::File) {
+                qFatal("A file the editor would change was imported as text");
+            }
+        }
+    }
+
+    // Editing keeps a developer secret's username and link; only a type change drops them.
+    {
+        const auto edit = [&projects, &apps](const ProjectVault::CatalogRecord& existing, const QString& newType) {
+            QTimer::singleShot(0, [&newType] {
+                auto* dialog = recordDialog();
+                if (!newType.isEmpty()) {
+                    field<QComboBox>(dialog, "recordType")->setCurrentText(newType);
+                }
+                saveDialog(dialog);
+            });
+            const auto draft = ProjectVault::editRecord(nullptr, &existing, NavSelection{}, projects, apps);
+            if (!draft) {
+                qFatal("The edit was not saved");
+            }
+            return draft->record;
+        };
+        ProjectVault::CatalogRecord secret;
+        secret.id = QUuid::createUuid();
+        secret.name = QStringLiteral("Synthetic service key");
+        secret.type = QStringLiteral("API key");
+        secret.username = QStringLiteral("service@example.test");
+        secret.linkedId = QUuid::createUuid();
+        secret.projects = projects;
+        auto saved = edit(secret, {});
+        if (saved.username != secret.username || saved.linkedId != secret.linkedId) {
+            qFatal("Editing a developer secret cleared its username or link");
+        }
+        saved = edit(secret, QStringLiteral("OAuth token"));
+        if (saved.username != secret.username || !saved.linkedId.isNull()) {
+            qFatal("A type change kept the link or cleared the username");
+        }
+        secret.type = QStringLiteral("Recovery codes");
+        saved = edit(secret, {});
+        if (saved.username != secret.username || saved.linkedId != secret.linkedId) {
+            qFatal("Editing recovery codes cleared their username or link");
+        }
+        saved = edit(secret, QStringLiteral("API key"));
+        if (!saved.username.isEmpty() || !saved.linkedId.isNull()) {
+            qFatal("Former recovery codes kept their username or link");
         }
     }
 
@@ -1982,6 +2117,35 @@ void testUnlockPage()
         }
     };
     cardFits("on first show");
+    // Automatic and cloud backups stay reachable from the unlock page.
+    whenShown(modal(QStringLiteral("Backup & Restore")), [](QWidget* dialog) {
+        button(*dialog, QStringLiteral("Automatic backups"));
+        button(*dialog, QStringLiteral("Cloud backups"));
+        qobject_cast<QDialog*>(dialog)->reject();
+    });
+    button(window, QStringLiteral("Backup options"))->click();
+    // No menu bar; Ctrl+Shift+T switches the theme.
+    if (!window.findChildren<QMenuBar*>().isEmpty()) {
+        qFatal("The window still has a menu bar");
+    }
+    {
+        QSettings ui(QStringLiteral("Vaultwerk"), QStringLiteral("UI"));
+        const bool hadTheme = ui.contains(QStringLiteral("darkMode"));
+        const auto storedTheme = ui.value(QStringLiteral("darkMode"));
+        auto* themeShortcut = window.findChild<QShortcut*>(QStringLiteral("themeShortcut"));
+        const auto before = qApp->styleSheet();
+        if (!themeShortcut || themeShortcut->key() != QKeySequence(QStringLiteral("Ctrl+Shift+T"))
+            || !QMetaObject::invokeMethod(themeShortcut, "activated", Qt::DirectConnection)
+            || qApp->styleSheet() == before) {
+            qFatal("Ctrl+Shift+T did not switch the theme");
+        }
+        QMetaObject::invokeMethod(themeShortcut, "activated", Qt::DirectConnection);
+        if (hadTheme) {
+            ui.setValue(QStringLiteral("darkMode"), storedTheme);
+        } else {
+            ui.remove(QStringLiteral("darkMode"));
+        }
+    }
     button(window, QStringLiteral("Create encrypted vault"));
     button(window, QStringLiteral("Restore from backup"));
     auto* sampleButton = button(window, QStringLiteral("Open sample vault"));
@@ -1989,7 +2153,7 @@ void testUnlockPage()
         qFatal("Create title missing");
     }
 
-    // Tab order on the unlock page: key, confirm, create, restore, sample, theme toggle.
+    // Tab order on the unlock page: key, confirm, create, restore, backup options, sample, theme toggle.
     auto* key = passwordField(window, QStringLiteral("Master key"));
     auto* confirm = passwordField(window, QStringLiteral("Confirm master key"));
     {
@@ -1998,6 +2162,7 @@ void testUnlockPage()
                                        confirm,
                                        button(window, QStringLiteral("Create encrypted vault")),
                                        button(window, QStringLiteral("Restore from backup")),
+                                       button(window, QStringLiteral("Backup options")),
                                        sampleButton,
                                        findButton(window, QStringLiteral("Switch to dark mode"))
                                            ? findButton(window, QStringLiteral("Switch to dark mode"))
@@ -2139,8 +2304,1190 @@ void testUnlockPage()
     cardFits("at 980x640");
 }
 
+// The empty Overview and a long record name are never cut: every label gets the height its text needs.
+void testEmptyStateGeometry()
+{
+    QTemporaryDir directory;
+    if (!directory.isValid()) {
+        qFatal("Test directory creation failed");
+    }
+    ProjectVault::ProjectVaultWidget window(directory.filePath(QStringLiteral("catalog.kdbx")));
+    window.resize(980, 640);
+    window.show();
+    QApplication::processEvents();
+    const auto password = QStringLiteral("dummy-geometry-password");
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    passwordField(window, QStringLiteral("Confirm master key"))->setText(password);
+    button(window, QStringLiteral("Create encrypted vault"))->click();
+    QApplication::processEvents();
+
+    auto* empty = window.findChild<QFrame*>(QStringLiteral("overviewEmpty"));
+    if (!empty || !empty->isVisible()) {
+        qFatal("Empty Overview prompt missing");
+    }
+    for (auto* text : empty->findChildren<QLabel*>()) {
+        const int needed = text->heightForWidth(text->width());
+        const int oneLine = text->fontMetrics().horizontalAdvance(text->text());
+        const int room = empty->contentsRect().width() - 64;
+        if (text->height() < needed || text->width() < std::min(oneLine, room)) {
+            qFatal("Empty state text is cut: \"%s\" %dx%d (needs height %d, width %d of %d)",
+                   qPrintable(text->text()), text->width(), text->height(), needed, oneLine, room);
+        }
+    }
+
+    // A 100-character name wraps in the inspector without losing lines.
+    QTimer::singleShot(0, [] {
+        fillMetadata(QStringLiteral("Very long record name ").repeated(5).left(100), QStringLiteral("API key"),
+                     QStringLiteral("Production"), -1);
+    });
+    button(window, QStringLiteral("New secret"))->click();
+    QApplication::processEvents();
+    auto* title = window.findChild<QLabel*>(QStringLiteral("recordTitle"));
+    if (!title || !title->isVisible() || title->height() < title->heightForWidth(title->width())
+        || title->mapTo(&window, QPoint(title->width(), 0)).x() > window.width()) {
+        qFatal("A long record name is cut: %dx%d needs height %d", title ? title->width() : -1,
+               title ? title->height() : -1, title ? title->heightForWidth(title->width()) : -1);
+    }
+}
+
+// 2FA seeds and recovery codes: created or chosen in the login form in one save, linked from either side, swapped
+// and unlinked without losing anything, and never left behind half-saved.
+void testLinkedItems()
+{
+    using Access = ProjectVault::ProjectVaultWidgetTestAccess;
+    using ProjectVault::CatalogRecord;
+    QTemporaryDir directory;
+    if (!directory.isValid()) {
+        qFatal("Test directory creation failed");
+    }
+    ProjectVault::ProjectVaultWidget window(directory.filePath(QStringLiteral("catalog.kdbx")));
+    window.resize(1280, 800);
+    window.show();
+    QApplication::processEvents();
+    const auto password = QStringLiteral("dummy-linking-password");
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    passwordField(window, QStringLiteral("Confirm master key"))->setText(password);
+    button(window, QStringLiteral("Create encrypted vault"))->click();
+    QApplication::processEvents();
+
+    const auto byName = [&window](const QString& name) {
+        for (const auto& record : Access::records(window)) {
+            if (record.name == name) {
+                return record;
+            }
+        }
+        qFatal("Record missing: %s", qPrintable(name));
+        return CatalogRecord{};
+    };
+    const auto show = [&window](const QString& name) {
+        navEntry(window, QStringLiteral("All items"))->click();
+        auto* list = credentials(window);
+        for (int row = 0; row < list->count(); ++row) {
+            if (rowName(list, row) == name) {
+                list->setCurrentRow(row);
+                QApplication::processEvents();
+                return;
+            }
+        }
+        qFatal("List row missing: %s", qPrintable(name));
+    };
+    const auto choose = [](QWidget* dialog, const char* name, const QString& text) {
+        auto* box = field<QComboBox>(dialog, name);
+        const auto index = box->findText(text);
+        if (index < 0) {
+            QStringList items;
+            for (int i = 0; i < box->count(); ++i) {
+                items.append(box->itemText(i));
+            }
+            qFatal("%s does not offer %s: %s", name, qPrintable(text), qPrintable(items.join(QLatin1Char('|'))));
+        }
+        box->setCurrentIndex(index);
+    };
+    // Runs an action that must not ask for any password.
+    const auto withoutPrompt = [](const std::function<void()>& action) {
+        bool prompted = false;
+        QTimer guard;
+        guard.setInterval(5);
+        QObject::connect(&guard, &QTimer::timeout, [&prompted] {
+            if (auto* widget = QApplication::activeModalWidget(); isStorePrompt(widget)) {
+                prompted = true;
+                qobject_cast<QDialog*>(widget)->reject();
+            }
+        });
+        guard.start();
+        action();
+        if (prompted) {
+            qFatal("Linking asked for a password");
+        }
+    };
+    const auto pick = [](const QString& title, const QString& item) {
+        whenShown(modal(title), [item](QWidget* shown) {
+            auto* dialog = qobject_cast<QInputDialog*>(shown);
+            if (!dialog || !dialog->comboBoxItems().contains(item)) {
+                qFatal("The picker does not offer %s", qPrintable(item));
+            }
+            dialog->setTextValue(item);
+            dialog->accept();
+        });
+    };
+    const auto addItem = [&](const QString& name, const QString& type, const QString& value) {
+        answerStore({password});
+        QTimer::singleShot(0, [&] { fillMetadata(name, type, {}, 0, {}, {}, value); });
+        button(window, QStringLiteral("New secret"))->click();
+        if (!byName(name).hasPayload || !byName(name).projects.isEmpty()) {
+            qFatal("%s was not saved with its value and without a tag", qPrintable(name));
+        }
+    };
+
+    // One save creates the login, its 2FA seed and its codes, with one password prompt (answerStore answers one).
+    answerStore({password});
+    QTimer::singleShot(0, [&choose] {
+        auto* dialog = recordDialog();
+        button(*dialog, QStringLiteral("Account"))->click();
+        auto* codes = field<QPlainTextEdit>(dialog, "recordCodes");
+        if (codes->isVisible() || field<QLineEdit>(dialog, "recordOtpSeed")->isVisible()
+            || !field<QComboBox>(dialog, "recordSeedChoice")->isVisible()
+            || field<QComboBox>(dialog, "recordCodesChoice")->currentText() != QStringLiteral("None")
+            || field<QComboBox>(dialog, "recordLogin")->isVisible()) {
+            qFatal("The login form does not start with 2FA and recovery codes set to None");
+        }
+        // Nothing to choose from yet: the form says so.
+        if (!anyLabelContains(*dialog, QStringLiteral("No saved recovery codes"))) {
+            qFatal("The login form does not explain the empty choice");
+        }
+        field<QLineEdit>(dialog, "recordName")->setText(QStringLiteral("Mail"));
+        field<QLineEdit>(dialog, "recordUsername")->setText(QStringLiteral("one@example.test"));
+        field<QPlainTextEdit>(dialog, "recordValue")->setPlainText(QStringLiteral("dummy mail password"));
+        choose(dialog, "recordSeedChoice", QStringLiteral("Enter a new setup key"));
+        choose(dialog, "recordCodesChoice", QStringLiteral("Create new"));
+        // The form scrolls to the box once it has laid it out.
+        for (int i = 0; i < 100 && codes->visibleRegion().boundingRect().height() < codes->height(); ++i) {
+            QThread::msleep(5);
+            QApplication::processEvents();
+        }
+        if (codes->visibleRegion().boundingRect().height() < codes->height()) {
+            qFatal("The box for new recovery codes is out of view: %d of %d px shown",
+                   codes->visibleRegion().boundingRect().height(), codes->height());
+        }
+        saveDialog(dialog);
+        if (!formError(dialog).contains(QStringLiteral("setup key"))) {
+            qFatal("An empty setup key was accepted");
+        }
+        field<QLineEdit>(dialog, "recordOtpSeed")->setText(QStringLiteral("JBSWY3DPEHPK3PXP"));
+        saveDialog(dialog);
+        if (!codes->isVisible() || !formError(dialog).contains(QStringLiteral("recovery codes"))) {
+            qFatal("Empty recovery codes were accepted");
+        }
+        codes->setPlainText(QStringLiteral("dummy-1111\ndummy-2222"));
+        saveDialog(dialog);
+    });
+    button(window, QStringLiteral("New secret"))->click();
+    const auto mail = byName(QStringLiteral("Mail"));
+    const auto mailSeed = byName(QStringLiteral("Mail 2FA seed"));
+    const auto mailCodes = byName(QStringLiteral("Mail recovery codes"));
+    if (Access::records(window).size() != 3 || !mail.isAccount || !mail.hasPayload || mailSeed.linkedId != mail.id
+        || mailCodes.linkedId != mail.id || mailCodes.username != mail.username
+        || mailCodes.service != QStringLiteral("Mail") || !mailCodes.payloadShared
+        || Access::sharedValue(window, mailSeed, password) != QStringLiteral("JBSWY3DPEHPK3PXP")
+        || Access::sharedValue(window, mailCodes, password) != QStringLiteral("dummy-1111\ndummy-2222")) {
+        qFatal("One save did not create the login with its seed and codes");
+    }
+    if (!labelWithText(window, QStringLiteral("Account, 2FA seed and recovery codes saved."))
+        || !labelWithText(window, QStringLiteral("Mail 2FA seed")) || !labelWithText(window, QStringLiteral("Mail recovery codes"))
+        || !findButton(window, QStringLiteral("Unlink Mail 2FA seed"))
+        || findButton(window, QStringLiteral("Create new 2FA seed"))) {
+        qFatal("The login does not list its seed and codes");
+    }
+
+    // Standalone items: their card says they are unlinked, and links from their side without a password.
+    addItem(QStringLiteral("Spare seed"), QStringLiteral("OTP seed"), QStringLiteral("GEZDGNBVGY3TQOJQ"));
+    addItem(QStringLiteral("Loose codes"), QStringLiteral("Recovery codes"), QStringLiteral("dummy-3333"));
+    if (!labelWithText(window, QStringLiteral("Not linked to a login"))) {
+        qFatal("Unlinked recovery codes show no card");
+    }
+    pick(QStringLiteral("Link to login"), QStringLiteral("Mail (one@example.test)"));
+    withoutPrompt([&] { button(window, QStringLiteral("Link to login"))->click(); });
+    if (byName(QStringLiteral("Loose codes")).linkedId != mail.id || mailCodes.linkedId != mail.id
+        || !labelWithText(window, QStringLiteral("Linked to Mail"))) {
+        qFatal("Recovery codes were not linked from their own side");
+    }
+    button(window, QStringLiteral("Unlink"))->click();
+    if (!byName(QStringLiteral("Loose codes")).linkedId.isNull()) {
+        qFatal("Unlink did not remove the link");
+    }
+
+    // A second seed takes the first one's place: unlinked, not deleted, and saved without any tag.
+    show(QStringLiteral("Spare seed"));
+    pick(QStringLiteral("Link to login"), QStringLiteral("Mail (one@example.test)"));
+    withoutPrompt([&] { button(window, QStringLiteral("Link to login"))->click(); });
+    if (byName(QStringLiteral("Spare seed")).linkedId != mail.id || !byName(QStringLiteral("Mail 2FA seed")).linkedId.isNull()
+        || Access::sharedValue(window, mailSeed, password) != QStringLiteral("JBSWY3DPEHPK3PXP")
+        || !anyLabelContains(window, QStringLiteral("unlinked, not deleted"))) {
+        qFatal("Linking another seed did not unlink the previous one");
+    }
+
+    // A new login takes the existing seed and codes in its first save, without a prompt.
+    withoutPrompt([&] {
+        QTimer::singleShot(0, [&choose] {
+            auto* dialog = recordDialog();
+            button(*dialog, QStringLiteral("Account"))->click();
+            field<QLineEdit>(dialog, "recordName")->setText(QStringLiteral("Mail"));
+            field<QLineEdit>(dialog, "recordUsername")->setText(QStringLiteral("two@example.test"));
+            // Linked items are not on offer.
+            if (field<QComboBox>(dialog, "recordSeedChoice")->findText(QStringLiteral("Use existing: Spare seed")) >= 0) {
+                qFatal("A linked seed is offered to another login");
+            }
+            choose(dialog, "recordSeedChoice", QStringLiteral("Use existing: Mail 2FA seed"));
+            choose(dialog, "recordCodesChoice", QStringLiteral("Use existing: Loose codes"));
+            saveDialog(dialog);
+        });
+        button(window, QStringLiteral("New secret"))->click();
+    });
+    const auto second = Access::records(window).last();
+    if (!second.isAccount || second.username != QStringLiteral("two@example.test")
+        || byName(QStringLiteral("Mail 2FA seed")).linkedId != second.id
+        || byName(QStringLiteral("Loose codes")).linkedId != second.id
+        || !labelWithText(window, QStringLiteral("Loose codes"))) {
+        qFatal("A new login did not take the chosen seed and codes");
+    }
+
+    // The seed's own form: the current login is preselected, logins with one name are told apart, and choosing
+    // "No login" saves a seed without any tag.
+    show(QStringLiteral("Mail 2FA seed"));
+    QTimer::singleShot(0, [&choose] {
+        auto* dialog = recordDialog();
+        auto* login = field<QComboBox>(dialog, "recordLogin");
+        if (!login->isVisible() || login->currentText() != QStringLiteral("Mail (two@example.test)")) {
+            qFatal("The seed form does not show its login: %s", qPrintable(login->currentText()));
+        }
+        choose(dialog, "recordLogin", QStringLiteral("Mail (one@example.test)"));
+        if (!anyLabelContains(*dialog, QStringLiteral("\"Spare seed\" will be unlinked"))) {
+            qFatal("The seed form does not warn about the seed it replaces");
+        }
+        choose(dialog, "recordLogin", QStringLiteral("No login"));
+        saveDialog(dialog);
+        if (dialog->isVisible()) {
+            qFatal("An unlinked, untagged seed was refused: %s", qPrintable(formError(dialog)));
+        }
+    });
+    button(window, QStringLiteral("Edit"))->click();
+    if (!byName(QStringLiteral("Mail 2FA seed")).linkedId.isNull()) {
+        qFatal("The seed form did not unlink the seed");
+    }
+
+    // Editing the login: swap the seed; the choice that is not touched stays as it is.
+    show(QStringLiteral("Spare seed"));
+    button(window, QStringLiteral("Open Mail"))->click();
+    QTimer::singleShot(0, [&choose] {
+        auto* dialog = recordDialog();
+        if (field<QComboBox>(dialog, "recordSeedChoice")->currentText() != QStringLiteral("Keep Spare seed")
+            || field<QComboBox>(dialog, "recordCodesChoice")->currentText() != QStringLiteral("Keep Mail recovery codes")) {
+            qFatal("The login form does not name what is linked");
+        }
+        choose(dialog, "recordSeedChoice", QStringLiteral("Use existing: Mail 2FA seed"));
+        saveDialog(dialog);
+    });
+    withoutPrompt([&] { button(window, QStringLiteral("Edit"))->click(); });
+    if (byName(QStringLiteral("Mail 2FA seed")).linkedId != mail.id || !byName(QStringLiteral("Spare seed")).linkedId.isNull()
+        || byName(QStringLiteral("Mail recovery codes")).linkedId != mail.id) {
+        qFatal("The login form did not swap the seed");
+    }
+
+    // A new login with nothing to choose from: the empty choice leads to creating codes. A wrong password leaves
+    // no empty record behind.
+    QTimer::singleShot(0, [] {
+        auto* dialog = recordDialog();
+        button(*dialog, QStringLiteral("Account"))->click();
+        field<QLineEdit>(dialog, "recordName")->setText(QStringLiteral("Forum"));
+        saveDialog(dialog);
+    });
+    button(window, QStringLiteral("New secret"))->click();
+    const auto createCodes = [&](const QString& typed) {
+        whenShown(modal(QStringLiteral("Choose recovery codes")), [](QWidget* shown) {
+            button(*shown, QStringLiteral("Create new"))->click();
+        });
+        whenShown(modal(QStringLiteral("New recovery codes")), [](QWidget* shown) {
+            auto* edit = shown->findChild<QPlainTextEdit*>();
+            edit->setPlainText(QStringLiteral("dummy-4444"));
+            saveDialog(shown);
+        });
+        answerStore({typed});
+        button(window, QStringLiteral("Choose existing recovery codes"))->click();
+    };
+    const auto before = Access::records(window).size();
+    createCodes(QStringLiteral("not the password"));
+    if (Access::records(window).size() != before
+        || !labelWithText(window, QStringLiteral("Enter the catalog password. Standard credentials are stored with it. "
+                                                 "Saved without the recovery codes. Edit the account to add them."))) {
+        qFatal("A refused save left recovery codes behind or was not reported");
+    }
+    createCodes(password);
+    if (byName(QStringLiteral("Forum recovery codes")).linkedId != byName(QStringLiteral("Forum")).id
+        || Access::sharedValue(window, byName(QStringLiteral("Forum recovery codes")), password) != QStringLiteral("dummy-4444")) {
+        qFatal("Creating codes from the empty choice failed");
+    }
+    // Choosing the one free seed from the card.
+    pick(QStringLiteral("Choose 2FA seed"), QStringLiteral("Spare seed"));
+    withoutPrompt([&] { button(window, QStringLiteral("Choose existing 2FA seed"))->click(); });
+    if (byName(QStringLiteral("Spare seed")).linkedId != byName(QStringLiteral("Forum")).id) {
+        qFatal("The card did not link the chosen seed");
+    }
+
+    // A seed with its own password links without it, is not overwritten from the login, and outlives the login.
+    {
+        auto own = byName(QStringLiteral("Spare seed"));
+        own.payloadShared = false;
+        own.protection = QStringLiteral("Independent vault");
+        Access::saveRecord(window, own);
+        show(QStringLiteral("Forum"));
+        QTimer::singleShot(0, [&choose] {
+            auto* dialog = recordDialog();
+            choose(dialog, "recordSeedChoice", QStringLiteral("Enter a new setup key"));
+            field<QLineEdit>(dialog, "recordOtpSeed")->setText(QStringLiteral("JBSWY3DPEHPK3PXP"));
+            saveDialog(dialog);
+            if (!dialog->isVisible() || !formError(dialog).contains(QStringLiteral("its own password"))) {
+                qFatal("A new key was accepted for a seed with its own password");
+            }
+            dialog->reject();
+        });
+        button(window, QStringLiteral("Edit"))->click();
+    }
+    const auto remove = [&](const QString& name, const QStringList& expected) {
+        show(name);
+        bool warned = false;
+        whenShown(modal(QStringLiteral("Delete credential")), [&](QWidget* shown) {
+            auto* confirm = qobject_cast<QMessageBox*>(shown);
+            warned = std::all_of(expected.cbegin(), expected.cend(),
+                                 [confirm](const QString& text) { return confirm->text().contains(text); });
+            whenShown([] { return qobject_cast<QInputDialog*>(QApplication::activeModalWidget()); }, [&](QWidget* prompt) {
+                auto* dialog = qobject_cast<QInputDialog*>(prompt);
+                dialog->setTextValue(password);
+                dialog->accept();
+            });
+            confirm->button(QMessageBox::Yes)->click();
+        });
+        button(window, QStringLiteral("Delete credential"))->click();
+        if (!warned) {
+            qFatal("Deleting %s did not say what happens to its linked items", qPrintable(name));
+        }
+    };
+    remove(QStringLiteral("Forum"), {QStringLiteral("\"Spare seed\" has its own password, so it is kept"),
+                                     QStringLiteral("recovery codes are kept")});
+    if (!byName(QStringLiteral("Spare seed")).linkedId.isNull()
+        || !byName(QStringLiteral("Forum recovery codes")).linkedId.isNull()) {
+        qFatal("Deleting the login did not keep and unlink its own-password seed and its codes");
+    }
+
+    // Locking closes the form and clears the codes typed in it.
+    {
+        auto lastText = QStringLiteral("unset");
+        QTimer::singleShot(0, [&] {
+            auto* dialog = recordDialog();
+            button(*dialog, QStringLiteral("Account"))->click();
+            choose(dialog, "recordCodesChoice", QStringLiteral("Create new"));
+            auto* codes = field<QPlainTextEdit>(dialog, "recordCodes");
+            QObject::connect(codes, &QPlainTextEdit::textChanged, [codes, &lastText] { lastText = codes->toPlainText(); });
+            codes->setPlainText(QStringLiteral("dummy-5555"));
+            QMetaObject::invokeMethod(window.findChild<QTimer*>(QStringLiteral("vaultIdleTimer")), "timeout",
+                                      Qt::DirectConnection);
+        });
+        button(window, QStringLiteral("New secret"))->click();
+        if (!lastText.isEmpty() || credentials(window)->isVisible()) {
+            qFatal("Locking left typed recovery codes in the form");
+        }
+    }
+}
+
+// The first login can be made from an unlinked item, which it then takes; the sample vault only shows the links.
+void testLinkWithoutLogins()
+{
+    using Access = ProjectVault::ProjectVaultWidgetTestAccess;
+    QTemporaryDir directory;
+    {
+        ProjectVault::ProjectVaultWidget window(directory.filePath(QStringLiteral("catalog.kdbx")));
+        window.show();
+        QApplication::processEvents();
+        passwordField(window, QStringLiteral("Master key"))->setText(QStringLiteral("dummy-linking-password"));
+        passwordField(window, QStringLiteral("Confirm master key"))->setText(QStringLiteral("dummy-linking-password"));
+        button(window, QStringLiteral("Create encrypted vault"))->click();
+        QTimer::singleShot(0, [] { fillMetadata(QStringLiteral("First codes"), QStringLiteral("Recovery codes"), {}, 0, {}); });
+        button(window, QStringLiteral("New secret"))->click();
+        whenShown(modal(QStringLiteral("Link to login")), [](QWidget* shown) {
+            QTimer::singleShot(0, [] {
+                auto* dialog = recordDialog();
+                if (field<QComboBox>(dialog, "recordCodesChoice")->currentText()
+                    != QStringLiteral("Use existing: First codes")) {
+                    qFatal("The new login does not start with the codes it was made for");
+                }
+                field<QLineEdit>(dialog, "recordName")->setText(QStringLiteral("First login"));
+                saveDialog(dialog);
+            });
+            button(*shown, QStringLiteral("Create login"))->click();
+        });
+        button(window, QStringLiteral("Link to login"))->click();
+        const auto& records = Access::records(window);
+        if (records.size() != 2 || !records[1].isAccount || records[0].linkedId != records[1].id) {
+            qFatal("A login made from unlinked codes did not take them");
+        }
+    }
+    ProjectVault::ProjectVaultWidget sample(directory.filePath(QStringLiteral("unused.kdbx")));
+    sample.show();
+    QApplication::processEvents();
+    button(sample, QStringLiteral("Open sample vault"))->click();
+    navEntry(sample, QStringLiteral("Recovery codes"))->click();
+    credentials(sample)->setCurrentRow(0);
+    QApplication::processEvents();
+    if (!labelWithText(sample, QStringLiteral("Not linked to a login")) || findButton(sample, QStringLiteral("Link to login"))) {
+        qFatal("The sample vault offers to change links or hides the card");
+    }
+    QTimer::singleShot(0, [] {
+        auto* dialog = recordDialog();
+        auto* login = field<QComboBox>(dialog, "recordLogin");
+        login->setCurrentIndex(1);
+        saveDialog(dialog);
+    });
+    button(sample, QStringLiteral("Edit"))->click();
+    if (!labelWithText(sample, QStringLiteral("Linked to Hostinger login"))) {
+        qFatal("The sample form did not link the codes");
+    }
+    button(sample, QStringLiteral("Open Hostinger login"))->click();
+    QTimer::singleShot(0, [] {
+        auto* dialog = recordDialog();
+        if (field<QComboBox>(dialog, "recordSeedChoice")->isVisible() || field<QComboBox>(dialog, "recordCodesChoice")->isVisible()) {
+            qFatal("The sample login form offers to store secrets");
+        }
+        saveDialog(dialog);
+    });
+    button(sample, QStringLiteral("Edit"))->click();
+}
+
+// Import from the empty Overview: preview, password, one save, then the offer to delete the plaintext file.
+void testImport()
+{
+    using Access = ProjectVault::ProjectVaultWidgetTestAccess;
+    QTemporaryDir directory;
+    if (!directory.isValid()) {
+        qFatal("Test directory creation failed");
+    }
+    const auto source = directory.filePath(QStringLiteral("made-up-export.csv"));
+    {
+        QFile file(source);
+        if (!file.open(QIODevice::WriteOnly)
+            || file.write("name,url,username,password,note\n"
+                          "Synthetic shop,https://shop.example.test/,ada@example.test,made-up-value,\n") < 0) {
+            qFatal("Could not write the import fixture");
+        }
+    }
+    ProjectVault::ProjectVaultWidget window(directory.filePath(QStringLiteral("catalog.kdbx")));
+    window.resize(980, 640);
+    window.show();
+    QApplication::processEvents();
+    const auto password = QStringLiteral("dummy-import-password");
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    passwordField(window, QStringLiteral("Confirm master key"))->setText(password);
+    button(window, QStringLiteral("Create encrypted vault"))->click();
+    QApplication::processEvents();
+
+    const auto run = [&window, &source](const QString& typed, const QString& expectedPreview) {
+        whenShown(modal(QStringLiteral("Import passwords")), [=](QWidget* shown) {
+            auto* dialog = dynamic_cast<ProjectVault::ImportDialog*>(shown);
+            if (!dialog) {
+                qFatal("The import dialog did not open");
+            }
+            dialog->loadFile(source);
+            auto* preview = dialog->findChild<QLabel*>(QStringLiteral("importPreview"));
+            if (!preview || !preview->text().startsWith(expectedPreview)) {
+                qFatal("Unexpected preview: %s", preview ? qPrintable(preview->text()) : "none");
+            }
+            auto* accept = findButton(*dialog, QStringLiteral("Import"));
+            if (!accept->isEnabled()) {
+                dialog->reject();
+                return;
+            }
+            whenShown([] { return qobject_cast<QInputDialog*>(QApplication::activeModalWidget()); },
+                      [typed](QWidget* prompt) {
+                          auto* input = qobject_cast<QInputDialog*>(prompt);
+                          whenShown([] { return qobject_cast<QMessageBox*>(QApplication::activeModalWidget()); },
+                                    [](QWidget* message) {
+                                        auto* box = qobject_cast<QMessageBox*>(message);
+                                        if (auto* remove = findButton(*box, QStringLiteral("Delete file"))) {
+                                            remove->click();
+                                        } else {
+                                            box->accept();
+                                        }
+                                    });
+                          input->setTextValue(typed);
+                          input->accept();
+                      });
+            accept->click();
+        });
+        button(window, QStringLiteral("Import passwords"))->click();
+        QApplication::processEvents();
+    };
+
+    run(QStringLiteral("not the password"), QStringLiteral("Logins: 1."));
+    if (!Access::records(window).isEmpty() || !QFile::exists(source)) {
+        qFatal("A wrong password imported something");
+    }
+    run(password, QStringLiteral("Logins: 1."));
+    const auto records = Access::records(window);
+    if (records.size() != 1 || !records[0].isAccount
+        || Access::sharedValue(window, records[0], password) != QStringLiteral("made-up-value")) {
+        qFatal("The import did not save the login");
+    }
+    if (QFile::exists(source)) {
+        qFatal("The exported file was not deleted after confirmation");
+    }
+    // The same content again: nothing is imported, and a file with skipped entries is not offered for deletion.
+    const auto writeSource = [&source](const QByteArray& rows) {
+        QFile file(source);
+        if (!file.open(QIODevice::WriteOnly) || file.write("name,url,username,password\n" + rows) < 0) {
+            qFatal("Could not write the import fixture");
+        }
+    };
+    writeSource("Shop,https://shop.example.test/,ada@example.test,made-up-value\n");
+    button(window, QStringLiteral("Settings"))->click();
+    QApplication::processEvents();
+    run(password, QStringLiteral("Logins: 1."));
+    if (Access::records(window).size() != 1 || !QFile::exists(source)) {
+        qFatal("A duplicate was imported, or its file was deleted");
+    }
+    // Another password for the same login is not a duplicate. The empty row was dropped, so the file stays.
+    writeSource("Shop,https://shop.example.test/,ada@example.test,a-newer-value\nEmpty row,,,\n");
+    button(window, QStringLiteral("Settings"))->click();
+    QApplication::processEvents();
+    run(password, QStringLiteral("Logins: 1."));
+    if (Access::records(window).size() != 2
+        || Access::sharedValue(window, Access::records(window).last(), password) != QStringLiteral("a-newer-value")) {
+        qFatal("A changed password was skipped as a duplicate");
+    }
+    if (!QFile::exists(source)) {
+        qFatal("A file with dropped rows was deleted");
+    }
+}
+
 // Optional visual check: with VAULTWERK_SCREENSHOT_DIR set, saves offscreen grabs of every page in both
 // themes (sample vault only). Not a pass/fail check; skipped when the variable is unset.
+std::function<QWidget*()> inputPrompt()
+{
+    return []() -> QWidget* {
+        auto* widget = qobject_cast<QInputDialog*>(QApplication::activeModalWidget());
+        return widget && widget->isVisible() ? widget : nullptr;
+    };
+}
+
+// Answers the next text prompt; `then` runs first so it can queue the following step.
+void answerPrompt(const QString& text, const std::function<void()>& then = {})
+{
+    whenShown(inputPrompt(), [text, then](QWidget* shown) {
+        auto* dialog = qobject_cast<QInputDialog*>(shown);
+        if (then) {
+            then();
+        }
+        dialog->setTextValue(text);
+        dialog->accept();
+    });
+}
+
+void lockVault(QWidget& window)
+{
+    auto* shortcut = window.findChild<QShortcut*>(QStringLiteral("lockShortcut"));
+    QMetaObject::invokeMethod(shortcut, "activated", Qt::DirectConnection);
+    QApplication::processEvents();
+}
+
+// Turns Windows Hello on from Settings and returns the recovery key the dialog showed.
+QString turnOnHello(ProjectVault::ProjectVaultWidget& window, const QString& password)
+{
+    using Access = ProjectVault::ProjectVaultWidgetTestAccess;
+    QString recovery;
+    button(window, QStringLiteral("Settings"))->click();
+    answerPrompt(password, [&recovery, &window] {
+        whenShown(modal(QStringLiteral("Turn on Windows Hello")), [&recovery, &window](QWidget* dialog) {
+            auto* shown = dialog->findChild<QLabel*>(QStringLiteral("recoveryKey"));
+            auto* check = dialog->findChild<QLineEdit*>(QStringLiteral("recoveryCheck"));
+            if (!shown || !check) {
+                qFatal("The recovery key dialog is incomplete");
+            }
+            recovery = shown->text();
+            if (shown->textInteractionFlags() & (Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard)) {
+                qFatal("The recovery key can be selected, which copies it to the unprotected clipboard");
+            }
+            QString copied;
+            Access::setPublisher(window, [&copied](const QString& text) {
+                copied = text;
+                return true;
+            });
+            button(*dialog, QStringLiteral("Copy recovery key"))->click();
+            Access::setPublisher(window, {});
+            if (copied != recovery) {
+                qFatal("The recovery key was not copied through the protected clipboard");
+            }
+            const auto group = check->property("group").toInt();
+            auto* accept = button(*dialog, QStringLiteral("Turn on"));
+            check->setText(QStringLiteral("00000000"));
+            accept->click();
+            if (!dialog->isVisible()) {
+                qFatal("A wrong recovery key part was accepted");
+            }
+            check->setText(recovery.section(QLatin1Char(' '), group - 1, group - 1).toLower());
+            accept->click();
+        });
+    });
+    button(window, QStringLiteral("Turn on Windows Hello"))->click();
+    return recovery;
+}
+
+// Hello as a second factor, end to end with a fake provider: enable, both unlock paths, disable.
+void testWindowsHello()
+{
+    using Access = ProjectVault::ProjectVaultWidgetTestAccess;
+    QTemporaryDir directory;
+    if (!directory.isValid()) {
+        qFatal("Test directory creation failed");
+    }
+    ProjectVault::ProjectVaultWidget window(directory.filePath(QStringLiteral("catalog.kdbx")));
+    auto* hello = Access::useFakeHello(window);
+    window.resize(1280, 800);
+    window.show();
+    QApplication::processEvents();
+    const auto password = QStringLiteral("dummy-hello-window-password");
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    passwordField(window, QStringLiteral("Confirm master key"))->setText(password);
+    button(window, QStringLiteral("Create encrypted vault"))->click();
+    QApplication::processEvents();
+    answerStore({password});
+    QTimer::singleShot(0, [] {
+        fillMetadata(QStringLiteral("Synthetic protected key"), QStringLiteral("API key"), QStringLiteral("Production"),
+                     -1, QStringLiteral("New project"), {}, QStringLiteral("dummy protected value"));
+    });
+    button(window, QStringLiteral("New secret"))->click();
+
+    hello->reason = QStringLiteral("No Windows Hello PIN");
+    button(window, QStringLiteral("Settings"))->click();
+    if (button(window, QStringLiteral("Turn on Windows Hello"))->isEnabled()
+        || !anyLabelContains(window, QStringLiteral("No Windows Hello PIN"))) {
+        qFatal("An unavailable Windows Hello is not explained");
+    }
+    hello->reason.clear();
+
+    // A credential that does not sign the same way twice is never turned on.
+    hello->unstable = true;
+    bool warned = false;
+    button(window, QStringLiteral("Settings"))->click();
+    answerPrompt(password, [&warned] {
+        whenShown(modal(QStringLiteral("Turn on Windows Hello")), [&warned](QWidget* shown) {
+            warned = qobject_cast<QMessageBox*>(shown) != nullptr;
+            static_cast<QDialog*>(shown)->accept();
+        });
+    });
+    button(window, QStringLiteral("Turn on Windows Hello"))->click();
+    if (!warned || Access::isProtected(window)) {
+        qFatal("An unstable Windows Hello signature was accepted");
+    }
+    hello->unstable = false;
+
+    const auto recovery = turnOnHello(window, password);
+    if (recovery.size() != 71 || !Access::isProtected(window)
+        || !findButton(window, QStringLiteral("Turn off Windows Hello"))) {
+        qFatal("Windows Hello was not turned on");
+    }
+    if (Access::sharedValue(window, Access::records(window).first(), password) != QString()) {
+        qFatal("The master key alone still opens the shared vault");
+    }
+
+    // Unlock: a cancelled prompt leaves the vault locked, then Hello opens it.
+    lockVault(window);
+    if (!findButton(window, QStringLiteral("Use recovery key"))) {
+        qFatal("The unlock page offers no recovery key");
+    }
+    hello->cancel = true;
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    button(window, QStringLiteral("Unlock vault"))->click();
+    QApplication::processEvents();
+    if (credentials(window)->isVisible() || !anyLabelContains(window, QStringLiteral("cancelled"))) {
+        qFatal("A cancelled Windows Hello prompt opened the vault");
+    }
+    hello->cancel = false;
+    const auto prompts = hello->prompts;
+    button(window, QStringLiteral("Unlock vault"))->click();
+    QApplication::processEvents();
+    if (!findButton(window, QStringLiteral("Lock vault")) || hello->prompts != prompts + 1
+        || Access::records(window).size() != 1) {
+        qFatal("Windows Hello did not unlock the vault");
+    }
+
+    // The recovery key works without Hello; a wrong one does not.
+    lockVault(window);
+    hello->cancel = true;
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    answerPrompt(QString(QStringLiteral("AB")).repeated(32));
+    button(window, QStringLiteral("Use recovery key"))->click();
+    QApplication::processEvents();
+    if (findButton(window, QStringLiteral("Lock vault"))) {
+        qFatal("A wrong recovery key opened the vault");
+    }
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    answerPrompt(recovery);
+    button(window, QStringLiteral("Use recovery key"))->click();
+    QApplication::processEvents();
+    if (!findButton(window, QStringLiteral("Lock vault"))) {
+        qFatal("The recovery key did not unlock the vault");
+    }
+
+    // The master key alone neither turns Hello off nor replaces the vault from a backup.
+    button(window, QStringLiteral("Settings"))->click();
+    // Cancels the recovery key prompt and closes the refusal that follows.
+    const auto refuseRecovery = [] {
+        whenShown(inputPrompt(), [](QWidget* shown) {
+            whenShown(modal(QStringLiteral("Turn off Windows Hello")),
+                      [](QWidget* warning) { static_cast<QDialog*>(warning)->accept(); });
+            static_cast<QDialog*>(shown)->reject();
+        });
+    };
+    answerPrompt(password, refuseRecovery);
+    button(window, QStringLiteral("Turn off Windows Hello"))->click();
+    if (!Access::isProtected(window)) {
+        qFatal("Windows Hello was turned off with the master key alone");
+    }
+    QString asked;
+    answerPrompt(password, [&asked] {
+        whenShown(inputPrompt(), [&asked](QWidget* shown) {
+            asked = shown->windowTitle();
+            if (asked == QStringLiteral("Recovery key")) {
+                whenShown(modal(QStringLiteral("Restore from file")),
+                          [](QWidget* warning) { static_cast<QDialog*>(warning)->accept(); });
+            }
+            static_cast<QDialog*>(shown)->reject();
+        });
+    });
+    Access::restoreFrom(window, directory.filePath(QStringLiteral("other.vwbak")));
+    if (asked != QStringLiteral("Recovery key")) {
+        qFatal("Restoring over an open vault did not ask for Windows Hello, but for: %s", qPrintable(asked));
+    }
+    hello->cancel = false;
+
+    // Turning it off goes back to the master key alone.
+    button(window, QStringLiteral("Settings"))->click();
+    answerPrompt(password);
+    button(window, QStringLiteral("Turn off Windows Hello"))->click();
+    if (Access::isProtected(window)
+        || Access::sharedValue(window, Access::records(window).first(), password)
+               != QStringLiteral("dummy protected value")) {
+        qFatal("Windows Hello was not turned off");
+    }
+    lockVault(window);
+    if (findButton(window, QStringLiteral("Use recovery key"))) {
+        qFatal("A password-only vault offers a recovery key");
+    }
+    const auto before = hello->prompts;
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    button(window, QStringLiteral("Unlock vault"))->click();
+    QApplication::processEvents();
+    if (!findButton(window, QStringLiteral("Lock vault")) || hello->prompts != before) {
+        qFatal("A password-only vault asked for Windows Hello");
+    }
+}
+
+QCheckBox* factorBox(QWidget& window, const char* action, const char* factor)
+{
+    const auto name = QStringLiteral("factor_%1_%2").arg(QLatin1String(action), QLatin1String(factor));
+    auto* box = window.findChild<QCheckBox*>(name);
+    if (!box) {
+        qFatal("Requirement box missing: %s", qPrintable(name));
+    }
+    return box;
+}
+
+QString currentCode(const QString& seed, qint64 now)
+{
+    bool valid = false;
+    return Totp::generateTotp(Totp::createSettings(seed), &valid, static_cast<quint64>(now));
+}
+
+// The requirements grid: today's behaviour by default, every ticked factor asked, recovery when one is lost.
+void testSignInRequirements()
+{
+    using Access = ProjectVault::ProjectVaultWidgetTestAccess;
+    QTemporaryDir directory;
+    if (!directory.isValid()) {
+        qFatal("Test directory creation failed");
+    }
+    ProjectVault::ProjectVaultWidget window(directory.filePath(QStringLiteral("catalog.kdbx")));
+    auto* hello = Access::useFakeHello(window);
+    window.resize(1280, 800);
+    window.show();
+    QApplication::processEvents();
+    const auto password = QStringLiteral("dummy-requirements-password");
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    passwordField(window, QStringLiteral("Confirm master key"))->setText(password);
+    button(window, QStringLiteral("Create encrypted vault"))->click();
+    QApplication::processEvents();
+    answerStore({password});
+    QTimer::singleShot(0, [] {
+        fillMetadata(QStringLiteral("Synthetic gated key"), QStringLiteral("API key"), QStringLiteral("Production"), -1,
+                     QStringLiteral("New project"), {}, QStringLiteral("dummy gated value"));
+    });
+    button(window, QStringLiteral("New secret"))->click();
+
+    button(window, QStringLiteral("Settings"))->click();
+    for (const auto* action : {"unlock", "reveal", "export"}) {
+        auto* master = factorBox(window, action, "master");
+        if (!master->isChecked() || master->isEnabled()) {
+            qFatal("The master key is not always required");
+        }
+        if (factorBox(window, action, "hello")->isChecked() || factorBox(window, action, "authenticator")->isChecked()
+            || factorBox(window, action, "authenticator")->isEnabled()) {
+            qFatal("A new vault requires more than the master key");
+        }
+    }
+    if (factorBox(window, "reveal", "hello")->isEnabled() || !factorBox(window, "unlock", "hello")->isEnabled()) {
+        qFatal("Windows Hello can be ticked before it is set up");
+    }
+
+    // Ticking Hello on Unlock sets it up.
+    QString recovery;
+    answerPrompt(password, [&recovery] {
+        whenShown(modal(QStringLiteral("Turn on Windows Hello")), [&recovery](QWidget* dialog) {
+            recovery = dialog->findChild<QLabel*>(QStringLiteral("recoveryKey"))->text();
+            auto* check = dialog->findChild<QLineEdit*>(QStringLiteral("recoveryCheck"));
+            const auto group = check->property("group").toInt();
+            check->setText(recovery.section(QLatin1Char(' '), group - 1, group - 1));
+            button(*dialog, QStringLiteral("Turn on"))->click();
+        });
+    });
+    factorBox(window, "unlock", "hello")->click();
+    if (!Access::isProtected(window) || !factorBox(window, "unlock", "hello")->isChecked()) {
+        qFatal("Ticking Windows Hello on Unlock did not turn it on");
+    }
+
+    // Hello is on, so changing the requirements asks for it even before any app check is ticked.
+    hello->cancel = true;
+    factorBox(window, "reveal", "hello")->setChecked(true);
+    answerPrompt(password, [] {
+        whenShown(inputPrompt(), [](QWidget* shown) {
+            whenShown(modal(QStringLiteral("Sign-in requirements")),
+                      [](QWidget* warning) { static_cast<QDialog*>(warning)->accept(); });
+            static_cast<QDialog*>(shown)->reject();
+        });
+    });
+    button(window, QStringLiteral("Save requirements"))->click();
+    if (factorBox(window, "reveal", "hello")->isChecked()) {
+        qFatal("The requirements changed without Windows Hello or the recovery key");
+    }
+    hello->cancel = false;
+
+    factorBox(window, "reveal", "hello")->setChecked(true);
+    factorBox(window, "export", "hello")->setChecked(true);
+    auto prompts = hello->prompts;
+    answerPrompt(password);
+    button(window, QStringLiteral("Save requirements"))->click();
+    if (!factorBox(window, "reveal", "hello")->isChecked() || hello->prompts != prompts + 1) {
+        qFatal("Saving the requirements did not ask for Windows Hello");
+    }
+
+    const auto showRecordValue = [&window, &password] {
+        navEntry(window, QStringLiteral("All items"))->click();
+        credentials(window)->setCurrentRow(0);
+        answerPrompt(password);
+        button(window, QStringLiteral("Reveal"))->click();
+        QApplication::processEvents();
+    };
+    const auto revealed = [&window] {
+        return widgetTreeContains(window, QStringLiteral("dummy gated value"));
+    };
+    prompts = hello->prompts;
+    showRecordValue();
+    if (!revealed() || hello->prompts != prompts + 1) {
+        qFatal("Reveal did not ask for Windows Hello");
+    }
+    button(window, QStringLiteral("Hide"))->click();
+
+    // A lost or cancelled Hello falls back to the recovery key; cancelling that too refuses.
+    hello->cancel = true;
+    bool asked = false;
+    navEntry(window, QStringLiteral("All items"))->click();
+    credentials(window)->setCurrentRow(0);
+    answerPrompt(password, [&asked] {
+        whenShown(modal(QStringLiteral("Recovery key")), [&asked](QWidget* shown) {
+            asked = true;
+            static_cast<QDialog*>(shown)->reject();
+        });
+    });
+    button(window, QStringLiteral("Reveal"))->click();
+    if (!asked || revealed()) {
+        qFatal("A cancelled Windows Hello check revealed the value");
+    }
+    answerPrompt(password, [&recovery] {
+        whenShown(modal(QStringLiteral("Recovery key")), [&recovery](QWidget* shown) {
+            auto* dialog = qobject_cast<QInputDialog*>(shown);
+            dialog->setTextValue(recovery);
+            dialog->accept();
+        });
+    });
+    button(window, QStringLiteral("Reveal"))->click();
+    if (!revealed()) {
+        qFatal("The recovery key did not stand in for Windows Hello");
+    }
+    button(window, QStringLiteral("Hide"))->click();
+    hello->cancel = false;
+
+    // Saving a backup follows the Export row.
+    QTemporaryDir exports;
+    const auto target = exports.filePath(QStringLiteral("gated.vwbak"));
+    button(window, QStringLiteral("Settings"))->click();
+    hello->cancel = true;
+    asked = false;
+    whenShown([] { return qobject_cast<QFileDialog*>(QApplication::activeModalWidget()); }, [&](QWidget* shown) {
+        answerPrompt(password, [&asked] {
+            whenShown(modal(QStringLiteral("Recovery key")), [&asked](QWidget* prompt) {
+                asked = true;
+                // The refusal is then explained; close that too.
+                whenShown(modal(QStringLiteral("Save encrypted backup")),
+                          [](QWidget* warning) { static_cast<QDialog*>(warning)->accept(); });
+                static_cast<QDialog*>(prompt)->reject();
+            });
+        });
+        auto* dialog = qobject_cast<QFileDialog*>(shown);
+        dialog->selectFile(target);
+        static_cast<QDialog*>(dialog)->accept();
+    });
+    button(window, QStringLiteral("Save encrypted backup"))->click();
+    if (!asked || QFileInfo::exists(target)) {
+        qFatal("A backup was saved without the Export factors");
+    }
+    hello->cancel = false;
+
+    // An enrolled authenticator guards reveal and export by default, and can be asked at unlock too.
+    const auto seed = ProjectVault::Authenticator::newSeed();
+    const auto code = ProjectVault::Authenticator::newRecoveryCode();
+    bool inspected = false;
+    button(window, QStringLiteral("Settings"))->click();
+    whenShown(modal(QStringLiteral("Set up Authenticator")), [&window, &inspected](QWidget* dialog) {
+        QString copied;
+        Access::setPublisher(window, [&copied](const QString& text) {
+            copied = text;
+            return true;
+        });
+        auto* copy = findButton(*dialog, QStringLiteral("Copy recovery code"));
+        if (copy) {
+            copy->click();
+        }
+        Access::setPublisher(window, {});
+        for (auto* shown : dialog->findChildren<QLabel*>()) {
+            if (!copied.isEmpty() && shown->text() == copied) {
+                inspected = !(shown->textInteractionFlags() & (Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard));
+            }
+        }
+        static_cast<QDialog*>(dialog)->reject();
+    });
+    button(window, QStringLiteral("Authenticator (QR && recovery)"))->click();
+    if (!inspected) {
+        qFatal("The Authenticator recovery code is selectable or has no protected copy");
+    }
+    const auto then = QDateTime::currentSecsSinceEpoch() - 60;
+    Access::enrollAuthenticator(window, seed, code, currentCode(seed, then), then);
+    navEntry(window, QStringLiteral("All items"))->click();
+    button(window, QStringLiteral("Settings"))->click();
+    if (!factorBox(window, "reveal", "authenticator")->isChecked()
+        || !factorBox(window, "export", "authenticator")->isChecked()
+        || factorBox(window, "unlock", "authenticator")->isChecked()) {
+        qFatal("Enrolling changed the defaults");
+    }
+    factorBox(window, "unlock", "authenticator")->setChecked(true);
+    prompts = hello->prompts;
+    // Strictest set so far: Hello, then the authenticator (its recovery code stands in for the phone).
+    answerPrompt(password, [&code] { answerPrompt(code); });
+    button(window, QStringLiteral("Save requirements"))->click();
+    if (!factorBox(window, "unlock", "authenticator")->isChecked() || hello->prompts != prompts + 1) {
+        qFatal("Changing the requirements did not ask for the strictest set");
+    }
+
+    lockVault(window);
+    bool codeAsked = false;
+    whenShown(modal(QStringLiteral("Authenticator approval")), [&codeAsked](QWidget* shown) {
+        codeAsked = true;
+        static_cast<QDialog*>(shown)->reject();
+    });
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    button(window, QStringLiteral("Unlock vault"))->click();
+    QApplication::processEvents();
+    if (!codeAsked || findButton(window, QStringLiteral("Lock vault"))) {
+        qFatal("The vault opened without its unlock code");
+    }
+    // The Windows Hello recovery key stands in for Hello only, never for the Authenticator.
+    answerPrompt(recovery);
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    button(window, QStringLiteral("Unlock vault"))->click();
+    QApplication::processEvents();
+    if (findButton(window, QStringLiteral("Lock vault"))) {
+        qFatal("The Windows Hello recovery key passed the unlock code");
+    }
+    answerPrompt(currentCode(seed, QDateTime::currentSecsSinceEpoch()));
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    button(window, QStringLiteral("Unlock vault"))->click();
+    QApplication::processEvents();
+    if (!findButton(window, QStringLiteral("Lock vault"))) {
+        qFatal("The current code did not open the vault");
+    }
+
+    navEntry(window, QStringLiteral("All items"))->click();
+    credentials(window)->setCurrentRow(0);
+    bool triedRecovery = false;
+    answerPrompt(password, [&recovery, &triedRecovery] {
+        answerPrompt(recovery, [&triedRecovery] { triedRecovery = true; });
+    });
+    button(window, QStringLiteral("Reveal"))->click();
+    QApplication::processEvents();
+    if (!triedRecovery || revealed()) {
+        qFatal("The Windows Hello recovery key passed the Authenticator");
+    }
+
+    // Turning Hello off asks for the strictest set and drops its ticks.
+    button(window, QStringLiteral("Settings"))->click();
+    answerPrompt(password, [&code] { answerPrompt(code); });
+    button(window, QStringLiteral("Turn off Windows Hello"))->click();
+    if (Access::isProtected(window) || factorBox(window, "reveal", "hello")->isChecked()
+        || factorBox(window, "export", "hello")->isChecked()) {
+        qFatal("Turning Windows Hello off left it required");
+    }
+}
+
+// Reads the schema written in a catalog file; a non-empty `replacement` is written in its place, as an older version
+// would have left it.
+QString catalogSchema(const QString& path, const QString& password, const QString& replacement = {})
+{
+    const auto name = QStringLiteral("Vaultwerk.Catalog.Schema");
+    auto key = QSharedPointer<CompositeKey>::create();
+    key->addKey(QSharedPointer<PasswordKey>::create(password));
+    Database db;
+    KeePass2Reader reader;
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly) || !reader.readDatabase(&file, key, &db)) {
+        qFatal("The catalog file could not be read");
+    }
+    file.close();
+    if (!replacement.isEmpty()) {
+        db.metadata()->customData()->set(name, replacement);
+        KeePass2Writer writer;
+        if (!file.open(QIODevice::WriteOnly) || !writer.writeDatabase(&file, &db)) {
+            qFatal("The catalog file could not be written");
+        }
+    }
+    return db.metadata()->customData()->value(name);
+}
+
+// A vault from 1.2 offers a backup once per unlock, and the backup still opens in 1.2.
+void testOldVaultBackupOffer()
+{
+    QTemporaryDir directory;
+    if (!directory.isValid()) {
+        qFatal("Test directory creation failed");
+    }
+    const auto path = directory.filePath(QStringLiteral("catalog.kdbx"));
+    const auto password = QStringLiteral("dummy-old-vault-password");
+    const auto seed = ProjectVault::Authenticator::newSeed();
+    const auto code = ProjectVault::Authenticator::newRecoveryCode();
+    {
+        // The code asked at unlock is written to the catalog, so it is the first save after opening.
+        QString error;
+        const auto then = QDateTime::currentSecsSinceEpoch() - 60;
+        ProjectVault::CatalogStore store(path);
+        if (!store.open(password, true, error)
+            || !ProjectVault::Authenticator::enroll(store, seed, code, {}, currentCode(seed, then), then, error)
+            || !store.saveSignInPolicy(ProjectVault::withFactor({}, ProjectVault::GatedAction::Unlock,
+                                                                ProjectVault::Factor::Authenticator, true),
+                                       error)) {
+            qFatal("Old vault fixture failed: %s", qPrintable(error));
+        }
+    }
+    catalogSchema(path, password, QStringLiteral("4"));
+
+    ProjectVault::ProjectVaultWidget window(path);
+    window.show();
+    QApplication::processEvents();
+    const auto unlock = [&](const QString& approval, const std::function<void(QMessageBox*)>& answer) {
+        int offers = 0;
+        whenShown(modal(QStringLiteral("Save a backup first?")), [&offers, &answer](QWidget* shown) {
+            ++offers;
+            auto* box = qobject_cast<QMessageBox*>(shown);
+            if (!box->text().startsWith(QStringLiteral("Version 1.2 can't open this vault after your next change."))) {
+                qFatal("The backup offer does not say why");
+            }
+            answer(box);
+        });
+        answerPrompt(approval);
+        passwordField(window, QStringLiteral("Master key"))->setText(password);
+        button(window, QStringLiteral("Unlock vault"))->click();
+        QApplication::processEvents();
+        if (offers != 1) {
+            qFatal("A vault of an older version was not offered a backup once");
+        }
+    };
+
+    // The app can lock while the offer is open.
+    unlock(code, [&window](QMessageBox*) { lockVault(window); });
+    if (findButton(window, QStringLiteral("Lock vault"))) {
+        qFatal("The backup offer kept the vault open");
+    }
+    unlock(code, [&window](QMessageBox* box) { button(*box, QStringLiteral("Not now"))->click(); });
+    if (!findButton(window, QStringLiteral("Lock vault")) || catalogSchema(path, password) != QStringLiteral("4")) {
+        qFatal("Declining the backup did not simply open the vault");
+    }
+    lockVault(window);
+
+    const auto target = directory.filePath(QStringLiteral("before.vwbak"));
+    const auto recovery = QStringLiteral("dummy-old-vault-recovery");
+    unlock(currentCode(seed, QDateTime::currentSecsSinceEpoch()), [&](QMessageBox* box) {
+        whenShown([] { return qobject_cast<QFileDialog*>(QApplication::activeModalWidget()); }, [&](QWidget* shown) {
+            answerPrompt(password, [&recovery] {
+                answerPrompt(recovery, [&recovery] {
+                    answerPrompt(recovery, [] {
+                        whenShown(modal(QStringLiteral("Backup saved")),
+                                  [](QWidget* notice) { static_cast<QDialog*>(notice)->accept(); });
+                    });
+                });
+            });
+            auto* dialog = qobject_cast<QFileDialog*>(shown);
+            dialog->selectFile(target);
+            static_cast<QDialog*>(dialog)->accept();
+        });
+        button(*box, QStringLiteral("Save backup"))->click();
+    });
+    if (catalogSchema(path, password) != QStringLiteral("5")) {
+        qFatal("The unlock code was expected to save the catalog");
+    }
+    // Looked at from outside: restoring in this version would save the catalog as schema 5.
+    auto archiveKey = QSharedPointer<CompositeKey>::create();
+    archiveKey->addKey(QSharedPointer<PasswordKey>::create(recovery));
+    Database archive;
+    KeePass2Reader reader;
+    QFile file(target);
+    if (!file.open(QIODevice::ReadOnly) || !reader.readDatabase(&file, archiveKey, &archive)
+        || archive.rootGroup()->entries().size() != 1) {
+        qFatal("The offered backup can't be read");
+    }
+    const auto extracted = directory.filePath(QStringLiteral("extracted.kdbx"));
+    const auto bytes = archive.rootGroup()->entries().first()->attachments()->value(QStringLiteral("catalog.kdbx"));
+    QFile catalog(extracted);
+    if (!catalog.open(QIODevice::WriteOnly) || catalog.write(bytes) != bytes.size()) {
+        qFatal("The catalog in the backup could not be extracted");
+    }
+    catalog.close();
+    if (catalogSchema(extracted, password) != QStringLiteral("4")) {
+        qFatal("Version 1.2 could not open the offered backup");
+    }
+
+    // Nothing is offered again once the vault has the new schema.
+    lockVault(window);
+    answerPrompt(code);
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    button(window, QStringLiteral("Unlock vault"))->click();
+    if (!findButton(window, QStringLiteral("Lock vault")) || QApplication::activeModalWidget()) {
+        qFatal("An upgraded vault did not open quietly");
+    }
+}
+
 void saveScreenshots()
 {
     const auto target = qEnvironmentVariable("VAULTWERK_SCREENSHOT_DIR");
@@ -2173,6 +3520,8 @@ void saveScreenshots()
     navEntry(window, QStringLiteral("All items"))->click();
     credentials(window)->setCurrentRow(0);
     shoot(QStringLiteral("list-inspector"));
+    button(window, QStringLiteral("Settings"))->click();
+    shoot(QStringLiteral("settings"));
     navEntry(window, QStringLiteral("Security audit"))->click();
     shoot(QStringLiteral("audit"));
     navEntry(window, QStringLiteral("Key generator"))->click();
@@ -2198,6 +3547,1254 @@ void saveScreenshots()
     }
 }
 
+// A login keeps its earlier passwords, in the shared vault and in its own file. They are shown one at a time after the
+// Reveal approval, can be restored, and are gone from the dialog when the vault locks.
+void testPreviousPasswords()
+{
+    QTemporaryDir directory;
+    if (!directory.isValid()) {
+        qFatal("Test directory creation failed");
+    }
+    ProjectVault::ProjectVaultWidget window(directory.filePath(QStringLiteral("catalog.kdbx")));
+    window.resize(1280, 800);
+    window.show();
+    QApplication::processEvents();
+    const auto password = QStringLiteral("dummy-previous-password");
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    passwordField(window, QStringLiteral("Confirm master key"))->setText(password);
+    button(window, QStringLiteral("Create encrypted vault"))->click();
+    QApplication::processEvents();
+    const auto title = QStringLiteral("Previous passwords");
+    const auto first = QStringLiteral("dummy first value");
+    const auto second = QStringLiteral("dummy second value");
+
+    // Only a login has them.
+    navEntry(window, QStringLiteral("All items"))->click();
+    answerStore({password});
+    QTimer::singleShot(0, [] {
+        fillMetadata(QStringLiteral("Key"), QStringLiteral("API key"), {}, 0, QStringLiteral("Website"), {},
+                     QStringLiteral("dummy key value"));
+    });
+    button(window, QStringLiteral("New secret"))->click();
+    if (!findButton(window, QStringLiteral("Reveal")) || findButton(window, title)) {
+        qFatal("An API key is not shown, or offers previous passwords");
+    }
+
+    for (int tier = 0; tier <= 1; ++tier) {
+        const auto name = QStringLiteral("Login %1").arg(tier);
+        const auto own = tier == 0 ? password : QStringLiteral("dummy-own-login-password");
+        const auto select = [&window, &name] {
+            navEntry(window, QStringLiteral("All items"))->click();
+            auto* list = credentials(window);
+            for (int row = 0; row < list->count(); ++row) {
+                if (rowName(list, row) == name) {
+                    list->setCurrentRow(row);
+                    QApplication::processEvents();
+                    return;
+                }
+            }
+            qFatal("List row missing: %s", qPrintable(name));
+        };
+        const auto open = [&](const std::function<void(QDialog*)>& action) {
+            bool opened = false;
+            answerPrompt(own, [&] {
+                whenShown(modal(title), [&opened, &action](QWidget* shown) {
+                    opened = true;
+                    action(qobject_cast<QDialog*>(shown));
+                });
+            });
+            button(window, title)->click();
+            QApplication::processEvents();
+            if (!opened) {
+                qFatal("The previous passwords did not open");
+            }
+        };
+
+        // The form only makes Standard logins; one with its own file was another kind of item before.
+        ProjectVault::CatalogRecord login;
+        login.name = name;
+        login.type = QStringLiteral("Password");
+        login.isAccount = true;
+        login.username = QStringLiteral("user@example.test");
+        login.protection = tier == 0 ? QStringLiteral("Standard") : QStringLiteral("Independent vault");
+        ProjectVault::ProjectVaultWidgetTestAccess::saveRecord(window, login);
+        select();
+        answerStore(tier == 0 ? QStringList{own} : QStringList{own, own});
+        QTimer::singleShot(0, [&first] {
+            auto* dialog = recordDialog();
+            field<QPlainTextEdit>(dialog, "recordValue")->setPlainText(first);
+            saveDialog(dialog);
+        });
+        button(window, QStringLiteral("Edit"))->click();
+        answerPrompt(own);
+        button(window, title)->click();
+        if (!labelWithText(window, QStringLiteral("No previous passwords are stored yet."))) {
+            qFatal("A new login does not say that it has no previous passwords");
+        }
+        answerStore({own});
+        QTimer::singleShot(0, [&second] {
+            auto* dialog = recordDialog();
+            field<QPlainTextEdit>(dialog, "recordValue")->setPlainText(second);
+            saveDialog(dialog);
+        });
+        button(window, QStringLiteral("Edit"))->click();
+
+        open([&](QDialog* dialog) {
+            if (widgetTreeContains(*dialog, first)) {
+                qFatal("A previous password is shown before it is asked for");
+            }
+            button(*dialog, QStringLiteral("Show"))->click();
+            if (!widgetTreeContains(*dialog, first) || findButton(*dialog, QStringLiteral("Show"))) {
+                qFatal("The previous password is not shown, or is not the only one");
+            }
+            button(*dialog, QStringLiteral("Hide"))->click();
+            if (widgetTreeContains(*dialog, first)) {
+                qFatal("The previous password was not hidden");
+            }
+            button(*dialog, QStringLiteral("Show"))->click();
+            auto* expiry = dialog->findChild<QTimer*>(QStringLiteral("previousExpiry"));
+            if (!expiry || !expiry->isActive()) {
+                qFatal("A shown previous password stays visible");
+            }
+            expiry->start(0);
+            QApplication::processEvents();
+            if (widgetTreeContains(*dialog, first)) {
+                qFatal("The previous password was not hidden in time");
+            }
+            answerStore({own});
+            button(*dialog, QStringLiteral("Restore"))->click();
+        });
+        answerPrompt(own);
+        button(window, QStringLiteral("Reveal"))->click();
+        if (!widgetTreeContains(window, first)) {
+            qFatal("The previous password was not restored");
+        }
+
+        open([&](QDialog* dialog) {
+            button(*dialog, QStringLiteral("Show"))->click();
+            if (!widgetTreeContains(*dialog, second)) {
+                qFatal("Restoring did not keep the password it replaced");
+            }
+            emit qApp->applicationStateChanged(Qt::ApplicationInactive);
+            if (widgetTreeContains(*dialog, second)
+                || dialog->findChild<QTimer*>(QStringLiteral("previousExpiry"))->isActive()) {
+                qFatal("Leaving the app kept a previous password visible");
+            }
+            button(*dialog, QStringLiteral("Show"))->click();
+            lockVault(window);
+            if (dialog->isVisible() || widgetTreeContains(*dialog, second)) {
+                qFatal("Locking left a previous password in the dialog");
+            }
+        });
+        if (findButton(window, QStringLiteral("Lock vault"))) {
+            qFatal("The vault did not lock over the previous passwords");
+        }
+        passwordField(window, QStringLiteral("Master key"))->setText(password);
+        button(window, QStringLiteral("Unlock vault"))->click();
+        QApplication::processEvents();
+    }
+}
+
+// With the browser connection on, the window locks as before while the session keeps the vault for the browser.
+// Always gives the PIN of turnBrowserOn().
+class PinPrompt final : public ProjectVault::BrowserPrompt
+{
+public:
+    std::optional<QString> pin(const ProjectVault::ApprovalRequest&, const QString&) override
+    {
+        return QStringLiteral("402718");
+    }
+    std::optional<QString> masterPassword(const QString&, const QString&) override
+    {
+        return std::nullopt;
+    }
+    std::optional<QString> ownPassword(const ProjectVault::ApprovalRequest&, const QString&) override
+    {
+        return std::nullopt;
+    }
+    void dismiss() override
+    {
+    }
+};
+
+// What the browser saves while the window is open and unlocked, with the browser connection on.
+void testBrowserSaves(ProjectVault::ProjectVaultWidget& window)
+{
+    using Access = ProjectVault::ProjectVaultWidgetTestAccess;
+    const auto check = [](bool condition, const char* context) {
+        if (!condition) {
+            qFatal("Browser save regression: %s", context);
+        }
+    };
+    QString error;
+    const QByteArray token("dummy-window-pairing-token");
+    auto& store = Access::store(window);
+    check(store.saveBrowserAccess(ProjectVault::withBrowser(store.browserAccess(), QStringLiteral("Test"), token), error),
+          "pairing");
+    FakeHello hello;
+    PinPrompt prompt;
+    ProjectVault::BrowserBroker broker(window.session(), hello, prompt);
+    const auto save = [&](const QString& username, const QString& password) {
+        QJsonObject answer;
+        broker.handle(1,
+                      {{QStringLiteral("v"), 1},
+                       {QStringLiteral("id"), 1},
+                       {QStringLiteral("type"), QStringLiteral("save")},
+                       {QStringLiteral("token"), QString::fromLatin1(token.toBase64())},
+                       {QStringLiteral("origin"), QStringLiteral("https://saved.example.com")},
+                       {QStringLiteral("username"), username},
+                       {QStringLiteral("password"), password}},
+                      [&answer](const QJsonObject& reply) { answer = reply; });
+        return answer.value(QStringLiteral("ok")).toBool() ? answer.value(QStringLiteral("result")).toString()
+                                                           : answer.value(QStringLiteral("error")).toString();
+    };
+    const auto rows = [&window] {
+        QStringList names;
+        auto* list = credentials(window);
+        for (int row = 0; row < list->count(); ++row) {
+            names.append(rowName(list, row));
+        }
+        return names;
+    };
+    const auto title = [&window] { return window.findChild<QLabel*>(QStringLiteral("recordTitle"))->text(); };
+    const auto host = QStringLiteral("saved.example.com");
+    const auto user = QStringLiteral("browser user");
+
+    navEntry(window, QStringLiteral("All items"))->click();
+    const auto before = rows();
+    const auto selected = title();
+    check(!before.contains(host), "nothing was saved before");
+    check(save(user, QStringLiteral("dummy browser value")) == QStringLiteral("saved"), "save a new login");
+    check(rows().size() == before.size() + 1 && rows().contains(host), "the new login appears in the open window");
+    check(title() == selected, "the selected item stays selected");
+
+    // On another page the window stays there.
+    navEntry(window, QStringLiteral("Security audit"))->click();
+    check(save(QStringLiteral("second user"), QStringLiteral("dummy browser value")) == QStringLiteral("saved"),
+          "save from another page");
+    check(navEntry(window, QStringLiteral("Security audit"))->isChecked(), "the page stays open");
+    navEntry(window, QStringLiteral("All items"))->click();
+    check(rows().size() == before.size() + 2, "both are listed");
+
+    // While the login is being edited the browser has to wait, and afterwards both changes are there.
+    auto* list = credentials(window);
+    for (int row = 0; row < list->count(); ++row) {
+        if (rowName(list, row) == host && rowSubtitle(list, row).contains(user)) {
+            list->setCurrentRow(row);
+        }
+    }
+    check(title() == host, "select the saved login");
+    QString during;
+    QTimer::singleShot(0, [&] {
+        auto* dialog = recordDialog();
+        field<QLineEdit>(dialog, "recordName")->setText(QStringLiteral("Edited meanwhile"));
+        during = save(user, QStringLiteral("dummy second value"));
+        saveDialog(dialog);
+    });
+    button(window, QStringLiteral("Edit"))->click();
+    QApplication::processEvents();
+    check(during == QStringLiteral("busy"), "a save waits for an open dialog");
+    check(rows().contains(QStringLiteral("Edited meanwhile")), "the edit is saved");
+    check(save(user, QStringLiteral("dummy second value")) == QStringLiteral("updated"), "the save works afterwards");
+    check(rows().contains(QStringLiteral("Edited meanwhile")) && title() == QStringLiteral("Edited meanwhile"),
+          "the edit is kept by the save");
+    for (const auto& record : Access::records(window)) {
+        if (record.name == QStringLiteral("Edited meanwhile")) {
+            check(record.rotated == QDate::currentDate().toString(Qt::ISODate), "the window has the updated date");
+        }
+    }
+}
+
+void testBrowserSession()
+{
+    using Access = ProjectVault::ProjectVaultWidgetTestAccess;
+    QTemporaryDir directory;
+    if (!directory.isValid()) {
+        qFatal("Test directory creation failed");
+    }
+    const auto check = [](bool condition, const char* context) {
+        if (!condition) {
+            qFatal("Browser session regression: %s", context);
+        }
+    };
+    const auto path = directory.filePath(QStringLiteral("catalog.kdbx"));
+    ProjectVault::ProjectVaultWidget window(path);
+    auto* hello = Access::useFakeHello(window);
+    int exits = 0;
+    Access::useTray(window, &exits);
+    window.resize(1280, 800);
+    window.show();
+    QApplication::processEvents();
+    const auto password = QStringLiteral("dummy-browser-session-password");
+    auto& session = window.session();
+    const auto open = [&window] { return findButton(window, QStringLiteral("Lock vault")) != nullptr; };
+    const auto unlock = [&](const QString& typed) {
+        passwordField(window, QStringLiteral("Master key"))->setText(typed);
+        button(window, QStringLiteral("Unlock vault"))->click();
+        QApplication::processEvents();
+        return open();
+    };
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    passwordField(window, QStringLiteral("Confirm master key"))->setText(password);
+    button(window, QStringLiteral("Create encrypted vault"))->click();
+    QApplication::processEvents();
+
+    // Off: locking closes the vault, and there is no tray icon.
+    check(!session.store() && !Access::tray(window), "a vault without a PIN is not for the browser");
+    lockVault(window);
+    check(!session.held(), "locking keeps nothing while the connection is off");
+    check(unlock(password), "unlock without a kept vault");
+
+    Access::turnBrowserOn(window);
+    check(session.store() == &Access::store(window) && Access::tray(window), "the PIN turns the connection on");
+    ProjectVault::CatalogRecord login;
+    login.name = QStringLiteral("Example");
+    login.type = QStringLiteral("Password");
+    login.isAccount = true;
+    Access::saveRecord(window, login);
+
+    lockVault(window);
+    check(!open() && !Access::store(window).isOpen() && Access::records(window).isEmpty(), "the window is locked");
+    check(session.held() && session.store() == session.held() && session.held()->records().size() == 1,
+          "the browser can still use the vault");
+
+    // The window asks for the master password all the same.
+    auto* held = session.held();
+    check(!unlock(QStringLiteral("dummy-wrong-password")) && session.held() == held && held->isOpen(),
+          "a wrong password leaves the kept vault alone");
+    check(anyLabelContains(window, QStringLiteral("Could not unlock")), "a wrong password is reported");
+    check(unlock(password) && !session.held() && session.store() == &Access::store(window)
+              && Access::records(window).size() == 1,
+          "the right password takes the kept vault back");
+    auto record = Access::records(window).first();
+    record.notes = QStringLiteral("saved after taking it back");
+    Access::saveRecord(window, record);
+
+    // The time starts at the master password; when it is over, the window goes on.
+    session.limitMs = 1;
+    lockVault(window);
+    check(unlock(password), "unlock with a short time");
+    QTest::qWait(50);
+    check(!session.store() && open() && Access::store(window).isOpen(), "the window outlives the browser's time");
+    lockVault(window);
+    check(!session.held(), "nothing is kept after the time");
+    session.limitMs = 60 * 60 * 1000;
+    check(unlock(password) && session.store(), "the next unlock starts the time again");
+
+    testBrowserSaves(window);
+
+    // The Unlock factors count as before. A cancelled Hello or a wrong key leaves the kept vault where it is.
+    const auto recovery = turnOnHello(window, password);
+    lockVault(window);
+    check(session.held() && session.held()->isProtected(), "a protected vault is kept too");
+    hello->cancel = true;
+    check(!unlock(password) && session.held(), "a cancelled Windows Hello leaves the kept vault");
+    hello->cancel = false;
+    check(!unlock(QStringLiteral("dummy-wrong-password")) && session.held(), "Hello does not replace the password");
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    answerPrompt(QString(QStringLiteral("AB")).repeated(32));
+    button(window, QStringLiteral("Use recovery key"))->click();
+    QApplication::processEvents();
+    check(!open() && session.held(), "a wrong recovery key leaves the kept vault");
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    answerPrompt(recovery);
+    button(window, QStringLiteral("Use recovery key"))->click();
+    QApplication::processEvents();
+    check(open(), "the recovery key takes the kept vault back");
+    lockVault(window);
+    const auto prompts = hello->prompts;
+    check(unlock(password) && hello->prompts == prompts + 1, "Windows Hello takes the kept vault back");
+
+    // The unlock code: a wrong one gives the vault back to the session, and a lock during the prompt closes it.
+    const auto seed = ProjectVault::Authenticator::newSeed();
+    const auto then = QDateTime::currentSecsSinceEpoch() - 60;
+    const auto recoveryCode = ProjectVault::Authenticator::newRecoveryCode();
+    Access::enrollAuthenticator(window, seed, recoveryCode, currentCode(seed, then), then);
+    QString error;
+    check(Access::store(window).saveSignInPolicy(
+              ProjectVault::withFactor(Access::store(window).signInPolicy(), ProjectVault::GatedAction::Unlock,
+                                       ProjectVault::Factor::Authenticator, true),
+              error),
+          "ask for a code at unlock");
+    lockVault(window);
+    answerPrompt(QStringLiteral("not a code"));
+    check(!unlock(password) && session.held() && session.held()->isSealed() && !Access::store(window).isOpen(),
+          "a wrong unlock code gives the vault back");
+    whenShown(inputPrompt(), [&session](QWidget*) { session.lockAll(); });
+    check(!unlock(password) && !session.held() && !Access::store(window).isOpen(),
+          "locking the computer during the unlock code closes the vault");
+    // Not the six-digit code: a slow run could reach the next one before it is checked.
+    answerPrompt(recoveryCode);
+    check(unlock(password), "unlock with a code");
+    check(session.store(), "unlocking after everything was locked starts the time");
+
+    // Closing the window locks and hides it. The tray menu brings it back, locks everything, or ends the application.
+    check(!window.close() && window.isHidden() && session.held() && exits == 0, "closing leaves Vaultwerk in the tray");
+    const auto trayAction = [&window](const QString& text) {
+        for (auto* action : Access::tray(window)->contextMenu()->actions()) {
+            if (action->text() == text) {
+                action->trigger();
+                return;
+            }
+        }
+        qFatal("Tray action missing: %s", qPrintable(text));
+    };
+    trayAction(QStringLiteral("Open Vaultwerk"));
+    check(window.isVisible() && !open() && session.held(), "the tray opens the locked window");
+    held = session.held();
+    trayAction(QStringLiteral("Lock now"));
+    check(!session.held() && !session.store() && !held->isOpen() && Access::tray(window), "Lock now closes the kept vault");
+    answerPrompt(recoveryCode);
+    check(unlock(password), "unlock after Lock now");
+    trayAction(QStringLiteral("Quit"));
+    check(window.isHidden() && exits == 1 && !session.held() && !Access::store(window).isOpen(), "Quit really ends it");
+}
+
+// Settings > Browser and the guide for leaving Google, with a private registry path and data folder.
+void testBrowserSettings()
+{
+    using namespace ProjectVault;
+    using Access = ProjectVaultWidgetTestAccess;
+    const auto check = [](bool condition, const char* context) {
+        if (!condition) {
+            qFatal("Browser settings regression: %s", context);
+        }
+    };
+    QStandardPaths::setTestModeEnabled(true);
+    const auto root = QStringLiteral("Software\\VaultwerkTest-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const auto manifest = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)
+                          + QStringLiteral("/Vaultwerk/browser/com.vaultwerk.bridge.json");
+    QFile::remove(manifest);
+    const auto content = [&manifest] {
+        QFile file(manifest);
+        return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+    };
+    const auto anyRegistered = [&root] {
+        return std::any_of(std::begin(AllBrowsers), std::end(AllBrowsers),
+                           [&root](Browser browser) { return isRegistered(browser, root); });
+    };
+    QTemporaryDir directory;
+    const QDir folder(directory.path());
+    const auto touch = [&folder](const QString& name) {
+        QFile file(folder.filePath(name));
+        if (!folder.mkpath(QFileInfo(file).absolutePath()) || !file.open(QIODevice::WriteOnly)) {
+            qFatal("Test file creation failed");
+        }
+    };
+    check(folder.mkpath(QStringLiteral("program")), "program folder");
+    const auto program = folder.filePath(QStringLiteral("program"));
+    const auto bridge = QDir(program).filePath(QStringLiteral("vaultwerk-bridge.exe"));
+    const auto path = folder.filePath(QStringLiteral("catalog.kdbx"));
+    const auto password = QStringLiteral("dummy-browser-settings-password");
+    const auto pin = QStringLiteral("402718");
+    ProjectVaultWidget window(path);
+    Access::useFakeHello(window);
+    Access::useProgram(window, root, program);
+    int exits = 0;
+    Access::useTray(window, &exits);
+    window.show();
+    window.resize(980, 640);
+    QApplication::processEvents();
+    // On a busy PC the steps between two unlocks can take longer than the two minutes without a key press.
+    window.findChild<QTimer*>(QStringLiteral("vaultIdleTimer"))->setInterval(60 * 60 * 1000);
+    auto& session = window.session();
+    const auto access = [&window] { return Access::store(window).browserAccess(); };
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    passwordField(window, QStringLiteral("Confirm master key"))->setText(password);
+    button(window, QStringLiteral("Create encrypted vault"))->click();
+    QApplication::processEvents();
+    button(window, QStringLiteral("Settings"))->click();
+    auto* statusLabel = window.findChild<QLabel*>(QStringLiteral("browserStatus"));
+    check(statusLabel, "the Browser card");
+    auto* card = statusLabel->parentWidget();
+    check(anyLabelContains(*card, QStringLiteral("While Vaultwerk is unlocked for the browser, its key stays in memory for "
+                                                 "up to 4 hours. Filling a password asks for the Vaultwerk PIN and Windows "
+                                                 "Hello, not for the Authenticator code. Filling only a user name, or a 2FA "
+                                                 "code within 60 seconds after its password, does not ask.")),
+          "the card says what turning on means");
+    const auto shared = QStringLiteral("Someone who uses your Windows account can change the extension's files, or load a "
+                                       "false one, and collect passwords you fill or type afterwards. They can't open the "
+                                       "vault with that. The only full protection is a separate Windows account for them, "
+                                       "without administrator rights.");
+    check(anyLabelContains(*card, shared), "the card warns about people who share the Windows account");
+    const auto turnOn = QStringLiteral("Turn on the browser connection");
+    const auto turnOff = QStringLiteral("Turn off the browser connection");
+    const auto changePin = QStringLiteral("Change PIN");
+    const auto status = [statusLabel] { return statusLabel->text(); };
+    const auto isOff = [&] {
+        return !session.isEnabled() && !hasPin(access()) && !anyRegistered() && !QFile::exists(manifest)
+               && findButton(*card, turnOn) && !findButton(*card, changePin) && !findButton(*card, QStringLiteral("Lock now"))
+               && status() == QStringLiteral("Off.");
+    };
+    check(isOff(), "it is off by default");
+    const auto expectWarning = [](const QString& title, QString* said) {
+        whenShown(modal(title), [said](QWidget* shown) {
+            auto* notice = qobject_cast<QMessageBox*>(shown);
+            if (!notice) {
+                qFatal("A message was expected");
+            }
+            *said = notice->text();
+            notice->accept();
+        });
+    };
+
+    // Without the helper there is nothing to register.
+    QString said;
+    expectWarning(turnOn, &said);
+    button(*card, turnOn)->click();
+    check(said.contains(QStringLiteral("vaultwerk-bridge.exe")) && isOff(), "a missing helper is reported");
+    touch(QStringLiteral("program/vaultwerk-bridge.exe"));
+
+    // The master password comes first.
+    answerPrompt(QStringLiteral("dummy-wrong-password"), [&] { expectWarning(turnOn, &said); });
+    button(*card, turnOn)->click();
+    check(isOff(), "a wrong master password turns nothing on");
+
+    // The PIN dialog says what is wrong until everything is right. `answer` fills it in and ends it.
+    const auto answerPin = [&](const QString& title, const std::function<void(QDialog*)>& answer) {
+        answerPrompt(password, [=] {
+            whenShown(modal(title), [=](QWidget* shown) {
+                if (qobject_cast<QInputDialog*>(shown)) {
+                    qFatal("The PIN dialog did not open");
+                }
+                check(shown->width() <= 980 && shown->height() <= 640, "the dialog fits");
+                for (const auto* text : shown->findChildren<QLabel*>()) {
+                    check(text->height() >= text->heightForWidth(text->width()), "the dialog cuts nothing");
+                }
+                answer(static_cast<QDialog*>(shown));
+            });
+        });
+    };
+    const auto type = [](QDialog* dialog, const QString& first, const QString& second) {
+        auto* one = field<QLineEdit>(dialog, "browserPin");
+        auto* two = field<QLineEdit>(dialog, "browserPinAgain");
+        if (one->echoMode() != QLineEdit::Password || two->echoMode() != QLineEdit::Password
+            || one->accessibleName().isEmpty() || two->accessibleName().isEmpty()) {
+            qFatal("The PIN fields are visible or have no name");
+        }
+        one->setText(first);
+        two->setText(second);
+    };
+    const auto problemAfter = [](QDialog* dialog, const QString& accept) {
+        button(*dialog, accept)->click();
+        if (!dialog->isVisible()) {
+            qFatal("The PIN dialog accepted a wrong entry");
+        }
+        return field<QLabel>(dialog, "browserPinProblem")->text();
+    };
+    const auto pick = [](QDialog* dialog, const QStringList& names) {
+        for (const auto& name : names) {
+            field<QCheckBox>(dialog, qPrintable(QStringLiteral("browser") + name))->setChecked(true);
+        }
+    };
+    const auto complete = [&](QDialog* dialog) {
+        type(dialog, pin, pin);
+        pick(dialog, {QStringLiteral("Chrome"), QStringLiteral("Brave")});
+        button(*dialog, QStringLiteral("Turn on"))->click();
+    };
+    answerPin(turnOn, [&](QDialog* dialog) {
+        const auto accept = QStringLiteral("Turn on");
+        check(anyLabelContains(*dialog, QStringLiteral("For someone who knows your Windows PIN, this PIN is the real barrier. "
+                                                       "Don't use your Windows PIN or a birthday.")),
+              "the PIN dialog says what the PIN is for");
+        pick(dialog, {QStringLiteral("Chrome")});
+        type(dialog, QStringLiteral("4027"), QStringLiteral("4027"));
+        check(problemAfter(dialog, accept) == QStringLiteral("Use at least 6 digits."), "a short PIN");
+        type(dialog, QStringLiteral("123456"), QStringLiteral("123456"));
+        check(problemAfter(dialog, accept) == QStringLiteral("Choose digits that are not all the same or in a row."),
+              "an easy PIN");
+        type(dialog, pin, QStringLiteral("402719"));
+        check(problemAfter(dialog, accept) == QStringLiteral("The two PINs are not the same."), "two different PINs");
+        field<QCheckBox>(dialog, "browserChrome")->setChecked(false);
+        type(dialog, pin, pin);
+        check(problemAfter(dialog, accept) == QStringLiteral("Choose at least one browser."), "no browser");
+        button(*dialog, QStringLiteral("Cancel"))->click();
+    });
+    button(*card, turnOn)->click();
+    check(isOff(), "cancelling turns nothing on");
+    // Locking closes the dialog.
+    answerPin(turnOn, [&](QDialog* dialog) {
+        type(dialog, pin, pin);
+        lockVault(window);
+        check(!dialog->isVisible() && field<QLineEdit>(dialog, "browserPin")->text().isEmpty(), "a lock ends the PIN dialog");
+    });
+    button(*card, turnOn)->click();
+    const auto unlock = [&] {
+        passwordField(window, QStringLiteral("Master key"))->setText(password);
+        button(window, QStringLiteral("Unlock vault"))->click();
+        QApplication::processEvents();
+        button(window, QStringLiteral("Settings"))->click();
+    };
+    check(!session.isEnabled() && !anyRegistered(), "a lock turns nothing on");
+    unlock();
+    check(isOff(), "still off after the lock");
+
+    // Nothing stays half on: Windows refuses the entry, or the vault can't be saved.
+    Access::useProgram(window, QStringLiteral("Software\\") + QString(300, QLatin1Char('x')), program);
+    answerPin(turnOn, [&](QDialog* dialog) {
+        expectWarning(turnOn, &said);
+        complete(dialog);
+    });
+    button(*card, turnOn)->click();
+    Access::useProgram(window, root, program);
+    check(said.contains(QStringLiteral("could not be registered")) && isOff(), "a refused registration");
+    {
+        // Open without letting others replace it.
+        QFile held(path);
+        check(held.open(QIODevice::ReadOnly), "hold the catalog file");
+        said.clear();
+        answerPin(turnOn, [&](QDialog* dialog) {
+            expectWarning(turnOn, &said);
+            complete(dialog);
+        });
+        button(*card, turnOn)->click();
+        check(!said.isEmpty() && isOff(), "a vault that can't be saved");
+    }
+
+    answerPin(turnOn, complete);
+    button(*card, turnOn)->click();
+    check(session.isEnabled() && session.store() && pinMatches(access(), pin) && Access::tray(window), "turned on");
+    check(isRegistered(Browser::Chrome, root) && !isRegistered(Browser::Edge, root) && isRegistered(Browser::Brave, root)
+              && content() == hostManifest(bridge),
+          "the chosen browsers are registered with this program's helper");
+    check(status() == QStringLiteral("On. Registered for: Chrome, Brave.") && findButton(*card, turnOff)
+              && !findButton(*card, turnOn),
+          "the card shows that it is on");
+
+    // What a browser changes appears at once.
+    const QByteArray token("dummy-settings-token");
+    QString error;
+    const auto save = [&](const QJsonObject& next) {
+        check(Access::store(window).saveBrowserAccess(next, error), "save the browser data");
+        session.notifyAccessChanged();
+        QApplication::processEvents();
+    };
+    check(anyLabelContains(*card, QStringLiteral("No browser is connected yet.")), "no browser is paired");
+    save(withNever(withBrowser(withBrowser(access(), QStringLiteral("Chrome"), token), QString(400, QLatin1Char('W')),
+                               QByteArray("dummy-other-token")),
+                   QStringLiteral("never.example.com"), true));
+    const auto removeChrome = QStringLiteral("Remove the browser Chrome");
+    const auto removeSite = QStringLiteral("Remove the site never.example.com");
+    check(findButton(*card, removeChrome) && findButton(*card, removeSite), "both can be removed");
+    check(anyLabelContains(*card, QLocale().toString(QDate::currentDate(), QLocale::ShortFormat)), "since when it is paired");
+
+    // At the smallest size and in both themes nothing is cut off, whatever a browser calls itself.
+    touch(QStringLiteral("program/extension/manifest.json"));
+    button(window, QStringLiteral("Settings"))->click();
+    for (int theme = 0; theme < 2; ++theme) {
+        QApplication::processEvents();
+        auto* body = window.findChild<QWidget*>(QStringLiteral("settingsBody"));
+        check(window.width() == 980 && body->width() <= body->parentWidget()->width(), "the page fits the window");
+        for (auto* child : card->findChildren<QWidget*>()) {
+            if (!child->isVisible()) {
+                continue;
+            }
+            const QRect at(child->mapTo(card, QPoint()), child->size());
+            const auto* text = qobject_cast<QLabel*>(child);
+            if (!card->rect().contains(at) || (qobject_cast<QPushButton*>(child) && child->width() < child->sizeHint().width())
+                || (text && text->wordWrap() && child->height() < text->heightForWidth(child->width()))) {
+                qFatal("The Browser card cuts off %s", qPrintable(child->accessibleName() + child->objectName()));
+            }
+            if (child->focusPolicy() != Qt::NoFocus && qobject_cast<QPushButton*>(child)
+                && !(child->focusPolicy() & Qt::TabFocus)) {
+                qFatal("A button of the Browser card can't be reached with the keyboard");
+            }
+        }
+        auto* toggle = findButton(window, QStringLiteral("Switch to dark mode"));
+        (toggle ? toggle : button(window, QStringLiteral("Switch to light mode")))->click();
+    }
+
+    // The extension's folder.
+    auto* shown = card->findChild<QLineEdit*>(QStringLiteral("extensionFolder"));
+    check(shown && shown->isVisible() && shown->isReadOnly()
+              && shown->text() == QDir::toNativeSeparators(QDir(program).filePath(QStringLiteral("extension"))),
+          "the folder of the extension");
+    check(anyLabelContains(*card, QStringLiteral("Developer mode")) && anyLabelContains(*card, QStringLiteral("Load unpacked")),
+          "how to install the extension");
+    QUrl opened;
+    Access::setFolderOpener(window, [&opened](const QUrl& url) { opened = url; });
+    button(*card, QStringLiteral("Open folder"))->click();
+    check(opened == QUrl::fromLocalFile(QDir(program).filePath(QStringLiteral("extension"))), "Open folder opens it");
+    check(QFile::remove(QDir(program).filePath(QStringLiteral("extension/manifest.json"))), "remove the extension");
+    button(window, QStringLiteral("Settings"))->click();
+    check(!shown->isVisible() && !findButton(*card, QStringLiteral("Open folder"))
+              && anyLabelContains(*card, QStringLiteral("The extension is missing")),
+          "a missing extension is reported");
+
+    // Removing: the browser loses its access at once, and the focus stays in the card.
+    FakeHello hello;
+    PinPrompt prompt;
+    BrowserBroker broker(session, hello, prompt);
+    const auto ask = [&] {
+        QJsonObject answer;
+        broker.handle(1,
+                      {{QStringLiteral("v"), 1},
+                       {QStringLiteral("id"), 1},
+                       {QStringLiteral("type"), QStringLiteral("find")},
+                       {QStringLiteral("token"), QString::fromLatin1(token.toBase64())},
+                       {QStringLiteral("origin"), QStringLiteral("https://example.com")},
+                       {QStringLiteral("tab"), 1}},
+                      [&answer](const QJsonObject& reply) { answer = reply; });
+        return answer.value(QStringLiteral("error")).toString();
+    };
+    check(ask().isEmpty(), "the paired browser is answered");
+    button(*card, removeChrome)->setFocus();
+    button(*card, removeChrome)->click();
+    QApplication::processEvents();
+    check(ask() == QStringLiteral("notPaired") && pairedBrowsers(access()).size() == 1 && !findButton(*card, removeChrome),
+          "the removed browser has no access");
+    const auto* focused = qobject_cast<QPushButton*>(window.focusWidget());
+    check(focused && card->isAncestorOf(focused) && focused->text() == QStringLiteral("Remove"),
+          "the focus goes to the next Remove button");
+    button(*card, removeSite)->click();
+    QApplication::processEvents();
+    check(neverSites(access()).isEmpty() && !findButton(*card, removeSite), "the site is removed");
+
+    // A new PIN needs the master password.
+    const auto pinTitle = QStringLiteral("Change the Vaultwerk PIN");
+    const auto second = QStringLiteral("918273");
+    answerPrompt(QStringLiteral("dummy-wrong-password"), [&] { expectWarning(pinTitle, &said); });
+    button(*card, changePin)->click();
+    check(pinMatches(access(), pin), "a wrong master password keeps the PIN");
+    answerPin(pinTitle, [&](QDialog* dialog) {
+        check(!dialog->findChild<QCheckBox*>(), "a new PIN asks for no browser");
+        type(dialog, second, second);
+        button(*dialog, QStringLiteral("Change"))->click();
+    });
+    button(*card, changePin)->click();
+    check(pinMatches(access(), second) && !pinMatches(access(), pin) && pairedBrowsers(access()).size() == 1
+              && session.isEnabled(),
+          "the PIN is changed, and nothing else");
+
+    // At the next unlock the entries name this program again, but only for the vault in the usual place.
+    const auto old = QStringLiteral("C:/Old place/vaultwerk-bridge.exe");
+    check(registerBrowser(Browser::Chrome, old, error, root), "an entry of the old place");
+    button(*card, QStringLiteral("Lock now"))->click();
+    QApplication::processEvents();
+    check(!session.held() && !session.store() && findButton(window, QStringLiteral("Unlock vault")), "Lock now locks all");
+    // The application's own event loop does this by itself.
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    check(pairedBrowsers(Access::store(window).browserAccess()).isEmpty()
+              && !widgetTreeContains(window, QString(400, QLatin1Char('W'))),
+          "the locked window shows no browser");
+    // Started with --data-directory: no connection, although the vault has a PIN and a paired browser.
+    Access::allowBrowsers(window, false);
+    unlock();
+    const auto offer = [&] { return findButton(*card, turnOn); };
+    check(content() == hostManifest(old), "a copy with its own data directory leaves the entries alone");
+    check(!session.isEnabled() && !session.store() && !Access::tray(window) && offer() && !offer()->isEnabled()
+              && !findButton(*card, changePin) && !findButton(*card, removeChrome),
+          "such a copy has no connection, and can't turn it on");
+    check(status()
+              == QStringLiteral("Not available here, because this Vaultwerk was started with --data-directory. Browsers "
+                                "connect only to the Vaultwerk with your usual vault."),
+          "it says why");
+    lockVault(window);
+    check(!session.held(), "such a copy keeps nothing");
+    Access::allowBrowsers(window, true);
+    unlock();
+    check(content() == hostManifest(bridge) && !isRegistered(Browser::Edge, root), "the entries are put right");
+    window.setBrowserTaken(true);
+    check(status()
+              == QStringLiteral("On, but another Vaultwerk has the browser connection. Quit that one, then lock and unlock "
+                                "this vault."),
+          "another Vaultwerk has the connection");
+    window.setBrowserTaken(false);
+    check(status() == QStringLiteral("On. Registered for: Chrome, Brave."), "the connection is back");
+
+    // Other browsers, with everything else kept.
+    const auto changeTitle = QStringLiteral("Change browsers");
+    const auto kept = access();
+    const auto ticked = [](QDialog* dialog) {
+        QStringList names;
+        for (const auto* box : dialog->findChildren<QCheckBox*>()) {
+            if (box->isChecked()) {
+                names.append(box->text());
+            }
+        }
+        return names;
+    };
+    int changes = 0;
+    QObject::connect(&session, &VaultSession::browsersChanged, &window, [&changes] { ++changes; });
+    answerPrompt(QStringLiteral("dummy-wrong-password"), [&] { expectWarning(changeTitle, &said); });
+    button(*card, changeTitle)->click();
+    answerPin(changeTitle, [&](QDialog* dialog) {
+        check(ticked(dialog) == QStringList({QStringLiteral("Chrome"), QStringLiteral("Brave")}), "the present browsers");
+        check(!dialog->findChild<QLineEdit*>(), "no PIN is asked for");
+        field<QCheckBox>(dialog, "browserChrome")->setChecked(false);
+        field<QCheckBox>(dialog, "browserBrave")->setChecked(false);
+        button(*dialog, QStringLiteral("Change"))->click();
+        check(dialog->isVisible()
+                  && field<QLabel>(dialog, "browserProblem")->text() == QStringLiteral("Choose at least one browser."),
+              "one is needed");
+        button(*dialog, QStringLiteral("Cancel"))->click();
+    });
+    button(*card, changeTitle)->click();
+    check(isRegistered(Browser::Chrome, root) && isRegistered(Browser::Brave, root) && changes == 0, "cancelled");
+    const auto toEdge = [&](QDialog* dialog) {
+        field<QCheckBox>(dialog, "browserChrome")->setChecked(false);
+        field<QCheckBox>(dialog, "browserEdge")->setChecked(true);
+        button(*dialog, QStringLiteral("Change"))->click();
+    };
+    {
+        // Open without letting others replace it.
+        QFile held(manifest);
+        check(held.open(QIODevice::ReadOnly), "hold the browser file");
+        said.clear();
+        answerPin(changeTitle, [&](QDialog* dialog) {
+            expectWarning(changeTitle, &said);
+            toEdge(dialog);
+        });
+        button(*card, changeTitle)->click();
+    }
+    check(said.contains(QStringLiteral("could not be written")) && isRegistered(Browser::Chrome, root)
+              && !isRegistered(Browser::Edge, root) && isRegistered(Browser::Brave, root)
+              && content() == hostManifest(bridge) && changes == 0,
+          "a failure changes nothing");
+    answerPin(changeTitle, toEdge);
+    button(*card, changeTitle)->click();
+    check(!isRegistered(Browser::Chrome, root) && isRegistered(Browser::Edge, root) && isRegistered(Browser::Brave, root)
+              && changes == 1 && status() == QStringLiteral("On. Registered for: Edge, Brave."),
+          "the browsers are changed");
+    check(access() == kept && session.isEnabled(), "the PIN, the paired browsers and the sites are kept");
+    for (const auto browser : {Browser::Edge, Browser::Brave}) {
+        unregisterBrowser(browser, root);
+    }
+    button(window, QStringLiteral("Settings"))->click();
+    check(status() == QStringLiteral("On, but no browser is registered. Choose one with Change browsers."), "none is left");
+    check(registerBrowser(Browser::Edge, bridge, error, root), "register one again");
+
+    // Off: everything is forgotten, after a question.
+    save(withNever(access(), QStringLiteral("stays.example.com"), true));
+    const auto answerOff = [&](QMessageBox::StandardButton answer) {
+        whenShown(modal(turnOff), [answer](QWidget* box) { static_cast<QMessageBox*>(box)->button(answer)->click(); });
+        button(*card, turnOff)->click();
+        QApplication::processEvents();
+    };
+    answerOff(QMessageBox::No);
+    check(session.isEnabled() && anyRegistered(), "No leaves it on");
+    answerOff(QMessageBox::Yes);
+    check(isOff() && !session.store() && !session.held() && !Access::tray(window), "it is off");
+    check(pairedBrowsers(access()).isEmpty() && neverSites(access()).size() == 1, "the browsers are forgotten");
+    lockVault(window);
+    unlock();
+    check(isOff(), "unlocking while off registers nothing");
+
+    // Left by a restored vault, say: a turn-on that fails leaves an older entry, and one that works takes its place.
+    check(registerBrowser(Browser::Edge, old, error, root), "an older entry");
+    {
+        QFile held(path);
+        check(held.open(QIODevice::ReadOnly), "hold the catalog file");
+        answerPin(turnOn, [&](QDialog* dialog) {
+            check(ticked(dialog) == QStringList{QStringLiteral("Edge")}, "the older entry is ticked");
+            expectWarning(turnOn, &said);
+            complete(dialog);
+        });
+        button(*card, turnOn)->click();
+    }
+    check(!session.isEnabled() && isRegistered(Browser::Edge, root) && !isRegistered(Browser::Chrome, root)
+              && !isRegistered(Browser::Brave, root) && content() == hostManifest(old),
+          "a failed turn-on leaves the older entry as it was");
+    answerPin(turnOn, [&](QDialog* dialog) {
+        field<QCheckBox>(dialog, "browserEdge")->setChecked(false);
+        complete(dialog);
+    });
+    button(*card, turnOn)->click();
+    check(session.isEnabled() && !isRegistered(Browser::Edge, root) && isRegistered(Browser::Chrome, root)
+              && content() == hostManifest(bridge),
+          "only the chosen browsers are registered");
+    answerOff(QMessageBox::Yes);
+    check(isOff(), "off again");
+
+    // The guide lists the logins that can't be filled, and warns about cards.
+    const auto add = [&window](const QString& name, const QString& address, bool account = true) {
+        CatalogRecord record;
+        record.name = name;
+        record.type = QStringLiteral("Password");
+        record.isAccount = account;
+        record.projects = {QStringLiteral("Website")};
+        record.username = QStringLiteral("user of ") + name;
+        record.consoleUrl = address;
+        Access::saveRecord(window, record);
+    };
+    const auto title = QStringLiteral("Leave Google Password Manager");
+    const auto guide = [&](const std::function<void(QDialog*)>& look) {
+        whenShown(modal(title), [&look](QWidget* dialog) {
+            look(static_cast<QDialog*>(dialog));
+            dialog->close();
+        });
+        button(window, title)->click();
+    };
+    add(QStringLiteral("Good"), QStringLiteral("https://good.example.com"));
+    guide([&](QDialog* dialog) {
+        check(anyLabelContains(*dialog, QStringLiteral("Every login has a usable address.")), "nothing to list");
+    });
+    add(QStringLiteral("App login"), {});
+    add(QStringLiteral("A key"), {}, false);
+    guide([&](QDialog* dialog) {
+        auto* list = field<QListWidget>(dialog, "guideLogins");
+        check(list->count() == 1 && list->item(0)->text() == QStringLiteral("App login (user of App login)")
+                  && !list->accessibleName().isEmpty(),
+              "the login without an address is listed");
+        check(anyLabelContains(*dialog, QStringLiteral("Cards are not moved. Keep them in the browser, or add them to "
+                                                       "Vaultwerk by hand first.")),
+              "the warning about cards");
+        check(anyLabelContains(*dialog, QStringLiteral("Check that filling works before you delete anything")),
+              "check before deleting");
+        check(anyLabelContains(*dialog, QStringLiteral("Vaultwerk does not delete anything at Google")), "who deletes");
+        const auto labels = dialog->findChildren<QLabel*>();
+        const auto at = [&labels](const QString& text) {
+            return std::find_if(labels.cbegin(), labels.cend(),
+                                [&text](const QLabel* label) { return label->text().contains(text); });
+        };
+        check(at(shared) != labels.cend() && (*at(shared))->y() < (*at(QStringLiteral("4. Only then delete")))->y(),
+              "the warning about a shared account comes before deleting");
+        if (dialog->width() > 980 || dialog->height() > 640) {
+            qFatal("The guide is too large: %d x %d", dialog->width(), dialog->height());
+        }
+        for (auto* label : dialog->findChildren<QLabel*>()) {
+            check(!label->isVisible() || label->height() >= label->heightForWidth(label->width()), "the guide cuts nothing");
+        }
+    });
+    QSettings(QStringLiteral("HKEY_CURRENT_USER\\Software"), QSettings::NativeFormat)
+        .remove(root.section(QLatin1Char('\\'), 1));
+    QStandardPaths::setTestModeEnabled(false);
+}
+
+// The browser's catalog and one that the window restores or closes are never open at the same time.
+void testRestoreWithKeptVault()
+{
+    using Access = ProjectVault::ProjectVaultWidgetTestAccess;
+    QTemporaryDir directory;
+    if (!directory.isValid()) {
+        qFatal("Test directory creation failed");
+    }
+    const auto password = QStringLiteral("dummy-kept-restore-password");
+    const auto recovery = QStringLiteral("dummy-kept-restore-recovery");
+    const auto path = directory.filePath(QStringLiteral("catalog.kdbx"));
+    const auto backup = directory.filePath(QStringLiteral("kept.vwbak"));
+    ProjectVault::ProjectVaultWidget window(path, directory.path());
+    window.show();
+    QApplication::processEvents();
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    passwordField(window, QStringLiteral("Confirm master key"))->setText(password);
+    button(window, QStringLiteral("Create encrypted vault"))->click();
+    Access::turnBrowserOn(window);
+    QString error;
+    if (!ProjectVault::BackupService::save(backup, recovery, Access::store(window),
+                                           Access::store(window).payloadDirectory(), error)) {
+        qFatal("Kept vault backup failed: %s", qPrintable(error));
+    }
+    lockVault(window);
+    auto* held = window.session().held();
+    if (!held) {
+        qFatal("The vault was not kept before the restore");
+    }
+    answerPrompt(recovery, [&password] {
+        answerPrompt(password, [] {
+            answerPrompt({}, [] {
+                whenShown(modal(QStringLiteral("Activate restored vault")), [](QWidget* shown) {
+                    qobject_cast<QMessageBox*>(shown)->button(QMessageBox::Yes)->click();
+                });
+            });
+        });
+    });
+    Access::restoreFrom(window, backup);
+    if (window.session().held() || held->isOpen() || window.session().isEnabled()
+        || Access::store(window).path() == path) {
+        qFatal("Restoring kept the replaced vault open for the browser");
+    }
+    passwordField(window, QStringLiteral("Master key"))->setText(password);
+    button(window, QStringLiteral("Unlock vault"))->click();
+    QApplication::processEvents();
+    if (!findButton(window, QStringLiteral("Lock vault")) || window.session().store() != &Access::store(window)) {
+        qFatal("The restored vault did not open with its browser connection");
+    }
+}
+
+// Starting Vaultwerk again for the same folder shows the window that is already there.
+void testRunningInstance()
+{
+    using ProjectVault::RunningInstance;
+    QTemporaryDir directory;
+    if (!directory.isValid() || RunningInstance::show(directory.path())) {
+        qFatal("Nothing runs for a new folder");
+    }
+    RunningInstance running(directory.path());
+    int shown = 0;
+    QObject::connect(&running, &RunningInstance::showRequested, [&shown] { ++shown; });
+    if (!running.listen()) {
+        qFatal("The running instance can't be asked");
+    }
+    // The second start waits for the answer, so it needs its own thread here.
+    const auto ask = [](const QString& path) {
+        bool answered = false;
+        auto* second = QThread::create([&answered, path] { answered = RunningInstance::show(path); });
+        QEventLoop loop;
+        QObject::connect(second, &QThread::finished, &loop, &QEventLoop::quit);
+        second->start();
+        loop.exec();
+        second->wait();
+        delete second;
+        return answered;
+    };
+    if (!ask(directory.path()) || shown != 1 || !ask(QDir::toNativeSeparators(directory.path()).toUpper()) || shown != 2) {
+        qFatal("A second start did not reach the running window");
+    }
+    QTemporaryDir other;
+    if (ask(other.path()) || shown != 2) {
+        qFatal("Another folder reached this window");
+    }
+}
+
+// A found update is offered on the unlock page; installing it downloads, verifies, locks and closes.
+void testUpdateInstall()
+{
+    namespace Update = ProjectVault::Update;
+    const QByteArray passphrase("test-only passphrase");
+    QString error;
+    const auto key = Update::generateSigningKey(passphrase, error);
+    if (!key) {
+        qFatal("No test key: %s", qPrintable(error));
+    }
+    const QByteArray installer("not a real installer");
+    const auto version = QStringLiteral("1.2.0");
+    const auto manifest = Update::buildManifest({version,
+                                                 Update::installerName(version),
+                                                 installer.size(),
+                                                 QCryptographicHash::hash(installer, QCryptographicHash::Sha256),
+                                                 QStringLiteral("<b>notes stay plain</b>")});
+    const auto signature = Update::signWithKey(key->encryptedPem, passphrase, manifest, error);
+    if (!signature) {
+        qFatal("Could not sign: %s", qPrintable(error));
+    }
+
+    QTemporaryDir directory;
+    ProjectVault::UpdateService::Options options;
+    options.publicKey = key->publicKey;
+    options.currentVersion = QStringLiteral("1.1.0");
+    options.settingsFile = directory.filePath(QStringLiteral("updates.ini"));
+    options.downloadDirectory = directory.filePath(QStringLiteral("downloads"));
+    options.fetch = [=, signatureBytes = signature->signature](std::shared_ptr<const std::atomic_bool>) {
+        return Update::Fetch([=](const QUrl& url, qint64) {
+            Update::Response response;
+            response.status = 200;
+            if (url.host() == QStringLiteral("api.github.com")) {
+                response.body = R"([{"tag_name":"vaultwerk-v1.2.0"}])";
+            } else if (url.path().endsWith(Update::ManifestName)) {
+                response.body = manifest;
+            } else if (url.path().endsWith(Update::SignatureName)) {
+                response.body = signatureBytes;
+            } else {
+                response.body = installer;
+            }
+            return response;
+        });
+    };
+
+    ProjectVault::ProjectVaultWidget window(directory.filePath(QStringLiteral("catalog.kdbx")));
+    ProjectVault::ProjectVaultWidgetTestAccess::setUpdates(window,
+                                                           std::make_unique<ProjectVault::UpdateService>(options));
+    window.show();
+    auto* offer = window.findChild<QPushButton*>(QStringLiteral("unlockUpdate"));
+    if (!offer || offer->isVisible()) {
+        qFatal("An update was offered before any check");
+    }
+    window.startUpdates();
+    const auto waitFor = [](const std::function<bool()>& done, const char* what) {
+        for (int i = 0; i < 500 && !done(); ++i) {
+            QCoreApplication::processEvents();
+            QThread::msleep(10);
+        }
+        if (!done()) {
+            qFatal("Timed out waiting for %s", what);
+        }
+    };
+    waitFor([&] { return offer->isVisible(); }, "the update offer");
+    offer->click();
+    auto* dialog = window.findChild<QDialog*>(QStringLiteral("updateDialog"));
+    if (!dialog || !dialog->isVisible()) {
+        qFatal("The offer did not open the update dialog");
+    }
+    if (dialog->findChild<QPlainTextEdit*>(QStringLiteral("updateNotes"))->toPlainText()
+        != QStringLiteral("<b>notes stay plain</b>")) {
+        qFatal("Release notes were not shown as plain text");
+    }
+    if (window.takePendingInstaller()) {
+        qFatal("Something was downloaded without a click");
+    }
+    button(*dialog, QStringLiteral("Download and install"))->click();
+    waitFor([&] { return !window.isVisible(); }, "the application to close");
+    const auto staged = window.takePendingInstaller();
+    if (!staged || !QFileInfo::exists(staged->path())) {
+        qFatal("No verified installer was left for main() to start");
+    }
+}
+
+// Pictures of the browser connection's interface at the smallest size, for a person to look at.
+void saveBrowserScreenshots()
+{
+    using namespace ProjectVault;
+    using Access = ProjectVaultWidgetTestAccess;
+    const auto target = qEnvironmentVariable("VAULTWERK_SCREENSHOT_DIR");
+    if (target.isEmpty() || !QDir().mkpath(target)) {
+        return;
+    }
+    QStandardPaths::setTestModeEnabled(true);
+    QSettings ui(QStringLiteral("Vaultwerk"), QStringLiteral("UI"));
+    const bool hadTheme = ui.contains(QStringLiteral("darkMode"));
+    const auto storedTheme = ui.value(QStringLiteral("darkMode"));
+    const auto root = QStringLiteral("Software\\VaultwerkTest-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+    for (int theme = 0; theme < 2; ++theme) {
+        for (const auto browser : AllBrowsers) {
+            unregisterBrowser(browser, root);
+        }
+        QTemporaryDir directory;
+        const QDir folder(directory.path());
+        folder.mkpath(QStringLiteral("program/extension"));
+        for (const auto* name : {"program/vaultwerk-bridge.exe", "program/extension/manifest.json"}) {
+            QFile file(folder.filePath(QLatin1String(name)));
+            if (!file.open(QIODevice::WriteOnly)) {
+                qFatal("Test file creation failed");
+            }
+        }
+        const auto password = QStringLiteral("dummy-screenshot-password");
+        const auto pin = QStringLiteral("402718");
+        ProjectVaultWidget window(folder.filePath(QStringLiteral("catalog.kdbx")));
+        Access::useFakeHello(window);
+        Access::useProgram(window, root, folder.filePath(QStringLiteral("program")));
+        window.show();
+        window.resize(980, 640);
+        QApplication::processEvents();
+        passwordField(window, QStringLiteral("Master key"))->setText(password);
+        passwordField(window, QStringLiteral("Confirm master key"))->setText(password);
+        button(window, QStringLiteral("Create encrypted vault"))->click();
+        QApplication::processEvents();
+        const auto suffix = theme == 0 ? QStringLiteral("-light.png") : QStringLiteral("-dark.png");
+        if (auto* other = findButton(window, theme == 0 ? QStringLiteral("Switch to light mode")
+                                                        : QStringLiteral("Switch to dark mode"))) {
+            other->click();
+        }
+        const auto shoot = [&](QWidget* widget, const QString& name) {
+            QApplication::processEvents();
+            widget->grab().save(QDir(target).filePath(QStringLiteral("browser-") + name + suffix));
+        };
+        button(window, QStringLiteral("Settings"))->click();
+        auto* card = window.findChild<QLabel*>(QStringLiteral("browserStatus"))->parentWidget();
+        auto* area = window.findChild<QScrollArea*>();
+        for (auto* found : window.findChildren<QScrollArea*>()) {
+            area = found->isAncestorOf(card) ? found : area;
+        }
+        // The card is taller than the window: its upper end, then its lower one.
+        const auto shootCard = [&](const QString& name) {
+            QApplication::processEvents();
+            const int top = card->mapTo(area->widget(), QPoint()).y();
+            area->verticalScrollBar()->setValue(top - 10);
+            shoot(&window, name + QStringLiteral("-1"));
+            area->verticalScrollBar()->setValue(top + card->height() + 10 - area->viewport()->height());
+            shoot(&window, name + QStringLiteral("-2"));
+        };
+        const auto during = [&](const QString& title, const std::function<void(QDialog*)>& action) {
+            answerPrompt(password, [=] {
+                whenShown(modal(title), [action](QWidget* shown) { action(qobject_cast<QDialog*>(shown)); });
+            });
+        };
+        const auto turnOn = QStringLiteral("Turn on the browser connection");
+        Access::allowBrowsers(window, false);
+        window.setBrowserTaken(false);
+        shootCard(QStringLiteral("card-data-directory"));
+        Access::allowBrowsers(window, true);
+        window.setBrowserTaken(false);
+        shootCard(QStringLiteral("card-off"));
+        during(turnOn, [&](QDialog* dialog) {
+            shoot(dialog, QStringLiteral("turn-on"));
+            field<QLineEdit>(dialog, "browserPin")->setText(pin);
+            field<QLineEdit>(dialog, "browserPinAgain")->setText(pin);
+            button(*dialog, QStringLiteral("Turn on"))->click();
+            shoot(dialog, QStringLiteral("turn-on-problem"));
+            field<QCheckBox>(dialog, "browserChrome")->setChecked(true);
+            field<QCheckBox>(dialog, "browserEdge")->setChecked(true);
+            button(*dialog, QStringLiteral("Turn on"))->click();
+        });
+        button(*card, turnOn)->click();
+        QString error;
+        auto access = withBrowser(Access::store(window).browserAccess(), QStringLiteral("Chrome"), QByteArray("dummy-one"));
+        access = withBrowser(access, QStringLiteral("Edge"), QByteArray("dummy-two"));
+        access = withNever(access, QStringLiteral("bank.example.com"), true);
+        if (!Access::store(window).saveBrowserAccess(access, error)) {
+            qFatal("Test access failed: %s", qPrintable(error));
+        }
+        window.session().notifyAccessChanged();
+        if (auto* dismiss = findButton(window, QStringLiteral("Dismiss"))) {
+            dismiss->click();
+        }
+        shootCard(QStringLiteral("card-on"));
+        window.setBrowserTaken(true);
+        shootCard(QStringLiteral("card-taken"));
+        window.setBrowserTaken(false);
+        const auto change = QStringLiteral("Change browsers");
+        during(change, [&](QDialog* dialog) {
+            shoot(dialog, QStringLiteral("change"));
+            field<QCheckBox>(dialog, "browserChrome")->setChecked(false);
+            field<QCheckBox>(dialog, "browserEdge")->setChecked(false);
+            button(*dialog, QStringLiteral("Change"))->click();
+            shoot(dialog, QStringLiteral("change-problem"));
+            dialog->reject();
+        });
+        button(*card, change)->click();
+
+        BrowserPromptWindow prompt;
+        const auto shootPrompt = [&](const QString& title, const QString& name) {
+            whenShown(modal(title), [&shoot, name](QWidget* shown) {
+                shoot(shown, name);
+                static_cast<QDialog*>(shown)->reject();
+            });
+        };
+        const ApprovalRequest request{.site = QStringLiteral("login.example.com"),
+                                      .storedSite = QStringLiteral("shop.example.com"),
+                                      .name = QStringLiteral("Example shop"),
+                                      .account = QStringLiteral("anna@example.com")};
+        shootPrompt(QStringLiteral("Fill a login"), QStringLiteral("pin"));
+        prompt.pin(request, {});
+        shootPrompt(QStringLiteral("Fill a login"), QStringLiteral("pin-wrong"));
+        prompt.pin(request, QStringLiteral("2 wrong PINs were entered since the last right one. One more wrong PIN locks the "
+                                           "vault."));
+        shootPrompt(QStringLiteral("Vaultwerk"), QStringLiteral("connect"));
+        FakeHello hello;
+        BrowserBroker broker(window.session(), hello, prompt);
+        broker.handle(1,
+                      {{QStringLiteral("v"), 1},
+                       {QStringLiteral("id"), 1},
+                       {QStringLiteral("type"), QStringLiteral("pair")},
+                       {QStringLiteral("browser"), QStringLiteral("Chrome")}},
+                      [](const QJsonObject&) {});
+
+        for (const auto* name : {"Router", "Old forum", "Printer"}) {
+            CatalogRecord record;
+            record.name = QLatin1String(name);
+            record.type = QStringLiteral("Password");
+            record.isAccount = true;
+            record.projects = {QStringLiteral("Home")};
+            record.username = QStringLiteral("anna");
+            Access::saveRecord(window, record);
+        }
+        const auto guide = QStringLiteral("Leave Google Password Manager");
+        whenShown(modal(guide), [&](QWidget* dialog) {
+            shoot(dialog, QStringLiteral("guide"));
+            dialog->close();
+        });
+        button(window, guide)->click();
+    }
+    QSettings(QStringLiteral("HKEY_CURRENT_USER\\Software"), QSettings::NativeFormat)
+        .remove(root.section(QLatin1Char('\\'), 1));
+    if (hadTheme) {
+        ui.setValue(QStringLiteral("darkMode"), storedTheme);
+    } else {
+        ui.remove(QStringLiteral("darkMode"));
+    }
+    QStandardPaths::setTestModeEnabled(false);
+}
+
 int main(int argc, char** argv)
 {
     QApplication application(argc, argv);
@@ -2205,7 +4802,21 @@ int main(int argc, char** argv)
         qFatal("Cryptography initialization failed");
     }
     testBundledFonts();
+    testBrowserSession();
+    testBrowserSettings();
+    saveBrowserScreenshots();
+    testRestoreWithKeptVault();
+    testRunningInstance();
+    testPreviousPasswords();
+    testUpdateInstall();
+    testOldVaultBackupOffer();
     testUnlockPage();
+    testEmptyStateGeometry();
+    testLinkedItems();
+    testLinkWithoutLogins();
+    testImport();
+    testWindowsHello();
+    testSignInRequirements();
     saveScreenshots();
     testInspectorLayouts();
     testOverviewPage();
@@ -2229,19 +4840,6 @@ int main(int argc, char** argv)
         sample.show();
         application.processEvents();
         button(sample, QStringLiteral("Open sample vault"))->click();
-        bool refused = false;
-        openAutomaticBackups(sample, [&refused](QWidget* shown) {
-            auto* notice = qobject_cast<QMessageBox*>(shown);
-            if (!notice) {
-                qFatal("Automatic backup settings opened without an unlocked catalog");
-            }
-            refused = true;
-            notice->accept();
-        });
-        if (!refused || QFileInfo::exists(backupSettings)) {
-            qFatal("Locked vault changed automatic backup settings");
-        }
-
         // The vault opens on the Overview page, not on the list.
         application.processEvents();
         {
@@ -2285,7 +4883,33 @@ int main(int argc, char** argv)
                 navEntry(sample, QStringLiteral("Overview"))->click();
             }
         }
+        bool refused = false;
+        openAutomaticBackups(sample, [&refused](QWidget* shown) {
+            auto* notice = qobject_cast<QMessageBox*>(shown);
+            if (!notice) {
+                qFatal("Automatic backup settings opened without an unlocked catalog");
+            }
+            refused = true;
+            notice->accept();
+        });
+        if (!refused || QFileInfo::exists(backupSettings)) {
+            qFatal("Locked vault changed automatic backup settings");
+        }
+
         navEntry(sample, QStringLiteral("All items"))->click();
+
+        // The sidebar's Settings entry opens a page in the content area, not a popup menu.
+        button(sample, QStringLiteral("Settings"))->click();
+        auto* settingsPage = sample.findChild<QWidget*>(QStringLiteral("settingsPage"));
+        if (!settingsPage || !settingsPage->isVisible() || credentials(sample)->isVisible()
+            || !button(sample, QStringLiteral("Settings"))->isChecked()
+            || button(*settingsPage, QStringLiteral("Save encrypted backup"))->isEnabled()) {
+            qFatal("Settings did not open as a page, or the sample vault can be backed up");
+        }
+        navEntry(sample, QStringLiteral("All items"))->click();
+        if (settingsPage->isVisible() || button(sample, QStringLiteral("Settings"))->isChecked()) {
+            qFatal("Leaving Settings did not leave the page");
+        }
 
         // Three panes: sidebar 240px, item list 360px, inspector fluid.
         application.processEvents();
@@ -2669,6 +5293,8 @@ int main(int argc, char** argv)
         || QSettings(backupSettings, QSettings::IniFormat).value(QStringLiteral("enabled"), true).toBool()) {
         qFatal("Catalog password did not authorize the automatic backup settings change");
     }
+    navEntry(reopened, QStringLiteral("All items"))->click();
+    rows->setCurrentRow(0);
     const auto reveal = [&](const QString& enteredPassword) {
         QTimer::singleShot(0, [&] {
             auto* dialog = qobject_cast<QInputDialog*>(QApplication::activeModalWidget());
@@ -2907,6 +5533,7 @@ int main(int argc, char** argv)
             field<QLineEdit>(dialog, "recordName")->setText(QStringLiteral("Synthetic site login"));
             field<QLineEdit>(dialog, "recordUsername")->setText(QStringLiteral("synthetic-login@example.test"));
             field<QPlainTextEdit>(dialog, "recordValue")->setPlainText(QStringLiteral("dummy account password"));
+            field<QComboBox>(dialog, "recordSeedChoice")->setCurrentIndex(1);
             field<QLineEdit>(dialog, "recordOtpSeed")->setText(QStringLiteral("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"));
             saveDialog(dialog);
         });
@@ -2975,6 +5602,7 @@ int main(int argc, char** argv)
         answerStore({password});
         QTimer::singleShot(0, [] {
             auto* dialog = recordDialog();
+            field<QComboBox>(dialog, "recordSeedChoice")->setCurrentIndex(1);
             field<QLineEdit>(dialog, "recordOtpSeed")->setText(QStringLiteral("JBSWY3DPEHPK3PXP"));
             saveDialog(dialog);
         });
@@ -2987,13 +5615,15 @@ int main(int argc, char** argv)
         answerStore({credentialPassword});
         QTimer::singleShot(0, [] {
             auto* dialog = recordDialog();
+            field<QComboBox>(dialog, "recordSeedChoice")->setCurrentIndex(1);
             field<QLineEdit>(dialog, "recordOtpSeed")->setText(QStringLiteral("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"));
             saveDialog(dialog);
         });
         button(reopened, QStringLiteral("Edit"))->click();
         if (QApplication::activeModalWidget() || seedsOf(account.id).size() != 1
             || Access::sharedValue(reopened, seed.first(), password) != QStringLiteral("JBSWY3DPEHPK3PXP")
-            || !labelWithText(reopened, QStringLiteral("Saved without the 2FA seed. Edit the account to add it."))) {
+            || !labelWithText(reopened, QStringLiteral("Enter the catalog password. Standard credentials are stored with it. "
+                                                       "Saved without the 2FA seed. Edit the account to add it."))) {
             qFatal("A refused seed store changed the seed or left a prompt open");
         }
         // Deleting the account deletes its seed too, in the same shared-vault generation.
@@ -3025,6 +5655,92 @@ int main(int argc, char** argv)
         }
     }
 
+    // Export: a text value imported from a file is offered under its own name, a confirmed overwrite replaces the
+    // file, and the toast stays when the inspector masks.
+    {
+        using Access = ProjectVault::ProjectVaultWidgetTestAccess;
+        QTemporaryDir exports;
+        const auto source = exports.filePath(QStringLiteral("synthetic.env"));
+        const QByteArray contents("SYNTHETIC_A=1\nSYNTHETIC_B=two\n");
+        QFile input(source);
+        if (!input.open(QIODevice::WriteOnly) || input.write(contents) != contents.size()) {
+            qFatal("Could not write the import fixture");
+        }
+        input.close();
+        const auto fileDialog = [] { return qobject_cast<QFileDialog*>(QApplication::activeModalWidget()); };
+        const auto chooseFile = [&](const QString& path, QString* suggested) {
+            whenShown([fileDialog]() -> QWidget* { return fileDialog(); }, [path, suggested](QWidget* shown) {
+                auto* dialog = qobject_cast<QFileDialog*>(shown);
+                if (suggested) {
+                    *suggested = QFileInfo(dialog->selectedFiles().value(0)).fileName();
+                }
+                dialog->selectFile(path);
+                static_cast<QDialog*>(dialog)->accept();
+            });
+        };
+        answerStore({password});
+        QTimer::singleShot(0, [&] {
+            auto* dialog = recordDialog();
+            button(*dialog, QStringLiteral("Developer secret"))->click();
+            chooseFile(source, nullptr);
+            field<QPushButton>(dialog, "recordImport")->click();
+            field<QLineEdit>(dialog, "recordName")->setText(QStringLiteral("Synthetic imported env"));
+            addTag(dialog, "project", QStringLiteral("New project"));
+            saveDialog(dialog);
+        });
+        button(reopened, QStringLiteral("New secret"))->click();
+        const auto imported = Access::records(reopened).last();
+        if (imported.originalName != QStringLiteral("synthetic.env") || imported.payloadFile || !imported.hasPayload) {
+            qFatal("Importing did not keep the original file name");
+        }
+        const auto exportTo = [&](const QString& path, bool overwrite) {
+            QString suggested;
+            bool confirmed = false;
+            chooseFile(path, &suggested);
+            if (overwrite) {
+                whenShown([] { return qobject_cast<QMessageBox*>(QApplication::activeModalWidget()); },
+                          [&confirmed](QWidget* shown) {
+                              confirmed = true;
+                              qobject_cast<QMessageBox*>(shown)->button(QMessageBox::Yes)->click();
+                          });
+            }
+            whenShown(
+                [] {
+                    auto* widget = qobject_cast<QInputDialog*>(QApplication::activeModalWidget());
+                    return widget && widget->isVisible() ? widget : nullptr;
+                },
+                [&password](QWidget* shown) {
+                    auto* dialog = qobject_cast<QInputDialog*>(shown);
+                    dialog->setTextValue(password);
+                    dialog->accept();
+                });
+            button(reopened, QStringLiteral("Export file"))->click();
+            QFile exported(path);
+            if (suggested != QStringLiteral("synthetic.env") || confirmed != overwrite
+                || !exported.open(QIODevice::ReadOnly) || exported.readAll() != contents) {
+                qFatal("Export failed: suggested %s, overwrite asked %d", qPrintable(suggested), confirmed);
+            }
+        };
+        const auto target = exports.filePath(QStringLiteral("out.env"));
+        exportTo(target, false);
+        QFile stale(target);
+        if (!stale.open(QIODevice::WriteOnly) || stale.write("stale") != 5) {
+            qFatal("Could not write the stale export");
+        }
+        stale.close();
+        exportTo(target, true);
+        auto* toast = reopened.findChild<QFrame*>(QStringLiteral("toast"));
+        auto* toastText = reopened.findChild<QLabel*>(QStringLiteral("toastText"));
+        if (!toast || !toast->isVisible() || !toastText->text().contains(QStringLiteral("out.env"))
+            || !findButton(*toast, QStringLiteral("Open folder"))) {
+            qFatal("No export confirmation was shown");
+        }
+        credentials(reopened)->setCurrentRow(0);
+        if (!toast->isVisible()) {
+            qFatal("Masking removed the export confirmation");
+        }
+    }
+
     // Independent vault: replacing the value through Edit asks for its own password once.
     {
         navEntry(reopened, QStringLiteral("All items"))->click();
@@ -3053,6 +5769,9 @@ int main(int argc, char** argv)
     }
     if (credentials(reopened)->isVisible()) {
         qFatal("Idle timeout did not lock the catalog");
+    }
+    if (reopened.findChild<QFrame*>(QStringLiteral("toast"))->isVisible()) {
+        qFatal("Lock left the export confirmation on screen");
     }
     return 0;
 }

@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8"><title>A login in a frame</title></head>
+  <body>
+    <script>
+      // ?src=<address>&sandbox=<flags>
+      const wanted = new URLSearchParams(location.search);
+      const frame = document.createElement("iframe");
+      frame.width = 500;
+      frame.height = 400;
+      if (wanted.has("sandbox")) {
+        frame.sandbox = wanted.get("sandbox");
+      }
+      frame.src = wanted.get("src");
+      document.body.append(frame);
+    </script>
+  </body>
+</html>

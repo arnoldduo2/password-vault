@@ -1,0 +1,165 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+
+/* The popup and the list. */
+:root {
+  color-scheme: light dark;
+  --text: light-dark(#1c1f23, #eceef1);
+  --quiet: light-dark(#555c66, #aeb5bf);
+  --surface: light-dark(#ffffff, #23262b);
+  --raised: light-dark(#eef1f5, #32363d);
+  --line: light-dark(#858d99, #7d8591);
+  --accent: light-dark(#1b5fb8, #8ab8f5);
+  --on-accent: light-dark(#ffffff, #10151c);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+[hidden],
+p:empty {
+  display: none !important;
+}
+
+body {
+  margin: 0;
+  background: var(--surface);
+  color: var(--text);
+  font: 14px/1.4 "Segoe UI", system-ui, sans-serif;
+}
+
+h1,
+h2 {
+  margin: 0 0 8px;
+  font-size: 16px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+p {
+  margin: 0 0 12px;
+  overflow-wrap: anywhere;
+}
+
+button,
+input[type="text"] {
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--raised);
+  color: inherit;
+  font: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button.main {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+button:disabled,
+button[aria-disabled="true"] {
+  cursor: default;
+}
+
+button:disabled {
+  opacity: 0.6;
+}
+
+:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.quiet {
+  color: var(--quiet);
+}
+
+.popup {
+  width: 300px;
+  padding: 16px;
+}
+
+.popup button {
+  margin-bottom: 8px;
+}
+
+#site {
+  margin-bottom: 4px;
+}
+
+#choices {
+  margin: 0 0 12px;
+  padding: 0;
+  border: 0;
+}
+
+#saving-label,
+#choices label {
+  display: flex;
+  gap: 8px;
+  padding: 6px 0;
+}
+
+#choices label > span {
+  min-width: 0;
+}
+
+#choices label > span > span {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.name {
+  font-weight: 600;
+}
+
+.host {
+  font-size: 13px;
+}
+
+/* Fills its frame in the page: its size must not tell the page how much is in it. */
+.list {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.list header {
+  padding: 10px 12px 8px;
+}
+
+.list h1 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.list p {
+  margin: 0;
+}
+
+.list #rows {
+  flex: 1;
+  padding: 4px 8px 8px;
+  overflow-y: auto;
+}
+
+.list button {
+  display: block;
+  margin-bottom: 6px;
+  text-align: left;
+}
+
+.list button span {
+  display: block;
+  overflow-wrap: anywhere;
+}

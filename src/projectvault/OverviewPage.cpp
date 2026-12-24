@@ -4,9 +4,11 @@
 
 #include "OverviewPage.h"
 #include "ElidedLabel.h"
+#include "ItemTypes.h"
 
 #include <QDate>
 #include <QFrame>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPushButton>
@@ -21,6 +23,7 @@ namespace ProjectVault
 namespace
 {
 constexpr int ListLimit = 5;
+constexpr int TileColumns = 4;
 
 QLabel* plainLabel(const QString& text, const QString& role)
 {
@@ -38,7 +41,7 @@ QString dayCount(int days)
 
 bool isLinkedSeed(const CatalogRecord& record)
 {
-    return !record.linkedId.isNull() && record.type.compare(QStringLiteral("OTP seed"), Qt::CaseInsensitive) == 0;
+    return !record.linkedId.isNull() && itemType(record.type).link == LinkKind::Seed;
 }
 
 QFrame* metricCard(const QString& title, const QString& value, const QString& detail, bool wide = false)
@@ -74,7 +77,8 @@ QVector<Tile> tiles()
             {Category::SshCerts, NavIcon::SshCert, QObject::tr("SSH & certs")},
             {Category::EnvBundles, NavIcon::EnvBundle, QObject::tr("Env bundles")},
             {Category::RecoveryCodes, NavIcon::RecoveryCodes, QObject::tr("Recovery codes")},
-            {Category::Notes, NavIcon::SecureNote, QObject::tr("Secure notes")}};
+            {Category::Notes, NavIcon::SecureNote, QObject::tr("Secure notes")},
+            {Category::Payments, NavIcon::Payment, QObject::tr("Payments")}};
 }
 } // namespace
 
@@ -134,7 +138,6 @@ void OverviewPage::refresh(const QVector<CatalogRecord>& records, const NavCount
         auto* emptyLayout = new QVBoxLayout(empty);
         emptyLayout->setContentsMargins(32, 32, 32, 32);
         emptyLayout->setSpacing(12);
-        emptyLayout->setAlignment(Qt::AlignHCenter);
         auto* title = plainLabel(tr("Your vault is empty"), QStringLiteral("overviewEmptyTitle"));
         title->setAlignment(Qt::AlignHCenter);
         auto* text = plainLabel(tr("Add your first login or developer secret to get started."), QStringLiteral("muted"));
@@ -147,6 +150,11 @@ void OverviewPage::refresh(const QVector<CatalogRecord>& records, const NavCount
         emptyLayout->addWidget(title);
         emptyLayout->addWidget(text);
         emptyLayout->addWidget(add, 0, Qt::AlignHCenter);
+        auto* import = new QPushButton(tr("Import passwords"));
+        import->setObjectName(QStringLiteral("overviewImport"));
+        import->setCursor(Qt::PointingHandCursor);
+        connect(import, &QPushButton::clicked, this, &OverviewPage::importRequested);
+        emptyLayout->addWidget(import, 0, Qt::AlignHCenter);
         layout->addWidget(empty);
         layout->addStretch(1);
         m_bodyLayout->addWidget(m_content);
@@ -166,8 +174,7 @@ void OverviewPage::refresh(const QVector<CatalogRecord>& records, const NavCount
         }
         ++accounts;
         const bool seeded = std::any_of(records.cbegin(), records.cend(), [&record](const CatalogRecord& other) {
-            return other.linkedId == record.id && other.hasPayload
-                   && other.type.compare(QStringLiteral("OTP seed"), Qt::CaseInsensitive) == 0;
+            return other.linkedId == record.id && other.hasPayload && itemType(other.type).link == LinkKind::Seed;
         });
         withTwoFactor += seeded ? 1 : 0;
     }
@@ -191,8 +198,12 @@ void OverviewPage::refresh(const QVector<CatalogRecord>& records, const NavCount
     // Category tiles.
     auto* tileTitle = plainLabel(tr("Vaults"), QStringLiteral("overviewSectionTitle"));
     layout->addWidget(tileTitle);
-    auto* tileRow = new QHBoxLayout();
-    tileRow->setSpacing(12);
+    // Two rows: seven tiles side by side cut their names in a small window.
+    auto* tileGrid = new QGridLayout();
+    tileGrid->setSpacing(12);
+    for (int column = 0; column < TileColumns; ++column) {
+        tileGrid->setColumnStretch(column, 1);
+    }
     for (const Tile& tile : tiles()) {
         auto* button = new QPushButton();
         button->setObjectName(QStringLiteral("categoryTile"));
@@ -220,9 +231,10 @@ void OverviewPage::refresh(const QVector<CatalogRecord>& records, const NavCount
         selection.page = Page::List;
         selection.category = tile.category;
         connect(button, &QPushButton::clicked, this, [this, selection] { emit navigate(selection); });
-        tileRow->addWidget(button, 1);
+        const int index = tileGrid->count();
+        tileGrid->addWidget(button, index / TileColumns, index % TileColumns);
     }
-    layout->addLayout(tileRow);
+    layout->addLayout(tileGrid);
 
     // Row lists.
     const auto section = [this](const QString& title, const QString& emptyText,

@@ -8,6 +8,7 @@
 #include "core/Database.h"
 #include "core/Entry.h"
 #include "core/EntryAttachments.h"
+#include "core/EntryAttributes.h"
 #include "core/Group.h"
 #include "format/KeePass2.h"
 #include "format/KeePass2Reader.h"
@@ -18,9 +19,14 @@
 #include <QDir>
 #include <QBuffer>
 #include <QCryptographicHash>
+#include <QDate>
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QMessageAuthenticationCode>
 #include <QSaveFile>
+#include <QSet>
 
 #include <algorithm>
 #include <utility>
@@ -46,6 +52,65 @@ QString payloadPath(const QDir& directory, const PayloadReference& reference)
 namespace
 {
 const auto AttachmentName = QStringLiteral("credential.bin");
+// A protected attribute of a text entry: [{"value", "until"}], newest first.
+const auto PreviousKey = QStringLiteral("Vaultwerk.Previous");
+const auto PreviousValueKey = QStringLiteral("value");
+const auto PreviousUntilKey = QStringLiteral("until");
+// Far above any password. A longer text is replaced without being kept, or five of them would pass the file limits.
+constexpr qsizetype MaxPreviousLength = 64 * 1024;
+
+std::optional<QVector<PreviousValue>> previousOf(const Entry& entry)
+{
+    if (entry.attachments()->hasKey(AttachmentName)) {
+        return std::nullopt;
+    }
+    QVector<PreviousValue> previous;
+    if (!entry.attributes()->contains(PreviousKey)) {
+        return previous;
+    }
+    auto bytes = entry.attributes()->value(PreviousKey).toUtf8();
+    const auto stored = QJsonDocument::fromJson(bytes);
+    bytes.fill(0);
+    if (!stored.isArray()) {
+        return std::nullopt;
+    }
+    const auto items = stored.array();
+    for (const auto& item : items) {
+        const auto object = item.toObject();
+        previous.append({object.value(PreviousValueKey).toString(), object.value(PreviousUntilKey).toString()});
+    }
+    return previous;
+}
+
+// The attribute for the entry that replaces `entry` with `value`.
+QString nextPrevious(const Entry& entry, const QString& value, bool keepPrevious)
+{
+    const auto current = entry.password();
+    if (!keepPrevious || current.isEmpty() || current == value || current.size() > MaxPreviousLength) {
+        return entry.attributes()->value(PreviousKey);
+    }
+    QJsonArray items{QJsonObject{{PreviousValueKey, current},
+                                 {PreviousUntilKey, QDate::currentDate().toString(Qt::ISODate)}}};
+    auto previous = previousOf(entry).value_or(QVector<PreviousValue>());
+    for (auto& item : previous) {
+        // An earlier password that is used again is the current one, not a previous one.
+        if (items.size() < MaxPrevious && item.value != value) {
+            items.append(QJsonObject{{PreviousValueKey, item.value}, {PreviousUntilKey, item.until}});
+        }
+        item.value.fill(QChar());
+    }
+    auto bytes = QJsonDocument(items).toJson(QJsonDocument::Compact);
+    const auto text = QString::fromUtf8(bytes);
+    bytes.fill(0);
+    return text;
+}
+
+void setPrevious(Entry& entry, const QString& previous)
+{
+    if (!previous.isEmpty()) {
+        entry.attributes()->set(PreviousKey, previous, true);
+    }
+}
 
 QByteArray encryptedFingerprint(const QString& path)
 {
@@ -102,7 +167,9 @@ bool writePayload(const QDir& directory,
                   const QSharedPointer<const CompositeKey>& key,
                   const QString& value,
                   const QByteArray* bytes,
-                  bool replace)
+                  bool replace,
+                  bool keepPrevious = false,
+                  const PayloadReference& replaced = {})
 {
     if (reference.vaultId.isNull() || reference.entryId.isNull() || !key || key->isEmpty()
         || (bytes ? bytes->isEmpty() : value.isEmpty())) {
@@ -117,11 +184,15 @@ bool writePayload(const QDir& directory,
     if (existing.isSymLink() || existing.exists() != replace) {
         return false;
     }
-    if (replace) {
-        const auto isFile = payloadIsFile(directory, reference, key);
-        if (original.isEmpty() || !isFile || *isFile != (bytes != nullptr)) {
+    QString previous;
+    if (replace || !replaced.vaultId.isNull()) {
+        Database current;
+        const auto* entry = openPayload(current, directory, replace ? reference : replaced, key);
+        if ((replace && original.isEmpty()) || !entry
+            || entry->attachments()->hasKey(AttachmentName) != (bytes != nullptr)) {
             return false;
         }
+        previous = nextPrevious(*entry, value, keepPrevious);
     }
     Database payload;
     payload.rootGroup()->setUuid(reference.vaultId);
@@ -136,6 +207,7 @@ bool writePayload(const QDir& directory,
         entry->attachments()->set(AttachmentName, *bytes);
     } else {
         entry->setPassword(value);
+        setPrevious(*entry, previous);
     }
     entry->setGroup(payload.rootGroup());
     QSaveFile file(path);
@@ -154,9 +226,11 @@ bool writePayloadPassword(const QDir& directory,
                           const PayloadReference& reference,
                           const QSharedPointer<const CompositeKey>& key,
                           const QString& value,
-                          bool replace)
+                          bool replace,
+                          bool keepPrevious,
+                          const PayloadReference& replaced)
 {
-    return writePayload(directory, reference, key, value, nullptr, replace);
+    return writePayload(directory, reference, key, value, nullptr, replace, keepPrevious, replaced);
 }
 
 bool writePayloadFile(const QDir& directory,
@@ -205,6 +279,18 @@ std::optional<QString> readPayloadPassword(const QDir& directory,
 
     return entry->password();
 }
+
+std::optional<QVector<PreviousValue>> readPayloadPrevious(const QDir& directory,
+                                                          const PayloadReference& reference,
+                                                          const QSharedPointer<const CompositeKey>& key,
+                                                          const QByteArray& expectedDigest)
+{
+    Database payload;
+    QByteArray observed;
+    const auto* entry = openPayload(payload, directory, reference, key, expectedDigest.isEmpty() ? nullptr : &observed);
+    return entry && observed == expectedDigest ? previousOf(*entry) : std::nullopt;
+}
+
 QString sharedVaultPath(const QDir& directory, const QUuid& generation)
 {
     return directory.filePath(QStringLiteral("standard-") + generation.toString(QUuid::WithoutBraces) + QStringLiteral(".kdbx"));
@@ -230,7 +316,8 @@ enum class SharedChange
     Text,
     File,
     Remove,
-    Rekey
+    Rekey,
+    Add
 };
 
 // Decrypts the live generation only if its encrypted bytes match the catalog digest and its root
@@ -268,7 +355,8 @@ const Entry* sharedEntry(Database& db,
     return !entryId.isNull() && loadShared(db, directory, vault, key) ? db.rootGroup()->findEntryByUuid(entryId) : nullptr;
 }
 
-// entryIds: the one entry written (Text, File), the entries removed (Remove), or none (Rekey).
+// entryIds: the one entry written (Text, File), the entries removed (Remove) or added (Add), or none (Rekey).
+// additions: the text of each added entry, in the order of entryIds (Add only).
 std::optional<SharedVaultReference> stageShared(const QDir& directory,
                                                 const SharedVaultReference& vault,
                                                 const QVector<QUuid>& entryIds,
@@ -277,12 +365,15 @@ std::optional<SharedVaultReference> stageShared(const QDir& directory,
                                                 SharedChange change,
                                                 const QString& value,
                                                 const QByteArray& bytes,
-                                                bool replace)
+                                                bool replace,
+                                                const QVector<std::pair<QUuid, QString>>& additions = {},
+                                                bool keepPrevious = false)
 {
     if (!key || key->isEmpty() || !newKey || newKey->isEmpty() || (change == SharedChange::Text && value.isEmpty())
         || (change == SharedChange::File && bytes.isEmpty())
         || (change != SharedChange::Rekey
-            && (entryIds.isEmpty() || (change != SharedChange::Remove && entryIds.size() != 1)
+            && (entryIds.isEmpty()
+                || (change != SharedChange::Remove && change != SharedChange::Add && entryIds.size() != 1)
                 || std::any_of(entryIds.cbegin(), entryIds.cend(), [](const QUuid& id) { return id.isNull(); })))) {
         return std::nullopt;
     }
@@ -306,8 +397,8 @@ std::optional<SharedVaultReference> stageShared(const QDir& directory,
         return std::nullopt;
     }
 
-    // Build a fresh database so the new generation carries only entry identities and values, with
-    // no history or deleted-object records from earlier generations.
+    // Build a fresh database so the new generation carries only entry identities, values and previous
+    // passwords, with no history or deleted-object records from earlier generations.
     SharedVaultReference next{QUuid::createUuid(), {}};
     Database staged;
     staged.rootGroup()->setUuid(next.generation);
@@ -316,13 +407,14 @@ std::optional<SharedVaultReference> stageShared(const QDir& directory,
     if (!staged.setKey(newKey)) {
         return std::nullopt;
     }
-    const auto add = [&staged](const QUuid& id, const QString* text, const QByteArray* data) {
+    const auto add = [&staged](const QUuid& id, const QString* text, const QByteArray* data, const QString& previous = {}) {
         auto* entry = new Entry();
         entry->setUuid(id);
         if (data) {
             entry->attachments()->set(AttachmentName, *data);
         } else {
             entry->setPassword(*text);
+            setPrevious(*entry, previous);
         }
         entry->setGroup(staged.rootGroup());
     };
@@ -336,12 +428,17 @@ std::optional<SharedVaultReference> stageShared(const QDir& directory,
                 add(entry->uuid(), nullptr, &data);
             } else {
                 const auto text = entry->password();
-                add(entry->uuid(), &text, nullptr);
+                add(entry->uuid(), &text, nullptr, entry->attributes()->value(PreviousKey));
             }
         }
     }
-    if (change == SharedChange::Text) {
-        add(entryId, &value, nullptr);
+    if (change == SharedChange::Add) {
+        for (const auto& [id, text] : additions) {
+            add(id, &text, nullptr);
+        }
+    } else if (change == SharedChange::Text) {
+        const auto* existing = fresh ? nullptr : current.rootGroup()->findEntryByUuid(entryId);
+        add(entryId, &value, nullptr, existing ? nextPrevious(*existing, value, keepPrevious) : QString());
     } else if (change == SharedChange::File) {
         add(entryId, nullptr, &bytes);
     }
@@ -379,6 +476,23 @@ bool verifySharedEntry(const QDir& directory,
     return sharedEntry(db, directory, vault, entryId, key) != nullptr;
 }
 
+std::optional<QHash<QUuid, QString>> readSharedPasswords(const QDir& directory,
+                                                         const SharedVaultReference& vault,
+                                                         const QSharedPointer<const CompositeKey>& key)
+{
+    Database db;
+    if (!loadShared(db, directory, vault, key)) {
+        return std::nullopt;
+    }
+    QHash<QUuid, QString> values;
+    for (const auto* entry : db.rootGroup()->entries()) {
+        if (!entry->attachments()->hasKey(AttachmentName)) {
+            values.insert(entry->uuid(), entry->password());
+        }
+    }
+    return values;
+}
+
 std::optional<QString> readSharedPassword(const QDir& directory,
                                           const SharedVaultReference& vault,
                                           const QUuid& entryId,
@@ -390,6 +504,16 @@ std::optional<QString> readSharedPassword(const QDir& directory,
         return std::nullopt;
     }
     return entry->password();
+}
+
+std::optional<QVector<PreviousValue>> readSharedPrevious(const QDir& directory,
+                                                         const SharedVaultReference& vault,
+                                                         const QUuid& entryId,
+                                                         const QSharedPointer<const CompositeKey>& key)
+{
+    Database db;
+    const auto* entry = sharedEntry(db, directory, vault, entryId, key);
+    return entry ? previousOf(*entry) : std::nullopt;
 }
 
 std::optional<QByteArray> readSharedFile(const QDir& directory,
@@ -473,9 +597,10 @@ std::optional<SharedVaultReference> stageSharedPassword(const QDir& directory,
                                                         const QUuid& entryId,
                                                         const QSharedPointer<const CompositeKey>& key,
                                                         const QString& value,
-                                                        bool replace)
+                                                        bool replace,
+                                                        bool keepPrevious)
 {
-    return stageShared(directory, vault, {entryId}, key, key, SharedChange::Text, value, {}, replace);
+    return stageShared(directory, vault, {entryId}, key, key, SharedChange::Text, value, {}, replace, {}, keepPrevious);
 }
 
 std::optional<SharedVaultReference> stageSharedFile(const QDir& directory,
@@ -486,6 +611,23 @@ std::optional<SharedVaultReference> stageSharedFile(const QDir& directory,
                                                     bool replace)
 {
     return stageShared(directory, vault, {entryId}, key, key, SharedChange::File, {}, bytes, replace);
+}
+
+std::optional<SharedVaultReference> stageSharedPasswords(const QDir& directory,
+                                                         const SharedVaultReference& vault,
+                                                         const QVector<std::pair<QUuid, QString>>& entries,
+                                                         const QSharedPointer<const CompositeKey>& key)
+{
+    QVector<QUuid> ids;
+    QSet<QUuid> unique;
+    for (const auto& [id, text] : entries) {
+        if (text.isEmpty() || unique.contains(id)) {
+            return std::nullopt;
+        }
+        unique.insert(id);
+        ids.append(id);
+    }
+    return stageShared(directory, vault, ids, key, key, SharedChange::Add, {}, {}, false, entries);
 }
 
 std::optional<SharedVaultReference> stageSharedRemoval(const QDir& directory,
