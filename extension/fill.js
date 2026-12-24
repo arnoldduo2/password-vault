@@ -264,11 +264,27 @@ function addList(page, wants, more) {
 
 // A card isn't tied to a site. The shop is the page of the tab, whatever the document that asks says.
 async function openCards(page) {
+  // Its field can be in the frame of a payment company; the list is then drawn in the shop's page.
   const top = await topPage(page.tab);
-  if (!isSamePage(page, top)) {
+  if (!top) {
     return null;
   }
-  return { list: addList(page, "card", { top }) };
+  const name = addList(page, "card", { top });
+  if (page.frame !== 0) {
+    chrome.tabs.sendMessage(top.tab, { type: "draw", list: name }, { documentId: top.document }).catch(() => {});
+    return null;
+  }
+  return { list: name };
+}
+
+// The user has clicked in a frame, so the list for a card in its tab goes away. Whether it was that frame's own.
+export function closeCards(sender) {
+  const page = pageOf(sender);
+  const open = [...lists].filter(([, list]) => list.wants === "card" && list.port && list.page.tab === page.tab);
+  for (const [name, list] of open) {
+    closeIn(list.top, name);
+  }
+  return open.some(([, list]) => isSamePage(list.page, page));
 }
 
 // `username`: what the form with the new password says so far.

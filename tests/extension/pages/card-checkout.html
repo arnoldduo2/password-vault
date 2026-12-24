@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8"><title>Checkout with the fields of a payment company</title></head>
+  <body>
+    <h1>Pay by card</h1>
+    <!-- The shop has the name; the rest is in frames. ?frame=<address> for each frame, ?sandbox=<flags> for all of them,
+         ?own for a number and a code field of the shop itself. -->
+    <form id="card">
+      <p><label>Name on card <input id="holder" autocomplete="cc-name"></label></p>
+      <div id="own"></div>
+      <div id="frames"></div>
+      <button>Pay</button>
+    </form>
+    <div style="height: 300px" id="below">Your order</div>
+    <script>
+      const wanted = new URLSearchParams(location.search);
+      if (wanted.has("own")) {
+        document.getElementById("own").innerHTML = `
+          <input id="number" autocomplete="cc-number"><input id="cvv" autocomplete="cc-csc">`;
+      }
+      function addFrame(address) {
+        const frame = document.createElement("iframe");
+        frame.width = 420;
+        // As small as those for one field usually are.
+        frame.height = address.includes("part=") ? 44 : 180;
+        frame.style.cssText = "display: block; border: 0; overflow: hidden";
+        if (wanted.has("sandbox")) {
+          frame.sandbox = wanted.get("sandbox");
+        }
+        frame.src = address;
+        document.getElementById("frames").append(frame);
+        return frame;
+      }
+      wanted.getAll("frame").forEach(addFrame);
+      window.submits = 0;
+      document.getElementById("card").addEventListener("submit", (event) => {
+        ++window.submits;
+        event.preventDefault();
+        if (wanted.get("then") === "gone") {
+          event.target.remove();
+        } else if (wanted.get("then") === "load") {
+          location.href = "/welcome.html";
+        }
+      });
+      window.messages = [];
+      addEventListener("message", ({ data }) => window.messages.push(String(data)));
+    </script>
+  </body>
+</html>

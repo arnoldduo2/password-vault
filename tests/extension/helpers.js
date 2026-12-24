@@ -157,13 +157,14 @@ const test = base.extend({
 
 const marks = (page) => page.locator("vaultwerk-mark");
 
-// Clicks the mark in a field with the mouse: it is in a closed shadow root, out of reach for selectors.
-async function clickMark(page, field) {
-  const input = page.locator(field);
+// Clicks the mark in a field with the mouse: it is in a closed shadow root, out of reach for selectors. `frame`: the one
+// the field is in, when that is not the page's own.
+async function clickMark(page, field, frame = page) {
+  const input = frame.locator(field);
   await expect
     .poll(async () => {
       const box = await input.boundingBox();
-      for (const mark of await marks(page).all()) {
+      for (const mark of await marks(frame).all()) {
         const at = await mark.boundingBox();
         if (at && at.x > box.x && at.x < box.x + box.width && at.y >= box.y - 4 && at.y < box.y + box.height) {
           await page.mouse.click(at.x + at.width / 2, at.y + at.height / 2);
@@ -187,7 +188,8 @@ async function openList(page, field = "#pass") {
 
 const noList = (page) => expect.poll(() => page.locator("vaultwerk-list").count()).toBe(0);
 
-// Runs code where the content script runs, as an attacker would who has taken over the page's process.
+// Runs code where the content script runs, as an attacker would who has taken over the page's process. `page` can also be
+// a frame of another site, which has a process of its own.
 async function inContentScript(app, page, expression) {
   const session = await app.context.newCDPSession(page);
   const found = [];
@@ -201,4 +203,4 @@ async function inContentScript(app, page, expression) {
   return result.value;
 }
 
-module.exports = { test, expect, EXTENSION_ID, marks, listFrame, openList, noList, inContentScript };
+module.exports = { test, expect, EXTENSION_ID, marks, clickMark, listFrame, openList, noList, inContentScript };

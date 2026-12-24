@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-const { test, expect, marks, listFrame, openList, noList, inContentScript } = require("./helpers.js");
+const { test, expect, marks, clickMark, listFrame, openList, noList, inContentScript } = require("./helpers.js");
 
 const SHOP = "https://shop.test";
 // Published test numbers.
@@ -247,6 +247,227 @@ test("another page of the shop gets nothing of a card approved for the first", a
   await browserApp.fake(() => fake.settle("ok"));
   await page.waitForTimeout(1500);
   await expect(page.locator("#number")).toHaveValue("");
+});
+
+// --- Payment companies in frames ---
+
+const PAY = "https://pay.test";
+const ADS = "https://ads.test";
+const ALL = `${PAY}/card-frame.html`;
+const partOf = (origin, part) => `${origin}/card-part.html?part=${part}`;
+const checkout = (frames, more = "") =>
+  `${SHOP}/card-checkout.html?${frames.map((frame) => `frame=${encodeURIComponent(frame)}`).join("&")}${more}`;
+
+async function frameAt(page, address) {
+  await expect.poll(() => page.frames().some((frame) => frame.url() === address)).toBe(true);
+  const frame = page.frames().find((one) => one.url() === address);
+  await frame.locator("input").first().waitFor();
+  return frame;
+}
+
+// Clicks the mark in a frame, and gives the list that opens in the shop's page.
+async function openFrom(page, address, field = "#number") {
+  const frame = await frameAt(page, address);
+  await expect(marks(frame)).toHaveCount(1);
+  // The browser sends a click in the first moment after the mark was drawn elsewhere, when the frame has its own process.
+  await page.waitForTimeout(600);
+  await clickMark(page, field, frame);
+  return listFrame(page);
+}
+
+test("one payment frame is filled after one approval, and the shop's page only with the name", async ({ browserApp }) => {
+  await browserApp.start({ cards: CARDS });
+  const page = await browserApp.page(checkout([ALL], "&own"));
+  const list = await openFrom(page, ALL);
+  await row(list, "Everyday card").click();
+  await expect(page.locator("#holder")).toHaveValue(EVERYDAY.cardholder);
+  const frame = await frameAt(page, ALL);
+  await expect(frame.locator("#number")).toHaveValue(EVERYDAY.number);
+  await expect(frame.locator("#expires")).toHaveValue("08/29");
+  await expect(frame.locator("#cvv")).toHaveValue(EVERYDAY.cvv);
+  await expect(page.locator("#number")).toHaveValue("");
+  await expect(page.locator("#cvv")).toHaveValue("");
+  await noList(page);
+  expect((await browserApp.sent("findCards"))[0]).toMatchObject({ origin: SHOP, payee: PAY });
+  expect((await browserApp.sent("fillCard"))[0].frames.sort()).toEqual([PAY, SHOP]);
+  expect(await browserApp.fake(() => fake.approvals)).toBe(1);
+  expect(await page.evaluate(() => window.submits)).toBe(0);
+});
+
+test("a frame for each field is filled, also when one comes during the approval", async ({ browserApp }) => {
+  await browserApp.start({ cards: CARDS, approval: "wait" });
+  const [number, expires, cvv] = ["number", "expires", "cvv"].map((part) => partOf(PAY, part));
+  const page = await browserApp.page(checkout([number, cvv]));
+  const list = await openFrom(page, number);
+  await page.evaluate((address) => addFrame(address), expires);
+  await frameAt(page, expires);
+  await row(list, "Everyday card").click();
+  await expect.poll(() => browserApp.sent("fillCard")).toHaveLength(1);
+  // The company replaces one while the user approves.
+  const old = await frameAt(page, number);
+  await page.evaluate(() => document.querySelector("iframe").remove());
+  await expect.poll(() => old.isDetached()).toBe(true);
+  await page.evaluate((address) => addFrame(address), number);
+  await frameAt(page, number);
+  await browserApp.fake(() => fake.settle("ok"));
+  await expect((await frameAt(page, number)).locator("input")).toHaveValue(EVERYDAY.number);
+  await expect((await frameAt(page, expires)).locator("input")).toHaveValue("08/29");
+  await expect((await frameAt(page, cvv)).locator("input")).toHaveValue(EVERYDAY.cvv);
+  await expect(page.locator("#holder")).toHaveValue(EVERYDAY.cardholder);
+  expect(await browserApp.fake(() => fake.approvals)).toBe(1);
+});
+
+test("the list is drawn in the shop's page below the frame, and closes again", async ({ browserApp }) => {
+  await browserApp.start({ cards: CARDS });
+  const number = partOf(PAY, "number");
+  const cvv = partOf(PAY, "cvv");
+  const page = await browserApp.page(checkout([cvv, number]));
+  const list = await openFrom(page, number);
+  await expect(list.getByRole("button")).toHaveCount(2);
+  const box = await page.locator("vaultwerk-list").boundingBox();
+  const frameBox = await page.locator("iframe").nth(1).boundingBox();
+  expect(box.height).toBeGreaterThan(200);
+  expect(Math.round(box.y)).toBe(Math.round(frameBox.y + frameBox.height + 4));
+  expect(Math.round(box.x)).toBe(Math.round(frameBox.x));
+
+  await page.keyboard.press("Escape");
+  await noList(page);
+  const frame = await frameAt(page, number);
+  for (const close of [
+    () => page.locator("h1").click(),
+    () => frame.locator("input").click({ position: { x: 5, y: 5 } }),
+    // Its own mark, once more.
+    () => clickMark(page, "#number", frame),
+    // Another frame of the checkout.
+    async () => (await frameAt(page, cvv)).locator("input").click({ position: { x: 5, y: 5 } }),
+  ]) {
+    await openFrom(page, number);
+    await close();
+    await noList(page);
+  }
+  expect(await browserApp.sent("fillCard")).toHaveLength(0);
+});
+
+test("the shortcut works in a payment frame", async ({ browserApp }) => {
+  await browserApp.start({ cards: CARDS });
+  const expires = partOf(PAY, "expires");
+  const number = partOf(PAY, "number");
+  const page = await browserApp.page(checkout([number, expires]));
+  await frameAt(page, number);
+  await (await frameAt(page, expires)).locator("input").click();
+  await browserApp.fake(async () => {
+    const [tab] = await chrome.tabs.query({ active: true });
+    fake.showList(tab);
+  });
+  const list = await listFrame(page);
+  await row(list, "Everyday card").click();
+  await expect((await frameAt(page, number)).locator("input")).toHaveValue(EVERYDAY.number);
+});
+
+test("a frame of the shop's own domain counts as the shop", async ({ browserApp }) => {
+  await browserApp.start({ cards: CARDS });
+  const own = "https://secure.shop.test/card-frame.html";
+  const page = await browserApp.page(checkout([own]));
+  const list = await openFrom(page, own);
+  await row(list, "Everyday card").click();
+  await expect((await frameAt(page, own)).locator("#number")).toHaveValue(EVERYDAY.number);
+  expect((await browserApp.sent("findCards"))[0]).toMatchObject({ origin: SHOP, payee: "https://secure.shop.test" });
+});
+
+test("another frame gets no part of the card, whatever it asks for", async ({ browserApp }) => {
+  await browserApp.start({ cards: CARDS, approval: "wait" });
+  const other = `${ADS}/card-frame.html`;
+  const page = await browserApp.page(checkout([ALL, other]));
+  const ads = await frameAt(page, other);
+  const list = await openFrom(page, ALL);
+  await row(list, "Everyday card").click();
+  await expect.poll(() => browserApp.sent("fillCard")).toHaveLength(1);
+  // Its process says it has every part, and asks for them again and again.
+  await inContentScript(browserApp, ads, `(() => {
+    globalThis.taken = [];
+    globalThis.asking = setInterval(async () => {
+      chrome.runtime.sendMessage({ type: "cardFields", parts: ["number", "cvv", "cardholder", "expires"] });
+      for (const type of ["takeCard", "take"]) {
+        const values = await chrome.runtime.sendMessage({ type });
+        if (values) taken.push(values);
+      }
+    }, 20);
+  })()`);
+  await browserApp.fake(() => fake.settle("ok"));
+  await expect(page.locator("#holder")).toHaveValue(EVERYDAY.cardholder);
+  await expect((await frameAt(page, ALL)).locator("#cvv")).toHaveValue(EVERYDAY.cvv);
+  await page.waitForTimeout(500);
+  expect(await inContentScript(browserApp, ads, "taken")).toEqual([]);
+  for (const id of ["number", "expires", "cvv"]) {
+    await expect(ads.locator(`#${id}`)).toHaveValue("");
+  }
+});
+
+test("the shop's own process gets neither the number nor the code of a payment frame", async ({ browserApp }) => {
+  await browserApp.start({ cards: CARDS, approval: "wait" });
+  const page = await browserApp.page(checkout([ALL]));
+  const list = await openFrom(page, ALL);
+  await row(list, "Everyday card").click();
+  await expect.poll(() => browserApp.sent("fillCard")).toHaveLength(1);
+  await inContentScript(browserApp, page, `(() => {
+    globalThis.taken = [];
+    globalThis.asking = setInterval(async () => {
+      chrome.runtime.sendMessage({ type: "cardFields", parts: ["number", "cvv", "cardholder", "expires"] });
+      const values = await chrome.runtime.sendMessage({ type: "takeCard" });
+      if (values) taken.push(values);
+    }, 20);
+  })()`);
+  await browserApp.fake(() => fake.settle("ok"));
+  await expect((await frameAt(page, ALL)).locator("#cvv")).toHaveValue(EVERYDAY.cvv);
+  await page.waitForTimeout(500);
+  for (const values of await inContentScript(browserApp, page, "taken")) {
+    expect(Object.keys(values).sort()).toEqual(["cardholder", "expires"]);
+  }
+});
+
+for (const [what, go] of [
+  ["to the same address", (page) => page.reload()],
+  ["to another shop", (page) => page.goto(checkout([ALL]).replace("shop.test", "other.test"))],
+]) {
+  test(`nothing is handed over once the shop's page has moved on ${what}`, async ({ browserApp }) => {
+    await browserApp.start({ cards: CARDS, approval: "wait" });
+    const page = await browserApp.page(checkout([ALL]));
+    const list = await openFrom(page, ALL);
+    await row(list, "Everyday card").click();
+    await expect.poll(() => browserApp.sent("fillCard")).toHaveLength(1);
+    await go(page);
+    const frame = await frameAt(page, ALL);
+    await browserApp.fake(() => fake.settle("ok"));
+    await page.waitForTimeout(2000);
+    await expect(frame.locator("#number")).toHaveValue("");
+    await expect(page.locator("#holder")).toHaveValue("");
+    // The approved one is used up.
+    expect(await browserApp.fake(() => [...fake.handles.values()].map(({ card }) => card.name))).toEqual(["Travel card"]);
+  });
+}
+
+for (const [what, address] of [
+  ["a sandboxed frame", checkout([ALL], "&sandbox=allow-scripts")],
+  ["a frame inside http", `http://plain.test/frame.html?src=${encodeURIComponent(ALL)}`],
+]) {
+  test(`no mark in ${what}`, async ({ browserApp }) => {
+    await browserApp.start({ cards: CARDS });
+    const page = await browserApp.page(address);
+    const frame = await frameAt(page, ALL);
+    await page.waitForTimeout(1500);
+    await expect(marks(frame)).toHaveCount(0);
+  });
+}
+
+test("a login in a frame of another site still has no list", async ({ browserApp }) => {
+  await browserApp.start({ cards: CARDS, records: [{ ...LOGIN, address: PAY }] });
+  const login = `${PAY}/login.html`;
+  const page = await browserApp.page(checkout([ALL, login]));
+  await frameAt(page, ALL);
+  const frame = await frameAt(page, login);
+  await page.waitForTimeout(1000);
+  await expect(marks(frame)).toHaveCount(0);
+  expect(await inContentScript(browserApp, frame, `chrome.runtime.sendMessage({ type: "open", wants: "login" })`)).toBeNull();
 });
 
 test("a page can't take a card, or ask for more parts",async ({ browserApp }) => {

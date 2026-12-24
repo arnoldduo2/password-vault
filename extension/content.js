@@ -12,6 +12,9 @@
   const ROOTS_MS = 2000;
   const POINTER_EVENTS = ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "dblclick"];
 
+  const CARD_TITLE = "Vaultwerk cards";
+  const isTop = window === window.top;
+
   // What a mark is for, by what its list is asked for.
   const LABELS = {
     login: "Vaultwerk: show logins for this field",
@@ -268,9 +271,44 @@
 
   async function openCards(input) {
     const turn = ++opening;
+    if (!isTop) {
+      // By the focus the shop's page finds this frame among its others.
+      input.focus({ preventScroll: true });
+    }
     const reply = await send({ type: "open", wants: "card" });
-    if (turn === opening && reply?.list && input.isConnected) {
-      drawList(reply.list, "Vaultwerk cards", null, input);
+    if (isTop && turn === opening && reply?.list && input.isConnected) {
+      drawList(reply.list, CARD_TITLE, null, input);
+    }
+  }
+
+  // The frame with the focus. It can take a moment until this page hears of it.
+  async function focusedFrame() {
+    for (let i = 0; i < 20; ++i) {
+      const active = focusedField();
+      if (active?.localName === "iframe") {
+        return active;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    // One in a closed shadow root: what holds it.
+    const active = focusedField();
+    return active === document.body ? null : active;
+  }
+
+  // A payment frame has asked for the list. It would be cut off there.
+  async function drawForFrame(id) {
+    closeList();
+    const turn = ++opening;
+    const frame = await focusedFrame();
+    if (turn === opening && frame) {
+      drawList(id, CARD_TITLE, null, frame);
+    }
+  }
+
+  // This frame can't see whether its list is open in the shop's page.
+  async function toggleCards(input) {
+    if (!(await send({ type: "closeCards" }))) {
+      await openCards(input);
     }
   }
 
@@ -384,11 +422,18 @@
       event.stopImmediatePropagation();
       event.preventDefault();
       if (event.type === "click" && event.isTrusted) {
-        const [input] = mark;
-        list?.input === input ? closeList(true) : openList(input);
+        const [input, { wants }] = mark;
+        if (wants === "card" && !isTop) {
+          toggleCards(input);
+        } else {
+          list?.input === input ? closeList(true) : openList(input);
+        }
       }
     } else if (event.type === "pointerdown" && event.isTrusted && event.target !== list?.host) {
       closeList();
+      if (!isTop && findCardFields()) {
+        send({ type: "closeCards" });
+      }
     }
   }
 
@@ -415,6 +460,8 @@
       // The worker waits until this is done.
       takeCard().finally(() => sendResponse(true));
       return true;
+    } else if (message.type === "draw" && isTop) {
+      drawForFrame(message.list);
     } else if (message.type === "ready") {
       fill(message.list);
     } else if (message.type === "close" && list?.id === message.list) {
@@ -445,7 +492,7 @@
     addEventListener("scroll", placeSoon, { capture: true, passive: true });
     addEventListener("resize", placeSoon);
     // Animations and late styles move fields without an event.
-    setInterval(() => marks.size > 0 && !document.hidden && placeAll(), 500);
+    setInterval(() => (marks.size > 0 || list) &&!document.hidden && placeAll(), 500);
   }
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", start, { once: true });

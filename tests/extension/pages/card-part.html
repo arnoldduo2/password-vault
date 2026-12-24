@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8"><title>One card field of a payment company</title></head>
+  <body style="margin: 4px">
+    <script>
+      // ?part=number, expires or cvv
+      const HINTS = { number: "cc-number", expires: "cc-exp", cvv: "cc-csc" };
+      const part = new URLSearchParams(location.search).get("part");
+      const input = document.createElement("input");
+      input.id = part;
+      input.autocomplete = HINTS[part];
+      input.style.width = "300px";
+      document.body.append(input);
+    </script>
+  </body>
+</html>
