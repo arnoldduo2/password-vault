@@ -305,6 +305,8 @@ test("a card and a password wait together, and the limits hold for both", async 
   await page.locator("#user").fill("arnold@mail.test");
   await page.locator("#pass").fill("made-up-typed-9");
   await page.getByRole("button", { name: "Sign in" }).click();
+  // Each is offered some seconds after its form is gone, so sent together either could be the first.
+  await expect.poll(() => badge(browserApp), { timeout: 15_000 }).toBe("1");
   await type(page, TYPED);
   await pay(page);
   await expect.poll(() => badge(browserApp), { timeout: 15_000 }).toBe("2");
