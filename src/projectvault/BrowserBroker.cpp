@@ -10,6 +10,8 @@
 #include "HelloProtection.h"
 #include "ItemTypes.h"
 #include "PayloadStore.h"
+#include "PaymentCompany.h"
+#include "PaymentData.h"
 #include "RecordDialog.h"
 #include "SiteMatch.h"
 #include "VaultSession.h"
@@ -56,12 +58,21 @@ const auto ResultField = QStringLiteral("result");
 const auto AccountsField = QStringLiteral("accounts");
 const auto AsNewField = QStringLiteral("asNew");
 const auto MaxLengthField = QStringLiteral("maxLength");
+const auto PayeeField = QStringLiteral("payee");
+const auto PartsField = QStringLiteral("parts");
+const auto FramesField = QStringLiteral("frames");
+// Of a card; the first three are also its field ids in PaymentData.
+const auto NumberField = QStringLiteral("number");
+const auto CvvField = QStringLiteral("cvv");
+const auto CardholderField = QStringLiteral("cardholder");
+const auto ExpiresField = QStringLiteral("expires");
 
 constexpr int MaxWrongPins = 3;
 constexpr int MaxWrongGuesses = 5;
 constexpr int MaxUsername = 1024;
 constexpr int MaxPassword = 4096;
 constexpr int MaxAccounts = 50;
+constexpr int MaxFrames = 50;
 constexpr int MaxBrowserName = 100;
 constexpr int TokenSize = 32;
 constexpr int HandleSize = 18;
@@ -105,6 +116,23 @@ bool validChoice(const QJsonObject& request)
            && (handle.isUndefined() || !asNew.toBool());
 }
 
+// The parts of a card a page can ask for. Its PIN is not one of them.
+bool validParts(const QJsonArray& parts)
+{
+    static const QStringList known{NumberField, CvvField, CardholderField, ExpiresField};
+    return !parts.isEmpty() && parts.size() <= known.size()
+           && std::all_of(parts.cbegin(), parts.cend(),
+                          [](const QJsonValue& part) { return known.contains(part.toString()); });
+}
+
+bool validFrames(const QJsonValue& frames)
+{
+    const auto origins = frames.toArray();
+    return frames.isArray() && origins.size() <= MaxFrames
+           && std::all_of(origins.cbegin(), origins.cend(),
+                          [](const QJsonValue& origin) { return parseSite(origin.toString()).has_value(); });
+}
+
 bool validRequest(const QString& type, const QJsonObject& request)
 {
     if (type == QStringLiteral("status") || type == QStringLiteral("launch") || type == QStringLiteral("unlock")) {
@@ -119,6 +147,13 @@ bool validRequest(const QString& type, const QJsonObject& request)
     }
     if (type == QStringLiteral("find")) {
         return parseSite(text(request, OriginField)) && isWhole(request.value(TabField));
+    }
+    if (type == QStringLiteral("findCards")) {
+        return payeeOf(text(request, OriginField), text(request, PayeeField)) && isWhole(request.value(TabField));
+    }
+    if (type == QStringLiteral("fillCard")) {
+        return !text(request, HandleField).isEmpty() && validParts(request.value(PartsField).toArray())
+               && validFrames(request.value(FramesField));
     }
     if (type == QStringLiteral("never")) {
         return parseSite(text(request, OriginField)).has_value();
@@ -153,6 +188,24 @@ bool isFillable(const CatalogRecord& record)
 bool isSeed(const CatalogRecord& record)
 {
     return record.type == TypeName::OtpSeed && record.hasPayload && !record.payloadFile && !record.linkedId.isNull();
+}
+
+bool isCard(const CatalogRecord& record)
+{
+    return !record.isAccount && record.type == TypeName::PaymentCard && record.hasPayload && !record.payloadFile;
+}
+
+// Whether the item still holds the value that `before` did.
+bool isUnchanged(const CatalogRecord& before, const CatalogRecord& now)
+{
+    return before.payloadShared == now.payloadShared && before.payloadId == now.payloadId
+           && before.payloadDigest == now.payloadDigest && before.lastFour == now.lastFour;
+}
+
+// A card is good until the end of its month.
+bool hasEnded(const QString& expires)
+{
+    return !expires.isEmpty() && expires < QDate::currentDate().toString(QStringLiteral("yyyy-MM"));
 }
 
 std::optional<CatalogRecord> recordWithId(const CatalogStore& store, const QUuid& id)
@@ -280,6 +333,9 @@ BrowserBroker::Outcome BrowserBroker::answer(quint64 client, const QString& type
     if (type == QStringLiteral("find")) {
         return find(client, request);
     }
+    if (type == QStringLiteral("findCards")) {
+        return findCards(client, request);
+    }
     if (type == QStringLiteral("generate")) {
         return generate(request);
     }
@@ -299,6 +355,9 @@ BrowserBroker::Outcome BrowserBroker::answer(quint64 client, const QString& type
     }
     if (type == QStringLiteral("fill")) {
         return fill(client, request);
+    }
+    if (type == QStringLiteral("fillCard")) {
+        return fillCard(client, request);
     }
     if (type == QStringLiteral("code")) {
         return code(client, request);
@@ -394,10 +453,7 @@ BrowserBroker::Outcome BrowserBroker::find(quint64 client, const QJsonObject& re
 {
     const auto origin = text(request, OriginField);
     const auto tab = request.value(TabField).toInt();
-    // What the tab was offered before is replaced.
-    m_handles.removeIf([client, tab](const auto& item) {
-        return item.value().until.hasExpired() || (item.value().client == client && item.value().tab == tab);
-    });
+    forgetOffers(client, tab);
     struct Match
     {
         const CatalogRecord* record;
@@ -446,7 +502,7 @@ BrowserBroker::Outcome BrowserBroker::fill(quint64 client, const QJsonObject& re
     if (offered == m_handles.constEnd() || offered->client != client) {
         return {{}, Expired};
     }
-    if (!offered->tab || offered->codeOnly) {
+    if (!offered->tab || offered->codeOnly || !offered->payee.isEmpty()) {
         return {{}, Expired};
     }
     const auto handle = *offered;
@@ -491,7 +547,7 @@ BrowserBroker::Outcome BrowserBroker::fill(quint64 client, const QJsonObject& re
 BrowserBroker::Outcome BrowserBroker::code(quint64 client, const QJsonObject& request)
 {
     const auto offered = m_handles.constFind(text(request, HandleField));
-    if (offered == m_handles.constEnd() || offered->client != client || !offered->tab) {
+    if (offered == m_handles.constEnd() || offered->client != client || !offered->tab || !offered->payee.isEmpty()) {
         return {{}, Expired};
     }
     const auto handle = *offered;
@@ -529,6 +585,100 @@ BrowserBroker::Outcome BrowserBroker::code(quint64 client, const QJsonObject& re
         return {{}, Failed};
     }
     return {{{QStringLiteral("code"), codes.first().code}, {QStringLiteral("validUntil"), codes.first().validUntil}}, {}};
+}
+
+void BrowserBroker::forgetOffers(quint64 client, int tab)
+{
+    m_handles.removeIf([client, tab](const auto& item) {
+        return item.value().until.hasExpired() || (item.value().client == client && item.value().tab == tab);
+    });
+}
+
+BrowserBroker::Outcome BrowserBroker::findCards(quint64 client, const QJsonObject& request)
+{
+    const auto tab = request.value(TabField).toInt();
+    forgetOffers(client, tab);
+    QVector<CatalogRecord> records;
+    const auto& all = m_session.store()->records();
+    std::copy_if(all.cbegin(), all.cend(), std::back_inserter(records), isCard);
+    std::stable_sort(records.begin(), records.end(), [](const CatalogRecord& left, const CatalogRecord& right) {
+        return left.name.compare(right.name, Qt::CaseInsensitive) < 0;
+    });
+    QJsonArray cards;
+    for (const auto& record : records.first(std::min<qsizetype>(records.size(), MaxAccounts))) {
+        const auto id = newHandle({.client = client,
+                                   .tab = tab,
+                                   .origin = text(request, OriginField),
+                                   .record = record.id,
+                                   .until = QDeadlineTimer(handleMs),
+                                   .payee = text(request, PayeeField)});
+        cards.append(QJsonObject{{HandleField, id},
+                                 {QStringLiteral("name"), record.name},
+                                 {QStringLiteral("bank"), record.service},
+                                 {QStringLiteral("lastFour"), record.lastFour},
+                                 {QStringLiteral("expired"), hasEnded(record.expires)}});
+    }
+    return {{{QStringLiteral("cards"), cards}}, {}};
+}
+
+BrowserBroker::Outcome BrowserBroker::fillCard(quint64 client, const QJsonObject& request)
+{
+    const auto offered = m_handles.constFind(text(request, HandleField));
+    if (offered == m_handles.constEnd() || offered->client != client || offered->payee.isEmpty()) {
+        return {{}, Expired};
+    }
+    const auto handle = *offered;
+    // One use, whatever comes of it.
+    m_handles.erase(offered);
+    const auto offeredRecord = recordWithId(*m_session.store(), handle.record);
+    const auto payee = payeeOf(handle.origin, handle.payee);
+    if (handle.until.hasExpired() || !offeredRecord || !isCard(*offeredRecord) || !payee) {
+        return {{}, Expired};
+    }
+    const ApprovalRequest approval{.site = siteName(handle.origin),
+                                   .name = offeredRecord->name,
+                                   .needsOwnPassword = !offeredRecord->payloadShared,
+                                   .card = true,
+                                   .lastFour = offeredRecord->lastFour,
+                                   .payee = *payee == Payee::Shop ? QString() : siteName(handle.payee),
+                                   .knownPayee = *payee == Payee::Known};
+    auto error = approveFill(approval);
+    if (!error.isEmpty()) {
+        return {{}, error};
+    }
+    // The window can have changed the item during the approval, which was for the card with those last four digits.
+    const auto record = recordWithId(*m_session.store(), handle.record);
+    if (!record || !isCard(*record) || !isUnchanged(*offeredRecord, *record)) {
+        return {{}, Expired};
+    }
+
+    std::optional<QString> value;
+    const auto wipeValue = qScopeGuard([&value] { wipe(value); });
+    error = readValue(*record, approval, value);
+    if (!error.isEmpty()) {
+        return {{}, error};
+    }
+    PaymentData data;
+    if (readPayment(record->type, *value, data) != PaymentRead::Ok) {
+        return {{}, Failed};
+    }
+    // Decided here and not by the extension: the number and the code are only for whom the approval named.
+    QJsonArray secretFrames;
+    for (const auto& frame : request.value(FramesField).toArray()) {
+        if (isSameParty(handle.payee, frame.toString())) {
+            secretFrames.append(frame);
+        }
+    }
+    Outcome outcome{{{QStringLiteral("secretFrames"), secretFrames}}, {}};
+    for (const auto& part : request.value(PartsField).toArray()) {
+        const auto name = part.toString();
+        const bool secret = name == NumberField || name == CvvField;
+        const auto stored = name == ExpiresField ? record->expires : data.values.value(name);
+        if (!stored.isEmpty() && (!secret || !secretFrames.isEmpty())) {
+            outcome.fields.insert(name, stored);
+        }
+    }
+    return outcome;
 }
 
 BrowserBroker::Outcome BrowserBroker::generate(const QJsonObject& request)
@@ -910,12 +1060,18 @@ QString BrowserBroker::approveOwn(const ApprovalRequest& request,
 QString BrowserBroker::approveFill(const ApprovalRequest& request)
 {
     const auto withMaster = [this, &request](const QString& why) {
-        QStringList lines{(request.seed.isEmpty() ? tr("Fill the login %1 at %2.") : tr("Fill the 2FA code of %1 at %2."))
+        QStringList lines{(request.card             ? tr("Fill the card %1 at %2.")
+                           : request.seed.isEmpty() ? tr("Fill the login %1 at %2.")
+                                                    : tr("Fill the 2FA code of %1 at %2."))
                               .arg(request.name, request.site)};
+        if (request.card && !request.lastFour.isEmpty()) {
+            lines.append(tr("It ends in %1.").arg(request.lastFour));
+        }
         if (!request.account.isEmpty()) {
             lines.append(tr("Account: %1").arg(request.account));
         }
-        const auto other = otherSiteText(request);
+        lines.append(payeeLines(request));
+        const auto other = request.card ? QString() : otherSiteText(request);
         if (!other.isEmpty()) {
             lines.append(other);
         }

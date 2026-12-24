@@ -51,7 +51,8 @@ QJsonObject errorReply(const QJsonObject& request, const QString& code)
 
 void wipeSecrets(const QJsonObject& message)
 {
-    for (const auto& field : {QStringLiteral("password"), QStringLiteral("token"), QStringLiteral("code")}) {
+    for (const auto& field : {QStringLiteral("password"), QStringLiteral("token"), QStringLiteral("code"),
+                              QStringLiteral("number"), QStringLiteral("cvv")}) {
         // The view points into the data of the object, which `value` keeps alive.
         const auto value = message.value(field);
         value.toStringView().visit([](auto text) {

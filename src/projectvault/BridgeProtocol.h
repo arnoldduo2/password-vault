@@ -21,8 +21,9 @@ constexpr quint32 MaxFrame = 65536;
 QByteArray frame(const QJsonObject& message);
 // The answer to `request` that says why it was not done.
 QJsonObject errorReply(const QJsonObject& request, const QString& code);
-// Overwrites the password, the token and the 2FA code of a message, also in every copy that shares its data. Qt has no way to do this,
-// so it relies on where a QJsonObject keeps its text (TestBridge::wipesSecrets).
+// Overwrites the password, the token, the 2FA code, and the number and security code of a card in a message, also in every
+// copy that shares its data. Qt has no way to do this, so it relies on where a QJsonObject keeps its text
+// (TestBridge::wipesSecrets).
 void wipeSecrets(const QJsonObject& message);
 
 // Takes the bytes of a stream as they come and gives back whole messages. It wipes the bytes it no longer needs.

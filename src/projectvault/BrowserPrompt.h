@@ -33,7 +33,18 @@ struct ApprovalRequest
     bool update = false;
     // Whether an update replaces a saved password, or gives the item its first one.
     bool replaces = true;
+    // For a payment card; else empty and unused. `site` is then the shop.
+    bool card = false;
+    QString lastFour;
+    // The host the card fields come from when that is not the shop.
+    QString payee;
+    bool knownPayee = false;
 };
+
+// The card's name with its last four digits.
+QString cardText(const ApprovalRequest& request);
+// Whose fields the card goes into, with a warning for a company that is not known. Empty when they are the shop's.
+QStringList payeeLines(const ApprovalRequest& request);
 
 // "Saved for %1, this page is %2.", or empty when the two are the same.
 QString otherSiteText(const ApprovalRequest& request);

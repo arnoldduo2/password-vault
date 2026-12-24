@@ -26,13 +26,17 @@ QString message(const char* text)
 
 QString titleFor(const ApprovalRequest& request)
 {
-    return request.update             ? message("Update a password")
+    return request.card               ? message("Fill this card?")
+           : request.update           ? message("Update a password")
            : request.seed.isEmpty() ? message("Fill a login")
                                     : message("Fill a 2FA code");
 }
 
 QStringList requestLines(const ApprovalRequest& request)
 {
+    if (request.card) {
+        return QStringList{cardText(request), message("Shop: %1").arg(request.site)} + payeeLines(request);
+    }
     QStringList lines{message("Site: %1").arg(request.site), message("Login: %1").arg(request.name)};
     if (!request.account.isEmpty()) {
         lines.append(message("Account: %1").arg(request.account));
@@ -47,6 +51,23 @@ QStringList requestLines(const ApprovalRequest& request)
     return lines;
 }
 } // namespace
+
+QString cardText(const ApprovalRequest& request)
+{
+    return request.lastFour.isEmpty() ? request.name : QStringLiteral("%1, ... %2").arg(request.name, request.lastFour);
+}
+
+QStringList payeeLines(const ApprovalRequest& request)
+{
+    if (request.payee.isEmpty()) {
+        return {};
+    }
+    QStringList lines{message("Card fields from: %1").arg(request.payee)};
+    if (!request.knownPayee) {
+        lines.append(message("Vaultwerk doesn't know this payment company. Go on only if you trust it."));
+    }
+    return lines;
+}
 
 QString otherSiteText(const ApprovalRequest& request)
 {
