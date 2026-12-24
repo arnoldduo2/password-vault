@@ -11,6 +11,8 @@ const TEXTS = {
   hostMissing: "Vaultwerk is not set up for this browser. Turn on the browser connection in Vaultwerk's settings.",
   limit: "Vaultwerk no longer compares passwords for this login until the next unlock.",
   locked: "Vaultwerk is locked.",
+  noCode: "No security code is stored for this card.",
+  noFields: "This page has no field that this card can be filled in.",
   notPaired: "This browser is not connected to your vault yet.",
   notRunning: "Vaultwerk is not running.",
   ownVault: "Store this password in Vaultwerk itself.",

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-// Finds the fields for a payment card in a page. A content script, loaded before forms.js, which leaves these fields out
+// Finds the fields for a payment card in a page, and fills them. A content script, loaded before forms.js, which leaves these fields out
 // of logins. It uses what forms.js declares only once a page is looked at.
 
 // Https all the way up and not sandboxed. Of any origin: many shops show the fields of a payment company in a frame.
@@ -9,7 +9,7 @@ const isCardPage =
   location.protocol === "https:" &&
   [...location.ancestorOrigins].every((origin) => origin.startsWith("https://"));
 
-const { isCardField, findCard, findCardFields } = (() => {
+const { isCardField, findCard, findCardFields, cardParts, fillCard } = (() => {
   const TEXT_TYPES = new Set(["text", "tel", "number", "password", "month", ""]);
   const HINTS = {
     "cc-number": "number",
@@ -120,5 +120,129 @@ const { isCardField, findCard, findCardFields } = (() => {
     return card?.number || card?.cvv ? card : null;
   }
 
-  return { isCardField, findCard, findCardFields };
+  // --- Filling them ---
+
+  const FIELDS = {
+    number: ["number"],
+    cvv: ["cvv"],
+    cardholder: ["cardholder", "givenName", "familyName"],
+    expires: ["expires", "month", "year"],
+  };
+
+  // The parts of a card this page has fields for.
+  function cardParts() {
+    const card = findCardFields();
+    return card ? Object.keys(FIELDS).filter((part) => FIELDS[part].some((name) => card[name])) : [];
+  }
+
+  // What a field says about the way it wants its value.
+  const advice = (input) => `${input.placeholder} ${input.getAttribute("aria-label") ?? ""} ${input.title}`;
+  // "YYYY", also in German, Dutch, French, Spanish, Italian and Portuguese.
+  const saysLongYear = (input) => /[yja]{4}/i.test(advice(input));
+  const saysShortYear = (input) => !saysLongYear(input) && /(^|[^a-z]|mm)[yja]{2}([^a-z]|$)/i.test(advice(input));
+
+  function expiryFor(input, year, month) {
+    if (input.type === "month") {
+      return `${year}-${month}`;
+    }
+    const { maxLength } = input;
+    const isLong = saysLongYear(input) || (!saysShortYear(input) && maxLength >= 6 && maxLength <= 9);
+    const shownYear = isLong ? year : year.slice(2);
+    // Too short for a sign between them.
+    const isTight = maxLength > 0 && maxLength < shownYear.length + 3;
+    return `${month}${isTight ? "" : "/"}${shownYear}`;
+  }
+
+  const yearFor = (input, year) => (input.maxLength === 2 || saysShortYear(input) ? year.slice(2) : year);
+
+  // Lists of the names of the months, in English and in the language of the page.
+  const monthNames = () => ["en", document.documentElement.lang || navigator.language].flatMap((language) => {
+    try {
+      const names = ["long", "short"].map((month) => new Intl.DateTimeFormat(language, { month, timeZone: "UTC" }));
+      return names.map((format) =>
+        [...Array(12).keys()].map((index) => format.format(Date.UTC(2000, index, 1)).toLowerCase().replace(".", "")));
+    } catch {
+      // Not the name of a language.
+      return [];
+    }
+  });
+
+  // 1 to 12, or 0 when the text names no month.
+  function monthIn(text) {
+    const said = text.trim().toLowerCase();
+    const number = Number(/^\d{1,2}(?!\d)/.exec(said)?.[0] ?? 0);
+    if (number >= 1 && number <= 12) {
+      return number;
+    }
+    for (const names of monthNames()) {
+      const index = names.findIndex((name) => said.replace(".", "") === name || said.startsWith(`${name} `));
+      if (index >= 0) {
+        return index + 1;
+      }
+    }
+    return 0;
+  }
+
+  function yearIn(text) {
+    const [digits = ""] = /\d{4}|\d{2}/.exec(text) ?? [];
+    return digits.length === 2 ? `20${digits}` : digits;
+  }
+
+  // For a list with month and year in one, such as "08/2029" or "2029-08".
+  function expiryIn(text) {
+    const [, first, second] = /(\d{4}|\d{1,2})\D+(\d{4}|\d{1,2})/.exec(text) ?? [];
+    if (!first) {
+      return "";
+    }
+    const [year, month] = first.length === 4 ? [first, second] : [second, first];
+    return `${yearIn(year)}-${month.padStart(2, "0")}`;
+  }
+
+  // Picks the first entry for which `read` finds `wanted` in what the user sees, or else in its value: the value can
+  // count from 0. Leaves the list alone when there is none.
+  function pick(select, wanted, read) {
+    const options = [...select.options];
+    const index = options.findIndex((option) => !option.disabled && (read(option.text) || read(option.value)) === wanted);
+    if (index < 0) {
+      return;
+    }
+    select.focus({ preventScroll: true });
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "selectedIndex").set.call(select, index);
+    select.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  // What each field gets: a text, or for a list a function that picks an entry.
+  function valuesFor({ number, cvv, cardholder = "", expires = "" }) {
+    const [year, month] = expires.split("-");
+    const names = cardholder.trim().split(/\s+/);
+    const inList = (wanted, read, textFor) => (field) =>
+      field.localName === "select" ? pick(field, wanted, read) : fillField(field, textFor(field));
+    const text = (value) => (value ? (field) => field.localName === "input" && fillField(field, value) : null);
+    return {
+      number: text(number),
+      expires: month ? inList(expires, expiryIn, (field) => expiryFor(field, year, month)) : null,
+      month: month ? inList(Number(month), monthIn, () => month) : null,
+      year: month ? inList(year, yearIn, (field) => yearFor(field, year)) : null,
+      cvv: text(cvv),
+      cardholder: text(cardholder),
+      givenName: text(names.slice(0, -1).join(" ")),
+      familyName: text(names.at(-1)),
+    };
+  }
+
+  // { number, cvv, cardholder, expires }, each optional; `expires` as "2029-08". Submits nothing.
+  async function fillCard(values) {
+    for (const [name, fill] of Object.entries(valuesFor(values))) {
+      // Looked up each time: a page that draws itself again has new fields.
+      const field = fill && findCardFields()?.[name];
+      if (field) {
+        fill(field);
+        // Lets the page draw itself again before the next field.
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    }
+  }
+
+  return { isCardField, findCard, findCardFields, cardParts, fillCard };
 })();

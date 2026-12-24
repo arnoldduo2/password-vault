@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+import { onCardFields } from "./checkout.js";
 import { connectBrowser, connectionView, launch, refresh, unlock, watchConnection } from "./connection.js";
-import { isList, openList, serveList, takeLogin } from "./fill.js";
+import { isList, openList, serveList, takeCard, takeLogin } from "./fill.js";
 import { isOwnPage, onTop, pageOf } from "./pages.js";
 import {
   answerPrompt, isPromptAction, onUsername, popupClosed, promptView, serveSubmission, watchPrompt,
@@ -65,6 +66,8 @@ chrome.runtime.onConnect.addListener((port) => {
 const PAGE_MESSAGES = {
   open: (message, sender) => openList(sender, message),
   take: (message, sender) => takeLogin(sender, message),
+  takeCard: (message, sender) => takeCard(sender),
+  cardFields: (message, sender) => onCardFields(pageOf(sender), message.parts),
   top: (message, sender) => onTop(pageOf(sender)),
   username: (message, sender) => onUsername(sender, message.username),
 };
