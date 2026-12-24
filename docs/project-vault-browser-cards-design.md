@@ -121,7 +121,8 @@ A card with its own password asks for that too. An expired card can be picked, b
 ## Security
 
 - `findCards` never returns more than the name, bank, last four digits and whether the card has expired. Cards aren't tied to a site, so any `https` page with a card field can bring up the list. The page itself can't read it.
-- `checkCard` answers only new, changed or same. It has the same limit on guesses as `check`.
+- `checkCard` answers only new, changed or same, and takes no security code. It has the same limit on guesses as `check`.
+- `saveCard` with a security code that is not the stored one counts as a guess too, even when its prompt is cancelled. The stored code, or the first one for a card that has none, does not count. Another expiry with the right number is no guess: a renewed card is ordinary.
 - Numbers and codes are held in memory only, never in the extension's storage or in logs, and are dropped after filling or saving. In Vaultwerk they are overwritten after use, with the limits described for release A.
 - Storing the security code means that PIN and Hello are all that stands before a complete card. That is why it is not ticked.
 - On a shared Windows account someone can still tamper with the extension. The warning in Settings also names cards.

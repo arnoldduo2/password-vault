@@ -425,6 +425,7 @@ private slots:
     void refusesABadCard();
     void checksACard();
     void limitsGuessingCards();
+    void limitsGuessingACode();
     void savesANewCard();
     void updatesACard();
     void savesACardOnlyWhenItCan();
@@ -2565,6 +2566,8 @@ void TestBrowserBroker::refusesABadCard()
                               QJsonValue(QStringLiteral("12a")), QJsonValue(QString()), QJsonValue(123)}) {
         QCOMPARE(resultOf(f.send(with(save, cvv, wrong))), bad);
     }
+    // Nobody is asked about a check, so it must not tell anything about a code.
+    QCOMPARE(resultOf(f.send(with(check, cvv, Cvv))), bad);
     const auto name = QStringLiteral("name");
     for (const auto& wrong : {QJsonValue(QStringLiteral("  ")), QJsonValue(QString(101, QLatin1Char('x'))),
                               QJsonValue(QJsonValue::Undefined)}) {
@@ -2649,6 +2652,44 @@ void TestBrowserBroker::limitsGuessingCards()
         QCOMPARE(resultOf(f.send(checkCardOf(CardNumber, QStringLiteral("2030-0%1").arg(i + 1)))), QStringLiteral("new"));
     }
     QCOMPARE(resultOf(f.send(checkCardOf(CardNumber, NextYear))), limit);
+}
+
+void TestBrowserBroker::limitsGuessingACode()
+{
+    Fixture f;
+    const auto id = addCard(f, CardName, WholeCard);
+    const auto cancelled = QStringLiteral("(cancelled)");
+    const auto limit = QStringLiteral("(limit)");
+    const auto saveWith = [](const QString& code, const QString& expires = NextYear) {
+        return with(saveCardOf(CardNumber, expires), QStringLiteral("cvv"), code);
+    };
+    // The right one, and a renewed card without a code, are no guess.
+    for (int i = 0; i < 6; ++i) {
+        QCOMPARE(resultOf(f.send(saveWith(Cvv))), QStringLiteral("same"));
+        QCOMPARE(resultOf(f.send(saveWith(Cvv, Later))), cancelled);
+        QCOMPARE(resultOf(f.send(saveCardOf(CardNumber, Later))), cancelled);
+    }
+    // An ordinary change is served.
+    f.prompt.answers = {Pin};
+    QCOMPARE(resultOf(f.send(saveWith(QStringLiteral("456")))), QStringLiteral("updated"));
+    QCOMPARE(storedCard(f, id).value(QStringLiteral("cvv")), QStringLiteral("456"));
+    // A cancelled prompt gives no new tries.
+    f.prompt.asked.clear();
+    for (int i = 0; i < 4; ++i) {
+        QCOMPARE(resultOf(f.send(saveWith(QStringLiteral("70%1").arg(i)), i % 2 + 1)), cancelled);
+    }
+    QCOMPARE(f.prompt.asked.size(), 4);
+    QCOMPARE(resultOf(f.send(saveWith(QStringLiteral("704")))), limit);
+    QCOMPARE(resultOf(f.send(saveWith(QStringLiteral("456")))), limit);
+    QCOMPARE(resultOf(f.send(checkCardOf(CardNumber, NextYear))), limit);
+    QCOMPARE(f.prompt.asked.size(), 4);
+
+    // The first code of a card that has none tells nothing.
+    Fixture g;
+    addCard(g, CardName, {{QStringLiteral("number"), CardNumber}});
+    for (int i = 0; i < 7; ++i) {
+        QCOMPARE(resultOf(g.send(saveWith(QStringLiteral("70%1").arg(i)))), cancelled);
+    }
 }
 
 void TestBrowserBroker::savesANewCard()

@@ -254,13 +254,14 @@ function isValid(request) {
         isCardNumber(request.number) &&
         isText(request.expires) &&
         /^(20\d\d-(0[1-9]|1[0-2]))?$/.test(request.expires) &&
-        (type === "checkCard" ||
-          (isText(request.name) &&
+        (type === "checkCard"
+          ? request.cvv === undefined
+          : isText(request.name) &&
             request.name.trim() !== "" &&
             request.name.trim().length <= 100 &&
             isText(request.cardholder) &&
             request.cardholder.length <= 255 &&
-            (request.cvv === undefined || /^\d{3,4}$/.test(request.cvv))))
+            (request.cvv === undefined || /^\d{3,4}$/.test(request.cvv)))
       );
     default:
       return false;
@@ -467,13 +468,12 @@ function matchCard(request) {
   if (known.some(isStored) || tail.some((card) => card.own && hasMonth(card, request))) {
     return { result: "same" };
   }
-  if (known.length > 0) {
-    return { result: "changed" };
+  if (known.length === 0 || known.some(({ cvv }) => cvv && request.cvv && cvv !== request.cvv)) {
+    for (const card of tail) {
+      fake.guesses.set(card, (fake.guesses.get(card) ?? 0) + 1);
+    }
   }
-  for (const card of tail) {
-    fake.guesses.set(card, (fake.guesses.get(card) ?? 0) + 1);
-  }
-  return { result: "new" };
+  return { result: known.length > 0 ? "changed" : "new" };
 }
 
 async function saveCard(client, request) {

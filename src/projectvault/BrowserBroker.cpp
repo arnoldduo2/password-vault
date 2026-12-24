@@ -178,7 +178,9 @@ bool validRequest(const QString& type, const QJsonObject& request)
                && validFrames(request.value(FramesField));
     }
     if (type == QStringLiteral("checkCard") || type == QStringLiteral("saveCard")) {
-        return validCard(request) && (type == QStringLiteral("checkCard") || validCardDetails(request));
+        // A check asks nobody, so it takes no code: it would tell whether that is right.
+        return validCard(request)
+               && (type == QStringLiteral("checkCard") ? !request.contains(CvvField) : validCardDetails(request));
     }
     if (type == QStringLiteral("never")) {
         return parseSite(text(request, OriginField)).has_value();
@@ -903,6 +905,7 @@ QString BrowserBroker::matchCard(const QJsonObject& request, CardMatch& match)
     if (guessesUsedUp(candidates)) {
         return Limit;
     }
+    bool wrongCode = false;
     for (const auto& record : std::as_const(candidates)) {
         if (!record.payloadShared) {
             continue;
@@ -919,10 +922,12 @@ QString BrowserBroker::matchCard(const QJsonObject& request, CardMatch& match)
         if (readPayment(record.type, *value, data) != PaymentRead::Ok || data.values.value(NumberField) != number.text) {
             continue;
         }
-        if (hasMonth(record) && (code.text.isEmpty() || data.values.value(CvvField) == code.text)) {
+        const auto stored = data.values.value(CvvField);
+        if (hasMonth(record) && (code.text.isEmpty() || stored == code.text)) {
             match.state = CardMatch::Same;
             return {};
         }
+        wrongCode = wrongCode || (!code.text.isEmpty() && !stored.isEmpty() && stored != code.text);
         // Of several the last one to expire is the one that was renewed.
         if (!match.record || match.record->expires < record.expires) {
             match.state = CardMatch::Changed;
@@ -935,7 +940,9 @@ QString BrowserBroker::matchCard(const QJsonObject& request, CardMatch& match)
                     [&hasMonth](const CatalogRecord& record) { return !record.payloadShared && hasMonth(record); })) {
         match.state = CardMatch::Same;
     }
-    if (match.state == CardMatch::New) {
+    // A wrong code too, and before any prompt, or whoever cancels that could go on trying. The month is not counted: a
+    // renewed card is ordinary, and its month is no secret like the code.
+    if (match.state == CardMatch::New || (match.state == CardMatch::Changed && wrongCode)) {
         countWrongGuess(candidates);
     }
     return {};

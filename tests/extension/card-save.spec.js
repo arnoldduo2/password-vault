@@ -341,6 +341,28 @@ test("after too many wrong guesses the prompt says why", async ({ browserApp }) 
   );
 });
 
+test("another code is served, but not over and over", async ({ browserApp }) => {
+  const stored = { ...STORED, expires: "2029-08", cvv: "999" };
+  const page = await start(browserApp, "/card-shop.html", { cards: [stored], approval: "cancelled" });
+  await type(page, { ...TYPED, expires: "09/29" });
+  await pay(page);
+  const popup = await prompt(browserApp);
+  await popup.getByLabel("Save the security code too").check();
+  for (let i = 1; i <= 5; ++i) {
+    await button(popup, "Update card").click();
+    await expect.poll(() => saves(browserApp)).toHaveLength(i);
+    await expect(popup.locator("#note")).toHaveText("Cancelled in Vaultwerk.");
+  }
+  await button(popup, "Update card").click();
+  await expect(popup.locator("#note")).toHaveText(
+    "Vaultwerk no longer compares cards with the same last four digits until the next unlock.",
+  );
+  // A check asks nobody, so it never has the code.
+  for (const asked of await browserApp.sent("checkCard")) {
+    expect(asked.cvv).toBeUndefined();
+  }
+});
+
 test("a page can't have a card saved, or make up more than a card", async ({ browserApp }) => {
   const page = await start(browserApp);
   await expect(marks(page)).toHaveCount(1);
