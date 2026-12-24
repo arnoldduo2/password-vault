@@ -39,6 +39,9 @@ struct ApprovalRequest
     // The host the card fields come from when that is not the shop.
     QString payee;
     bool knownPayee = false;
+    // For an update of a card: the month to store, "yyyy-MM" or empty, and whether the stored security code goes.
+    QString expires;
+    bool dropsCode = false;
 };
 
 // The card's name with its last four digits.

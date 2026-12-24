@@ -103,6 +103,8 @@ QString groupPaymentValue(PaymentFormat format, const QString& value);
 // card's number holds anything but digits.
 QString paymentLastFour(const QString& type, const QMap<QString, QString>& values);
 
+// 12 to 19 digits and nothing else, of which the last is the right check digit.
+bool looksLikeCardNumber(const QString& number);
 // Why the item can't be saved, or empty.
 QString paymentProblem(const QString& type, const QMap<QString, QString>& values);
 // Likely typing mistakes, which don't stop the save. They never quote the value.

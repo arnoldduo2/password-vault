@@ -95,7 +95,24 @@ private:
         QString token;
     };
 
-    // How often `check` was wrong about one login.
+    // What the vault knows of a card typed on a page.
+    struct CardMatch
+    {
+        enum State
+        {
+            New,
+            Changed,
+            Same
+        };
+        State state = New;
+        // The one to update, when it is Changed.
+        std::optional<CatalogRecord> record;
+        bool hasCode = false;
+        // The generation of the shared vault this was read from.
+        QUuid readFrom;
+    };
+
+    // How often a check was wrong about one item.
     struct Guesses
     {
         QList<QDeadlineTimer> wrong;
@@ -138,8 +155,25 @@ private:
     // Offers the known logins for an update, and a new login where that is possible.
     Outcome choose(quint64 client, const QJsonObject& request, const Known& known);
     QString newHandle(const Handle& handle);
+    // Compares a typed card with the stored ones that have its last four digits. Returns the error to reply with.
+    QString matchCard(const QJsonObject& request, CardMatch& match);
+    Outcome checkCard(const QJsonObject& request);
+    Outcome saveCard(const QJsonObject& request);
+    // Both return the error to reply with.
+    QString saveNewCard(const QJsonObject& request, const CardMatch& match);
+    QString updateCard(const QJsonObject& request, const CardMatch& match);
+    // Whether a check of these items must be refused. Asked before they are read.
+    bool guessesUsedUp(const QVector<CatalogRecord>& records);
+    void countWrongGuess(const QVector<CatalogRecord>& records);
     // Both store `value` in one step with the record, or change nothing. They return the error to reply with.
-    QString storeShared(const std::optional<QUuid>& known, CatalogRecord record, const QString& value);
+    // `amend` changes the record as it is at that moment, or refuses with false because the window changed it.
+    // `readFrom` is the generation `value` was made from, when it was made from a stored one: with any other it is Busy.
+    QString storeShared(const std::optional<QUuid>& known,
+                        CatalogRecord record,
+                        const QString& value,
+                        const std::function<bool(CatalogRecord&)>& amend = {},
+                        const std::optional<QUuid>& readFrom = {},
+                        bool keepPrevious = true);
     QString storeOwn(const CatalogRecord& known, const ApprovalRequest& request, const QString& value);
 
     // These ask until the answer is right. They return the error to reply with; empty when approved.

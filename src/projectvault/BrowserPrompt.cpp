@@ -3,6 +3,7 @@
  */
 
 #include "BrowserPrompt.h"
+#include "PaymentData.h"
 
 #include <QCoreApplication>
 #include <QDialog>
@@ -26,7 +27,7 @@ QString message(const char* text)
 
 QString titleFor(const ApprovalRequest& request)
 {
-    return request.card               ? message("Fill this card?")
+    return request.card               ? request.update ? message("Update this card?") : message("Fill this card?")
            : request.update           ? message("Update a password")
            : request.seed.isEmpty() ? message("Fill a login")
                                     : message("Fill a 2FA code");
@@ -79,7 +80,14 @@ QString otherSiteText(const ApprovalRequest& request)
 std::optional<QString> BrowserPromptWindow::pin(const ApprovalRequest& request, const QString& problem)
 {
     auto lines = requestLines(request);
-    if (request.update) {
+    if (request.card && request.update) {
+        if (!request.expires.isEmpty()) {
+            lines.append(message("Expires: %1").arg(displayExpiry(request.expires)));
+        }
+        lines.append(request.dropsCode ? message("What you typed replaces the stored details. The stored security code is "
+                                                 "removed, as a renewed card has a new one.")
+                                       : message("What you typed replaces the stored details."));
+    } else if (request.update) {
         lines.append(!request.replaces
                          ? message("This login has no password yet. The new one is saved in it.")
                      : request.needsOwnPassword
