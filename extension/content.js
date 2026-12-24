@@ -10,6 +10,11 @@
   const LIST = { width: 320, height: 264 };
   const SCAN_MS = 250;
   const ROOTS_MS = 2000;
+  // What a transition changes when it shows something, and not only its colour.
+  const MOVES = new Set([
+    "opacity", "transform", "translate", "scale", "left", "right", "top", "margin-left", "width", "height", "max-height",
+    "grid-template-rows", "clip-path", "visibility",
+  ]);
   const POINTER_EVENTS = ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "dblclick"];
 
   const CARD_TITLE = "Vaultwerk cards";
@@ -490,7 +495,14 @@
       scanSoon();
     }, true);
     addEventListener("scroll", placeSoon, { capture: true, passive: true });
-    addEventListener("resize", placeSoon);
+    addEventListener("resize", () => {
+      placeSoon();
+      scanSoon();
+    });
+    // The next step of a form can slide or fade into view, and is only there at the end of that.
+    for (const type of ["transitionend", "animationend"]) {
+      addEventListener(type, ({ propertyName }) => (!propertyName || MOVES.has(propertyName)) && scanSoon(), true);
+    }
     // Animations and late styles move fields without an event.
     setInterval(() => (marks.size > 0 || list) &&!document.hidden && placeAll(), 500);
   }

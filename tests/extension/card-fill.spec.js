@@ -54,7 +54,77 @@ for (const form of ["gift", "loyalty", "others", "twoFactor", "codeWithoutCard",
   });
 }
 
-test("a security code in a password field is no login", async ({ browserApp }) => {
+for (const form of [
+  "faint", "faintTogether", "farRight", "clipped", "clippedAround", "clippedBelow", "behind", "behindPanel", "behindBelow",
+  "flat", "flatScroller", "leftOfScroller",
+]) {
+  test(`a field the user can't see does not count: ${form}`, async ({ browserApp }) => {
+    await browserApp.start({ cards: CARDS });
+    const page = await browserApp.page(`${SHOP}/card-variants.html?form=${form}`);
+    expect(await inContentScript(browserApp, page, FOUND)).toEqual({ cvv: "cvv" });
+    await fillFrom(page, "[data-part=cvv]");
+    await expect(page.locator("[data-part=cvv]")).toHaveValue(EVERYDAY.cvv);
+    await expect(page.locator("#trap")).toHaveValue("");
+    expect((await browserApp.sent("fillCard"))[0].parts).toEqual(["cvv"]);
+  });
+}
+
+for (const form of [
+  "below", "scroller", "scrollerBelow", "sideways", "rounded", "roundedBelow", "panel", "faded", "labelled", "banner", "layered",
+]) {
+  test(`a field the user can get to counts: ${form}`, async ({ browserApp }) => {
+    await browserApp.start();
+    const page = await browserApp.page(`${SHOP}/card-variants.html?form=${form}`);
+    expect(await inContentScript(browserApp, page, FOUND)).toEqual({ number: "number" });
+    // The same once it was scrolled to, and with the page scrolled away from it.
+    await page.locator("[data-part=number]").scrollIntoViewIfNeeded();
+    expect(await inContentScript(browserApp, page, FOUND)).toEqual({ number: "number" });
+    await page.evaluate(() => scrollTo(0, 0));
+    expect(await inContentScript(browserApp, page, FOUND)).toEqual({ number: "number" });
+  });
+}
+
+test("a field far to the right of a wide page counts while it is in view", async ({ browserApp }) => {
+  await browserApp.start();
+  const page = await browserApp.page(`${SHOP}/card-variants.html?form=wide`);
+  expect(await inContentScript(browserApp, page, FOUND)).toBeNull();
+  await page.locator("[data-part=number]").scrollIntoViewIfNeeded();
+  expect(await inContentScript(browserApp, page, FOUND)).toEqual({ number: "number" });
+});
+
+for (const [what, style] of [
+  ["slides in", "transform: translateX(3000px)"],
+  ["fades in", "opacity: 0.01"],
+]) {
+  test(`the step of a form that ${what} gets its mark then`, async ({ browserApp }) => {
+    await browserApp.start();
+    const page = await browserApp.page(`${SHOP}/card-variants.html?form=below`);
+    await page.evaluate((hidden) => {
+      const form = document.querySelector("form");
+      form.firstElementChild.remove();
+      form.style.cssText = `${hidden}; transition: all 1.5s step-end`;
+    }, style);
+    await page.waitForTimeout(700);
+    await expect(marks(page)).toHaveCount(0);
+    await page.evaluate(() => {
+      document.querySelector("form").style.transform = "none";
+      document.querySelector("form").style.opacity = "1";
+    });
+    await expect(marks(page)).toHaveCount(1);
+  });
+}
+
+for (const form of ["loginScroller", "loginBelow"]) {
+  test(`a login the user has to scroll to is found: ${form}`, async ({ browserApp }) => {
+    await browserApp.start();
+    const page = await browserApp.page(`${SHOP}/card-variants.html?form=${form}`);
+    expect(
+      await inContentScript(browserApp, page, "findForms(document).map(({ username, password }) => [username.name, password.name])"),
+    ).toEqual([["user", "pass"]]);
+  });
+}
+
+test("a security code in a password field is no login",async ({ browserApp }) => {
   await browserApp.start({ records: [LOGIN] });
   const page = await browserApp.page(`${SHOP}/card-shop.html`);
   expect(await inContentScript(browserApp, page, "findForms(document).length")).toBe(0);

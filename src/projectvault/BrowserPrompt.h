@@ -39,6 +39,10 @@ struct ApprovalRequest
     // The host the card fields come from when that is not the shop.
     QString payee;
     bool knownPayee = false;
+    // What each can get of the card at most, for a fill: "number", "cvv", "cardholder" and "expires". A page can ask
+    // for more than the user sees fields for.
+    QStringList shopParts;
+    QStringList payeeParts;
     // For an update of a card: the month to store, "yyyy-MM" or empty, and whether the stored security code goes.
     QString expires;
     bool dropsCode = false;
@@ -48,7 +52,10 @@ struct ApprovalRequest
 QString cardText(const ApprovalRequest& request);
 // The registered domain of `site`, which can be hard to find in a long address. Empty when that is all there is to it.
 QStringList domainLines(const QString& site);
-// Whose fields the card goes into, with a warning for a company that is not known. Empty when they are the shop's.
+// What the shop can get of a card. Empty for nothing.
+QStringList shopLines(const ApprovalRequest& request);
+// Whose fields the card goes into, with a warning for a company that is not known, and what it can get. Empty when they
+// are the shop's.
 QStringList payeeLines(const ApprovalRequest& request);
 
 // "Saved for %1, this page is %2.", or empty when the two are the same.

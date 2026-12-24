@@ -416,6 +416,7 @@ private slots:
     void fillsACardAfterPinAndHello();
     void namesShopAndPayee();
     void givesSecretsOnlyToThePayee();
+    void saysWhatEachPartyCanGet();
     void usesACardHandleOnce();
     void asksForTheOwnPasswordOfACard();
     void stopsACardWhenLocked();
@@ -2350,6 +2351,83 @@ void TestBrowserBroker::givesSecretsOnlyToThePayee()
     QCOMPARE(reply.value(QStringLiteral("secretFrames")), QJsonValue(QJsonArray()));
     QVERIFY(!reply.contains(QStringLiteral("number")) && !reply.contains(QStringLiteral("cvv")));
     QCOMPARE(reply.value(QStringLiteral("cardholder")).toString(), Holder);
+}
+
+void TestBrowserBroker::saysWhatEachPartyCanGet()
+{
+    Fixture f;
+    addCard(f, CardName, WholeCard);
+    addCard(f, QStringLiteral("Undated"), WholeCard, {});
+    const auto number = QStringLiteral("number");
+    const auto cvv = QStringLiteral("cvv");
+    const auto holder = QStringLiteral("cardholder");
+    const auto expires = QStringLiteral("expires");
+    const auto ads = QStringLiteral("https://ads.example");
+    const auto shopSubdomain = QStringLiteral("https://pay.shop.example");
+    struct Case
+    {
+        QString card;
+        QString payee;
+        QJsonArray parts;
+        QJsonArray frames;
+        QString shopLine;
+        QString payeeLine;
+    };
+    const QVector<Case> cases{
+        {CardName, Shop, {expires, cvv, number, holder}, {Shop},
+         QStringLiteral("The shop can get: card number, security code, name, expiry."), {}},
+        {CardName, shopSubdomain, {number, holder}, {shopSubdomain},
+         QStringLiteral("The shop can get: card number, name."), {}},
+        // The user sees one field, and learns that there is another.
+        {CardName, Company, {number, cvv}, {Company}, {},
+         QStringLiteral("These card fields can get: card number, security code.")},
+        {CardName, Company, {number, holder, expires}, {Company, Shop, ads},
+         QStringLiteral("The shop can get: name, expiry."),
+         QStringLiteral("These card fields can get: card number, name, expiry.")},
+        // The shop has no field for them, or there is nothing it may have.
+        {CardName, Company, {number, holder}, {Company, ads}, {},
+         QStringLiteral("These card fields can get: card number, name.")},
+        {CardName, Company, {number}, {Company, Shop}, {}, QStringLiteral("These card fields can get: card number.")},
+        {CardName, Company, {number, holder}, {Shop}, QStringLiteral("The shop can get: name."), {}},
+        {QStringLiteral("Undated"), Shop, {number, expires}, {Shop}, QStringLiteral("The shop can get: card number."), {}},
+    };
+    BrowserPromptWindow window;
+    for (const auto& [card, payee, parts, frames, shopLine, payeeLine] : cases) {
+        for (const bool master : {false, true}) {
+            f.hello.reason = master ? QStringLiteral("not set up") : QString();
+            f.prompt.answers = {master ? Password : Pin};
+            const auto reply = fillCard(f, cardHandle(f, card, payee), parts, frames);
+            QCOMPARE(errorOf(reply), QStringLiteral("no error"));
+            QStringList shown;
+            QTimer::singleShot(0, qApp, [&shown] {
+                auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+                for (const auto* label : dialog->findChildren<QLabel*>()) {
+                    shown.append(label->text().split(QLatin1Char('\n')));
+                }
+                dialog->reject();
+            });
+            if (master) {
+                QVERIFY(!window.masterPassword(f.prompt.lastReason, {}));
+            } else {
+                QVERIFY(!window.pin(f.prompt.last, {}));
+            }
+            const auto gets = shown.filter(QStringLiteral("can get:"));
+            auto expected = QStringList{shopLine, payeeLine};
+            expected.removeAll(QString());
+            QCOMPARE(gets, expected);
+            // It hands out what it said, and nothing else.
+            const auto all = gets.join(QLatin1Char(' '));
+            QCOMPARE(reply.contains(number), all.contains(QStringLiteral("card number")));
+            QCOMPARE(reply.contains(cvv), all.contains(QStringLiteral("security code")));
+            QCOMPARE(reply.contains(holder), all.contains(QStringLiteral("name")));
+            QCOMPARE(reply.contains(expires), all.contains(QStringLiteral("expiry")));
+        }
+    }
+    // Nobody who asks may have the name, so it is not sent.
+    f.hello.reason.clear();
+    f.prompt.answers = {Pin};
+    const auto reply = fillCard(f, cardHandle(f, CardName, Company), {number, holder, expires}, {ads});
+    QVERIFY(!reply.contains(number) && !reply.contains(holder) && !reply.contains(expires));
 }
 
 void TestBrowserBroker::usesACardHandleOnce()

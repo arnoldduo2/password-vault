@@ -450,7 +450,8 @@ async function fillCard(client, request) {
     return { error };
   }
   const secretFrames = request.frames.filter((origin) => isSameParty(handle.payee, origin));
-  const isAllowed = (part) => secretFrames.length > 0 || !["number", "cvv"].includes(part);
+  const shopAsks = request.frames.includes(handle.origin);
+  const isAllowed = (part) => secretFrames.length > 0 || (shopAsks && !["number", "cvv"].includes(part));
   const parts = request.parts.filter((part) => handle.card[part] && isAllowed(part));
   return { secretFrames, ...Object.fromEntries(parts.map((part) => [part, handle.card[part]])) };
 }

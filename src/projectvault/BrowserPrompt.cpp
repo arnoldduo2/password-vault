@@ -68,11 +68,24 @@ QString breakable(const QString& text)
     return result;
 }
 
+// The parts of a card in plain words.
+QString partsText(const QStringList& parts)
+{
+    QStringList words;
+    for (const auto& part : parts) {
+        words.append(part == QStringLiteral("number")       ? message("card number")
+                     : part == QStringLiteral("cvv")        ? message("security code")
+                     : part == QStringLiteral("cardholder") ? message("name")
+                                                            : message("expiry"));
+    }
+    return words.join(QStringLiteral(", "));
+}
+
 QStringList requestLines(const ApprovalRequest& request)
 {
     if (request.card) {
         return QStringList{cardText(request), message("Shop: %1").arg(request.site)} + domainLines(request.site)
-               + payeeLines(request);
+               + shopLines(request) + payeeLines(request);
     }
     QStringList lines{message("Site: %1").arg(request.site)};
     lines.append(domainLines(request.site));
@@ -114,7 +127,16 @@ QStringList payeeLines(const ApprovalRequest& request)
     if (!request.knownPayee) {
         lines.append(message("Vaultwerk doesn't know this payment company. Go on only if you trust it."));
     }
+    if (!request.payeeParts.isEmpty()) {
+        lines.append(message("These card fields can get: %1.").arg(partsText(request.payeeParts)));
+    }
     return lines;
+}
+
+QStringList shopLines(const ApprovalRequest& request)
+{
+    return request.shopParts.isEmpty() ? QStringList()
+                                       : QStringList{message("The shop can get: %1.").arg(partsText(request.shopParts))};
 }
 
 QString otherSiteText(const ApprovalRequest& request)

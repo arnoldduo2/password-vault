@@ -60,7 +60,10 @@ It would be a failure if a card number reached the browser without approval, or 
  | Fill this card?                          |
  | Everyday card, ... 4242                  |
  | Shop:              shop.example          |
+ | The shop can get: name.                  |
  | Card fields from:  stripe.com            |
+ | These card fields can get: card number,  |
+ | security code, name, expiry.             |
  | PIN  [        ]                          |
  +------------------------------------------+
 ```
@@ -68,6 +71,8 @@ It would be a failure if a card number reached the browser without approval, or 
    For a company that is not known: "Vaultwerk doesn't know this payment company. Go on only if you trust it." On a page without foreign frames only the one address is shown.
 
    A long address is shown in full, over several lines, as it can begin like that of a known company. When it is more than the registered domain, a line of its own says "Belongs to: example.com". Both also hold for logins.
+
+   The window and the master password text say what each party can get, as a page can have fields that the user does not see. It is the most the party can get: Vaultwerk is told which parts the whole page asks for, not in which frame, and it doesn't open the card before the approval, so a part that isn't stored is named too. Nothing that is not named is sent.
 3. The card is filled. The user checks it and pays. A field that Vaultwerk could not fill stays empty.
 
 A card with its own password asks for that too. An expired card can be picked, but says so.

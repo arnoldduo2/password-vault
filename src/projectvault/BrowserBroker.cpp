@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <utility>
 
 namespace ProjectVault
 {
@@ -668,13 +669,43 @@ BrowserBroker::Outcome BrowserBroker::fillCard(quint64 client, const QJsonObject
     if (handle.until.hasExpired() || !offeredRecord || !isCard(*offeredRecord) || !payee) {
         return {{}, Expired};
     }
+    // Decided here and not by the extension: the number and the code are only for whom the approval names. The name and
+    // the expiry are for the shop's page as well, when that has fields for a card.
+    const auto frames = request.value(FramesField).toArray();
+    QJsonArray secretFrames;
+    for (const auto& frame : frames) {
+        if (isSameParty(handle.payee, frame.toString())) {
+            secretFrames.append(frame);
+        }
+    }
+    const bool shopAsks = frames.contains(handle.origin);
+    QStringList payeeParts;
+    QStringList shopParts;
+    for (const auto& part : {NumberField, CvvField, CardholderField, ExpiresField}) {
+        if (!request.value(PartsField).toArray().contains(part)
+            || (part == ExpiresField && offeredRecord->expires.isEmpty())) {
+            continue;
+        }
+        if (!secretFrames.isEmpty()) {
+            payeeParts.append(part);
+        }
+        if (shopAsks && part != NumberField && part != CvvField) {
+            shopParts.append(part);
+        }
+    }
+    // The shop's own fields: one party, so one list, which has all of the other.
+    if (*payee == Payee::Shop && !payeeParts.isEmpty()) {
+        shopParts = std::exchange(payeeParts, {});
+    }
     const ApprovalRequest approval{.site = siteName(handle.origin),
                                    .name = offeredRecord->name,
                                    .needsOwnPassword = !offeredRecord->payloadShared,
                                    .card = true,
                                    .lastFour = offeredRecord->lastFour,
                                    .payee = *payee == Payee::Shop ? QString() : siteName(handle.payee),
-                                   .knownPayee = *payee == Payee::Known};
+                                   .knownPayee = *payee == Payee::Known,
+                                   .shopParts = shopParts,
+                                   .payeeParts = payeeParts};
     auto error = approveFill(approval);
     if (!error.isEmpty()) {
         return {{}, error};
@@ -695,20 +726,12 @@ BrowserBroker::Outcome BrowserBroker::fillCard(quint64 client, const QJsonObject
     if (readPayment(record->type, *value, data) != PaymentRead::Ok) {
         return {{}, Failed};
     }
-    // Decided here and not by the extension: the number and the code are only for whom the approval named.
-    QJsonArray secretFrames;
-    for (const auto& frame : request.value(FramesField).toArray()) {
-        if (isSameParty(handle.payee, frame.toString())) {
-            secretFrames.append(frame);
-        }
-    }
     Outcome outcome{{{QStringLiteral("secretFrames"), secretFrames}}, {}};
-    for (const auto& part : request.value(PartsField).toArray()) {
-        const auto name = part.toString();
-        const bool secret = name == NumberField || name == CvvField;
-        const auto stored = name == ExpiresField ? record->expires : data.values.value(name);
-        if (!stored.isEmpty() && (!secret || !secretFrames.isEmpty())) {
-            outcome.fields.insert(name, stored);
+    // What the approval said, and nothing else.
+    for (const auto& part : payeeParts + shopParts) {
+        const auto stored = part == ExpiresField ? record->expires : data.values.value(part);
+        if (!stored.isEmpty()) {
+            outcome.fields.insert(part, stored);
         }
     }
     return outcome;
@@ -1301,6 +1324,7 @@ QString BrowserBroker::approveFill(const ApprovalRequest& request)
         if (!request.account.isEmpty()) {
             lines.append(tr("Account: %1").arg(request.account));
         }
+        lines.append(shopLines(request));
         lines.append(payeeLines(request));
         const auto other = request.card ? QString() : otherSiteText(request);
         if (!other.isEmpty()) {

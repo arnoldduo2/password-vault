@@ -289,6 +289,8 @@ Written while building tasks 1 to 8. Where the plan and the code left a choice, 
 - A card whose stored value can't be read is left out of the list.
 - In a frame that has only a security code, that field has a mark too: the frame can't know that another one has the number.
 - After the approval the shop's page is filled last.
+- The approval says what each party can get. The name and the expiry are sent only when the shop's page or the payment company has card fields in the request, so that the text holds.
+- A field is left out when it is almost transparent, out of reach to the right, cut to nothing by a shape or a box, or behind the page. The same holds for logins. Not found are: another part of the page laid over a field, text or borders in the colour of the page, filters and masks, a field with a shape around it that is not in view, and a field that is merely very far down. For these the approval's list of parts is the protection.
 - A script that has taken over the process of a frame can bring up the card list without a click, as for logins in 1.3. It can't read the list, and nothing is filled without the approval, which names that frame's address.
 
 **Saving**

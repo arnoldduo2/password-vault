@@ -83,7 +83,111 @@ const { findForms, lookForRoots, elementsIn, fillField, isShown, isThere } = (()
     return digits.length === 1 && !isPassword(only) && !OTHER_NUMBER.test(names(only)) ? [[only]] : [];
   }
 
-  // Whether the user can see it. Decoys against robots are hidden in one of these ways.
+  // --- Whether the user can see a field ---
+
+  const MIN_HEIGHT = 8;
+  const MIN_WIDTH = 16;
+  // Sites fade what can't be used for the moment, but not as far as this.
+  const MIN_OPACITY = 0.2;
+
+  const outerOf = (element) => element.assignedSlot ?? element.parentElement ?? element.getRootNode().host ?? null;
+
+  // Whether an element carries, and so cuts off, what is inside it with a position of its own.
+  function holds(style, position) {
+    if (position !== "absolute" && position !== "fixed") {
+      return true;
+    }
+    return (
+      (position === "absolute" && style.position !== "static") ||
+      [style.transform, style.translate, style.scale, style.rotate, style.filter, style.perspective].some(
+        (value) => value !== "none") ||
+      /paint|layout|strict|content/.test(style.contain) ||
+      /transform|filter|perspective/.test(style.willChange)
+    );
+  }
+
+  const cut = (one, other) => ({
+    left: Math.max(one.left, other.left), top: Math.max(one.top, other.top),
+    right: Math.min(one.right, other.right), bottom: Math.min(one.bottom, other.bottom),
+  });
+
+  // What `outer` leaves of a box inside it. What is only scrolled away counts as being anywhere in `outer`.
+  function cutByScroller(box, outer, style) {
+    const edge = outer.getBoundingClientRect();
+    const reach = cut(box, {
+      left: style.overflowX === "visible" ? -Infinity : edge.left,
+      right: style.overflowX === "visible" ? Infinity : edge.right,
+      top: style.overflowY === "visible" ? -Infinity : edge.top,
+      bottom: style.overflowY === "visible" ? Infinity : edge.bottom,
+    });
+    const scrolls = (overflow) => overflow === "auto" || overflow === "scroll";
+    // Nobody can scroll to what lies before the start.
+    const start = style.direction === "rtl" ? outer.clientWidth - outer.scrollWidth : 0;
+    if (scrolls(style.overflowX) && box.right - edge.left + outer.scrollLeft > start) {
+      reach.left = edge.left;
+      reach.right = edge.right;
+    }
+    if (scrolls(style.overflowY) && box.bottom - edge.top + outer.scrollTop > 0) {
+      reach.top = edge.top;
+      reach.bottom = edge.bottom;
+    }
+    return reach;
+  }
+
+  // { opacity, reach, now, isClipped, isClippedAround, isBehind }: how much of its colour is left, the part of the page
+  // the user can bring it into, the part of it that is in view now, and what has to be looked at more closely.
+  function viewOf(input) {
+    const view = {
+      opacity: 1, reach: cut(input.getBoundingClientRect(), { left: -Infinity, top: -Infinity, right: Infinity, bottom: Infinity }),
+      now: cut(input.getBoundingClientRect(), { left: 0, top: 0, right: innerWidth, bottom: innerHeight }),
+      isClipped: false, isClippedAround: false, isBehind: false,
+    };
+    let position = "static";
+    for (let element = input; element; element = outerOf(element)) {
+      const style = getComputedStyle(element);
+      if (style.display === "contents") {
+        continue;
+      }
+      view.opacity *= Number(style.opacity);
+      view.isBehind ||= Number(style.zIndex) < 0;
+      if (style.clipPath !== "none" || style.clip !== "auto") {
+        view[element === input ? "isClipped" : "isClippedAround"] = true;
+      }
+      if (element !== input && !holds(style, position)) {
+        continue;
+      }
+      position = style.position;
+      // The overflow of the page itself is that of the window, and an element within a line has none.
+      const isPage = element === document.body || element === document.documentElement;
+      if (element !== input && !isPage && style.display !== "inline" &&
+        (style.overflowX !== "visible" || style.overflowY !== "visible")) {
+        view.reach = cutByScroller(view.reach, element, style);
+        view.now = cut(view.now, element.getBoundingClientRect());
+      }
+    }
+    return view;
+  }
+
+  // Looks at five points of a field that is in view, for a page that cuts it to a shape or puts it below another part.
+  // Only for such a field: others are often covered, by a banner or by the label the site puts on them.
+  function isSeenAt({ left, top, right, bottom }, input, isBehind) {
+    const points = [[0.5, 0.5], [0.15, 0.2], [0.85, 0.2], [0.15, 0.8], [0.85, 0.8]];
+    const root = input.getRootNode();
+    const seen = points.filter(([x, y]) => {
+      const stack = root
+        .elementsFromPoint(left + (right - left) * x, top + (bottom - top) * y)
+        .filter(({ localName }) => !localName.startsWith("vaultwerk-"));
+      return isBehind
+        ? stack[0] === input || [...(input.labels ?? [])].some((label) => label.contains(stack[0] ?? null))
+        : stack.includes(input);
+    });
+    // A shape can round the corners off. What is put behind the page has no reason to be covered at all.
+    return seen.length >= (isBehind ? points.length : 3);
+  }
+
+  // Whether the user can see it, or could by scrolling. Decoys against robots are hidden in one of these ways, and so
+  // would be a field that is to collect more than the user knows of. It can't find every way, such as text in the colour
+  // of the page: that is why Vaultwerk says what a page can get of a card.
   function isThere(input) {
     if (!input.isConnected) {
       return false;
@@ -91,13 +195,31 @@ const { findForms, lookForRoots, elementsIn, fillField, isShown, isThere } = (()
     const box = input.getBoundingClientRect();
     // The month of a card can be a list, or a field for two digits.
     const isSmall = (input.maxLength > 0 && input.maxLength <= 4) || saysCode(input) || input.localName === "select";
-    return (
-      box.width >= (isSmall ? 16 : 40) &&
-      box.height >= 8 &&
-      box.right + scrollX > 0 &&
-      box.bottom + scrollY > 0 &&
-      input.checkVisibility({ opacityProperty: true, visibilityProperty: true })
-    );
+    if (
+      box.width < (isSmall ? MIN_WIDTH : 40) ||
+      box.height < MIN_HEIGHT ||
+      !input.checkVisibility({ opacityProperty: true, visibilityProperty: true })
+    ) {
+      return false;
+    }
+    const { opacity, reach, now, isClipped, isClippedAround, isBehind } = viewOf(input);
+    if (
+      opacity < MIN_OPACITY ||
+      reach.right - reach.left < MIN_WIDTH ||
+      reach.bottom - reach.top < MIN_HEIGHT ||
+      reach.right + scrollX <= 0 ||
+      reach.bottom + scrollY <= 0 ||
+      // A page can be wider than the window. What is further right counts while it is in view.
+      Math.min(reach.left, reach.left + scrollX) + MIN_WIDTH > innerWidth
+    ) {
+      return false;
+    }
+    if (!isClipped && !isClippedAround && !isBehind) {
+      return true;
+    }
+    const isInView = now.right - now.left >= MIN_WIDTH && now.bottom - now.top >= MIN_HEIGHT;
+    // Further down the page only a shape around it is let pass: sites cut whole sections to one.
+    return isInView ? isSeenAt(now, input, isBehind) : !isClipped && !isBehind;
   }
 
   // ... and use it.
