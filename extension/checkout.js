@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-// The documents of one checkout: which of them have fields for a card, and what each may have of it. Worker only.
+// The documents of one checkout: which of them have fields for a card, what each may have of it, and what the user has
+// typed in them. Worker only.
+
+import { isSamePage, pageOf, topPage } from "./pages.js";
+import { offerCard, stayAwakeFor } from "./save.js";
 
 // How long the documents of a tab have to say which fields they have, and how long one that never answers is waited for.
 const ANSWER_MS = 400;
@@ -46,4 +50,109 @@ export function partsFor({ page, parts }, reply, { shop }) {
   const isShop = page.frame === 0 && page.origin === shop;
   const allowed = parts.filter((part) => reply[part] && (isPayee || (isShop && !SECRET_PARTS.includes(part))));
   return Object.fromEntries(allowed.map((part) => [part, reply[part]]));
+}
+
+// --- A card the user types ---
+
+// A page that comes back with other fields within this time was only drawn again.
+const SETTLE_MS = 3000;
+// How long what was typed is kept while its page is open.
+const KEEP_MS = 10 * 60 * 1000;
+const MAX_HOLDER = 255;
+
+// By document of the top page: { top, typed, holder, timer }. `typed`: what each document has, by document:
+// { page, card }. `holder`: the document with the number, or null.
+const visits = new Map();
+
+function forgetVisit(visit) {
+  clearTimeout(visit.timer);
+  visit.typed.clear();
+  visits.delete(visit.top.document);
+  stayAwakeFor(visit, false);
+}
+
+function visitOf(top) {
+  const visit = visits.get(top.document) ?? { top, typed: new Map(), holder: null, timer: null };
+  visits.set(top.document, visit);
+  clearTimeout(visit.timer);
+  visit.timer = setTimeout(forgetVisit, KEEP_MS, visit);
+  return visit;
+}
+
+// What a script says of its fields, with everything left out that can't be part of a card.
+function cardFrom({ number, expires, cardholder, cvv }) {
+  const text = (value, pattern) => (typeof value === "string" && pattern.test(value) ? value : "");
+  return {
+    number: text(number, /^\d{12,19}$/),
+    expires: text(expires, /^20\d\d-(0[1-9]|1[0-2])$/),
+    cardholder: text(cardholder, /\S/).trim().slice(0, MAX_HOLDER),
+    cvv: text(cvv, /^\d{3,4}$/),
+  };
+}
+
+function noteTyped(visit, page, card) {
+  visit.typed.set(page.document, { page, card });
+  if (card.number) {
+    visit.holder = page.document;
+  } else if (visit.holder === page.document) {
+    visit.holder = null;
+  }
+  stayAwakeFor(visit, visit.holder !== null);
+}
+
+// Puts the parts together. Those of other frames count only when they are of the same origin as the number; the shop's
+// page often has the name.
+function offerTyped(visit) {
+  const { page, card } = visit.typed.get(visit.holder);
+  const others = [...visit.typed.values()]
+    .filter((one) => one.page.document !== page.document && (one.page.origin === page.origin || one.page.frame === 0))
+    .map((one) => one.card);
+  const whole = { ...card };
+  for (const part of ["expires", "cardholder", "cvv"]) {
+    whole[part] ||= others.map((other) => other[part]).find(Boolean) ?? "";
+  }
+  forgetVisit(visit);
+  offerCard(visit.top, whole);
+}
+
+const isHolder = (visit, page) => visits.get(visit.top.document) === visit && visit.holder === page.document;
+
+// The document with the number is gone. While the shop's page is still there and has a field for a number again, the
+// payment company has only drawn its frame again.
+async function onHolderGone(visit, page) {
+  const { top } = visit;
+  let isOpen = true;
+  while (isOpen && isHolder(visit, page)) {
+    await wait(SETTLE_MS);
+    isOpen =
+      isSamePage(await topPage(top.tab), top) &&
+      (await cardPages(top.tab)).some((one) => one.page.origin === page.origin && one.parts.includes("number"));
+  }
+  if (isHolder(visit, page)) {
+    offerTyped(visit);
+  }
+}
+
+// The script of a page with card fields opens a port once the user types in one. It says what is in them, and when they
+// are gone; or else the port closes because the page did.
+export function serveCard(port) {
+  const page = pageOf(port.sender);
+  const top = page.frame === 0 ? Promise.resolve(page) : topPage(page.tab);
+  port.onMessage.addListener(async (message) => {
+    const shop = await top;
+    if (!shop || !message) {
+      return;
+    }
+    if (message.gone !== true) {
+      noteTyped(visitOf(shop), page, cardFrom(message));
+    } else if (visits.get(shop.document)?.holder === page.document) {
+      offerTyped(visits.get(shop.document));
+    }
+  });
+  port.onDisconnect.addListener(async () => {
+    const visit = visits.get((await top)?.document);
+    if (visit?.holder === page.document) {
+      onHolderGone(visit, page);
+    }
+  });
 }

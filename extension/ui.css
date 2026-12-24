@@ -101,6 +101,7 @@ button:disabled {
 }
 
 #saving-label,
+#code-label,
 #choices label {
   display: flex;
   gap: 8px;

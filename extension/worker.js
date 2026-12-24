@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-import { onCardFields } from "./checkout.js";
+import { onCardFields, serveCard } from "./checkout.js";
 import { connectBrowser, connectionView, launch, refresh, unlock, watchConnection } from "./connection.js";
 import { closeCards, isList, openList, serveList, takeCard, takeLogin } from "./fill.js";
 import { isOwnPage, onTop, pageOf } from "./pages.js";
@@ -47,7 +47,8 @@ function servePopup(port) {
   }
 }
 
-// The popup and the list are pages of this extension; a content script may only report a submitted form.
+// The popup and the list are pages of this extension; a content script may only report a submitted form or a
+// typed card.
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name === "popup" && isOwnPage(port.sender, "popup.html", false)) {
     servePopup(port);
@@ -55,6 +56,8 @@ chrome.runtime.onConnect.addListener((port) => {
     serveList(port);
   } else if (port.name === "submitted" && pageOf(port.sender)) {
     serveSubmission(port);
+  } else if (port.name === "card" && pageOf(port.sender)) {
+    serveCard(port);
   } else {
     port.disconnect();
   }

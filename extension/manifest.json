@@ -10,7 +10,7 @@
   "content_scripts": [
     {
       "matches": ["https://*/*"],
-      "js": ["card-forms.js", "forms.js", "content.js", "notice.js"],
+      "js": ["card-forms.js", "forms.js", "content.js", "notice.js", "card-notice.js"],
       "all_frames": true,
       "run_at": "document_start"
     }

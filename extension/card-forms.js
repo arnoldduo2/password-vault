@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-// Finds the fields for a payment card in a page, and fills them. A content script, loaded before forms.js, which leaves these fields out
+// Finds the fields for a payment card in a page, fills them and reads them. A content script, loaded before forms.js, which leaves these fields out
 // of logins. It uses what forms.js declares only once a page is looked at.
 
 // Https all the way up and not sandboxed. Of any origin: many shops show the fields of a payment company in a frame.
@@ -9,7 +9,7 @@ const isCardPage =
   location.protocol === "https:" &&
   [...location.ancestorOrigins].every((origin) => origin.startsWith("https://"));
 
-const { isCardField, findCard, findCardFields, cardParts, fillCard } = (() => {
+const { isCardField, findCard, findCardFields, cardParts, fillCard, isFilled, readCard } = (() => {
   const TEXT_TYPES = new Set(["text", "tel", "number", "password", "month", ""]);
   const HINTS = {
     "cc-number": "number",
@@ -100,13 +100,14 @@ const { isCardField, findCard, findCardFields, cardParts, fillCard } = (() => {
   const isCardField = (element) => partOf(element) !== null;
 
   // The fields the user can use, the first for each part: { number, cvv, cardholder, givenName, familyName, expires,
-  // month, year }, null for each that is not there. Null when there is none at all.
-  function findCardFields() {
+  // month, year }, null for each that is not there. Null when there is none at all. `counts`: with isThere also those a
+  // site has locked while it works.
+  function findCardFields(counts = isShown) {
     const card = {
       number: null, cvv: null, cardholder: null, givenName: null, familyName: null, expires: null, month: null, year: null,
     };
     for (const element of elementsIn("input, select")) {
-      const part = look(element) && isShown(element) ? partOf(element) : null;
+      const part = look(element) && counts(element) ? partOf(element) : null;
       if (part) {
         card[part] ??= element;
       }
@@ -231,8 +232,15 @@ const { isCardField, findCard, findCardFields, cardParts, fillCard } = (() => {
     };
   }
 
+  // The numbers this page got from Vaultwerk.
+  const filled = new Set();
+  const isFilled = (number) => filled.has(number);
+
   // { number, cvv, cardholder, expires }, each optional; `expires` as "2029-08". Submits nothing.
   async function fillCard(values) {
+    if (values.number) {
+      filled.add(values.number);
+    }
     for (const [name, fill] of Object.entries(valuesFor(values))) {
       // Looked up each time: a page that draws itself again has new fields.
       const field = fill && findCardFields()?.[name];
@@ -244,5 +252,47 @@ const { isCardField, findCard, findCardFields, cardParts, fillCard } = (() => {
     }
   }
 
-  return { isCardField, findCard, findCardFields, cardParts, fillCard };
+  // --- Reading them ---
+
+  // 12 to 19 digits, of which the last fits the others.
+  function isCardNumber(digits) {
+    const sum = [...digits].reverse().reduce((all, digit, index) => {
+      const value = Number(digit) * (index % 2 ? 2 : 1);
+      return all + (value > 9 ? value - 9 : value);
+    }, 0);
+    return /^\d{12,19}$/.test(digits) && sum % 10 === 0;
+  }
+
+  // What the user sees in a field, and what it stands for.
+  const textsOf = (field) =>
+    field?.localName === "select" ? [field.selectedOptions[0]?.text ?? "", field.value] : [field?.value.trim() ?? ""];
+
+  function readExpiry({ expires, month, year }) {
+    const [text, value = ""] = textsOf(expires);
+    // "0829" and "082029".
+    const [, first, second] = /^(\d\d)(\d\d|\d{4})$/.exec(text) ?? [];
+    const whole = first ? `${yearIn(second)}-${first}` : expiryIn(text) || expiryIn(value);
+    const [monthText, monthValue = ""] = textsOf(month);
+    const [yearText, yearValue = ""] = textsOf(year);
+    const split = `${yearIn(yearText) || yearIn(yearValue)}-${String(monthIn(monthText) || monthIn(monthValue)).padStart(2, "0")}`;
+    return [whole, split].find((found) => /^20\d\d-(0[1-9]|1[0-2])$/.test(found)) ?? "";
+  }
+
+  // What is in the fields now: { number, expires, cardholder, cvv }, each empty when it is missing or can't be right.
+  function readCard() {
+    const card = findCardFields(isThere) ?? {};
+    const [number] = textsOf(card.number);
+    const digits = number.replace(/[\s-]/g, "");
+    const [code] = textsOf(card.cvv);
+    const [holder] = textsOf(card.cardholder);
+    const names = [card.givenName, card.familyName].flatMap(textsOf).filter(Boolean);
+    return {
+      number: isCardNumber(digits) ? digits : "",
+      expires: readExpiry(card),
+      cardholder: holder || names.join(" "),
+      cvv: /^\d{3,4}$/.test(code) ? code : "",
+    };
+  }
+
+  return { isCardField, findCard, findCardFields, cardParts, fillCard, isFilled, readCard };
 })();
