@@ -5,11 +5,36 @@
   color-scheme: light dark;
   --text: light-dark(#1c1f23, #eceef1);
   --quiet: light-dark(#555c66, #aeb5bf);
-  --surface: light-dark(#ffffff, #23262b);
-  --raised: light-dark(#eef1f5, #32363d);
+  --surface: light-dark(#ffffff, #1f2227);
+  --raised: light-dark(#f2f4f8, #2b2f36);
   --line: light-dark(#858d99, #7d8591);
+  --hairline: light-dark(#e1e5eb, #343941);
   --accent: light-dark(#1b5fb8, #8ab8f5);
+  --accent-strong: light-dark(#154a91, #a9cbf8);
   --on-accent: light-dark(#ffffff, #10151c);
+  --good: light-dark(#18794e, #5fd39a);
+  --off: light-dark(#6b7280, #9aa1ad);
+  --shadow: 0 1px 2px rgb(16 24 40 / 0.08), 0 4px 12px rgb(16 24 40 / 0.06);
+  scrollbar-width: thin;
+  scrollbar-color: light-dark(#c3c9d3, #4a505b) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  border-radius: 3px;
+  background: light-dark(#c3c9d3, #4a505b);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: light-dark(#a3abb8, #626977);
 }
 
 * {
@@ -44,13 +69,25 @@ p {
 button,
 input[type="text"] {
   width: 100%;
-  min-height: 36px;
+  min-height: 38px;
   padding: 6px 12px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
   background: var(--raised);
   color: inherit;
   font: inherit;
+  transition: background-color 0.15s, border-color 0.15s, box-shadow 0.15s;
+}
+
+input[type="text"]:hover,
+button:hover:not(:disabled) {
+  border-color: var(--line);
+}
+
+input[type="checkbox"] {
+  flex: none;
+  margin: 2px 0 0;
+  accent-color: var(--accent);
 }
 
 button {
@@ -59,8 +96,21 @@ button {
 
 button.main {
   border-color: var(--accent);
-  background: var(--accent);
+  background: linear-gradient(180deg, light-dark(#2a70cc, #9ec6f8), var(--accent));
+  box-shadow: var(--shadow);
   color: var(--on-accent);
+  font-weight: 600;
+}
+
+button.main:hover:not(:disabled) {
+  border-color: var(--accent-strong);
+  background: var(--accent-strong);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+  }
 }
 
 button:disabled,
@@ -82,12 +132,79 @@ button:disabled {
 }
 
 .popup {
-  width: 300px;
-  padding: 16px;
+  width: 320px;
+  max-height: 580px;
+  padding: 18px;
+  overflow-y: auto;
 }
 
 .popup button {
   margin-bottom: 8px;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.brand h1 {
+  margin: 0;
+  font-size: 17px;
+  letter-spacing: 0.01em;
+}
+
+.logo {
+  flex: none;
+  width: 36px;
+  height: 36px;
+  padding: 7px;
+  border-radius: 11px;
+  background: linear-gradient(145deg, light-dark(#2a70cc, #9ec6f8), light-dark(#154a91, #6fa3ea));
+  box-shadow: var(--shadow);
+  color: var(--on-accent);
+}
+
+/* The state of the connection: a dot and the sentence. */
+#connection #status {
+  position: relative;
+  margin-bottom: 14px;
+  padding: 10px 12px 10px 30px;
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  background: var(--raised);
+}
+
+#connection #status::before {
+  content: "";
+  position: absolute;
+  top: 15px;
+  left: 12px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--off);
+}
+
+#connection[data-state="on"] #status::before {
+  background: var(--good);
+  box-shadow: 0 0 0 3px light-dark(#d5efe3, #24473a);
+}
+
+#connection[data-state="wait"] #status::before {
+  background: var(--accent);
+}
+
+#shortcut {
+  margin: 0 0 14px;
+  font-size: 13px;
+}
+
+#saving-note,
+#cards-note {
+  margin: -2px 0 8px 26px;
+  font-size: 12px;
 }
 
 #site {
@@ -105,8 +222,14 @@ button:disabled {
 #code-label,
 #choices label {
   display: flex;
-  gap: 8px;
+  gap: 10px;
   padding: 6px 0;
+}
+
+#saving-label {
+  margin-top: 6px;
+  padding-top: 14px;
+  border-top: 1px solid var(--hairline);
 }
 
 #choices label > span {
@@ -131,8 +254,9 @@ button:disabled {
   display: flex;
   flex-direction: column;
   height: 100vh;
-  border: 1px solid var(--line);
-  border-radius: 8px;
+  border: 1px solid var(--hairline);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
   overflow: hidden;
 }
 

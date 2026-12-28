@@ -27,6 +27,7 @@ const port = chrome.runtime.connect({ name: "popup" });
 
 function showConnection({ state, note }) {
   const { text, button } = STATES[state] ?? { text: errorText(state), button: "refresh" };
+  element("connection").dataset.state = state === "connected" ? "on" : state === "checking" ? "wait" : "off";
   element("status").textContent = note ? errorText(note) : text;
   for (const id of BUTTONS) {
     element(id).hidden = id !== button;

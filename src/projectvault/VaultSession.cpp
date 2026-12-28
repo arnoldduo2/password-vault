@@ -114,6 +114,14 @@ const CatalogStore* VaultSession::catalog() const
     return m_enabled && windowOpen() ? m_window : store();
 }
 
+qint64 VaultSession::remainingMs() const
+{
+    if (!store()) {
+        return 0;
+    }
+    return qMax<qint64>(0, m_end - clock());
+}
+
 bool VaultSession::windowOpen() const
 {
     return m_window && m_window->isOpen();
