@@ -50,6 +50,7 @@ The commands below are run from the repository root in PowerShell, with **$build
 - **Known payment companies** are compiled in (**src/projectvault/PaymentCompany.cpp**): Stripe, Adyen, Braintree, PayPal, Square, Checkout.com and Worldline. Any other, Shopify included, brings up a warning.
 - **Saving and updating cards.** A typed card that is not stored is offered for saving; its security code is stored only when ticked. An update asks for the PIN and removes the old security code unless a new one is saved.
 - **Limit on guesses.** Five numbers or security codes that don't match a stored card with the same last four digits stop the comparison until the next unlock.
+- **State in the notification area and a clearer popup.** The icon shows unlocked or locked, with the time left, and the toolbar popup has the vault icon and a status line.
 - **Logins.** Long addresses are shown in full in the approval window, more kinds of hidden fields are left out, and a card's security code is no longer taken for a password.
 
 The full notes are in [releases/vaultwerk-v1.4.0.md](releases/vaultwerk-v1.4.0.md), the design and its limits in [the card design](project-vault-browser-cards-design.md).

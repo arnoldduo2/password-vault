@@ -34,6 +34,8 @@ Google does not include cards in its export. **Settings -> Browser -> Leave Goog
 
 ## Also changed
 
+- **The notification-area icon shows the state.** A green dot means Vaultwerk is unlocked for the browser, a grey dot means locked. The tooltip and the top of the icon's menu say "Unlocked" with the time left, or "Locked". While locked, the menu offers **Unlock Vaultwerk** and **Lock now** is off.
+- **A clearer browser popup.** The toolbar popup has the vault icon, a status dot for the connection, and softer, rounder controls with a thinner scrollbar.
 - **Long website addresses** are shown in full in the approval window, for logins too, with the site they belong to on a line of its own.
 - **Hidden fields** are left out in more cases, for logins too.
 - **A security code is no longer taken for a password.** In 1.3.0 a shop that uses a password field for the security code could bring up an offer to save it as a login.
