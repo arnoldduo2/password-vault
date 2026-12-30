@@ -31,19 +31,31 @@ The commands below are run from the repository root in PowerShell, with **$build
 2. Write the release notes as a plain text file (at most 16 KB).
 3. Package and sign (the script builds these targets and **vaultwerk-bridge** first, checks that **vaultwerk.exe** reports this version and key, and asks for the passphrase):
 
-   **.\utils\projectvault\Package-Vaultwerk.ps1 -BuildDirectory $build -QtRoot $qt -OutputDirectory release-1.3.0 -Version 1.3.0 -CrtDirectory $crt -InnoCompiler $iscc -NotesFile notes.txt**
+   **.\utils\projectvault\Package-Vaultwerk.ps1 -BuildDirectory $build -QtRoot $qt -OutputDirectory release-1.4.0 -Version 1.4.0 -CrtDirectory $crt -InnoCompiler $iscc -NotesFile notes.txt**
 
    This produces the setup, the ZIP, **vaultwerk-update.json** and **vaultwerk-update.json.sig**. To sign an existing setup again, use **Sign-VaultwerkRelease.ps1**.
 4. Publish on **this** repository, never upstream KeePassXC. The tag must be **vaultwerk-v** followed by the same version, and the release must not be a draft or pre-release. Push the commit first, then:
 
-   **gh release create vaultwerk-v1.3.0 --repo arnoldduo2/password-vault --target <commit> --title "Vaultwerk 1.3.0" --notes-file notes.txt release-1.3.0\Vaultwerk-1.3.0-setup.exe release-1.3.0\Vaultwerk-1.3.0-win64.zip release-1.3.0\vaultwerk-update.json release-1.3.0\vaultwerk-update.json.sig**
+   **gh release create vaultwerk-v1.4.0 --repo arnoldduo2/password-vault --target <commit> --title "Vaultwerk 1.4.0" --notes-file notes.txt release-1.4.0\Vaultwerk-1.4.0-setup.exe release-1.4.0\Vaultwerk-1.4.0-win64.zip release-1.4.0\vaultwerk-update.json release-1.4.0\vaultwerk-update.json.sig**
 5. Check it from an installed older build before telling anyone. The updater is the one part a later release cannot fix if it is broken.
 
 **Limit: manifests do not expire.** A signed manifest stays valid for good. Downgrades are refused, but someone who can change what GitHub serves could keep offering a genuine, older release that is still newer than the installed one, or hide newer releases, and the app cannot tell. Accepted for now.
 
 **Pulling a bad release:** installed copies never downgrade, so publish a fixed release with a higher version. Deleting the bad release stops copies that have not updated yet from being offered it.
 
-## What's new in 1.3.0
+## What's new in 1.4.0
+
+- **Same catalog schema.** This build reads schemas 1 to 5 and writes schema 5, as 1.3.0 does.
+- **Payment cards in the browser**, over the connection of 1.3.0. Each fill asks for the Vaultwerk PIN, then Windows Hello, or for the catalog password. The number and the security code go only to frames of the registered domain in which the user clicked. The name and the expiry can also go to the shop's page. The approval window names the shop, the payment company and what each can get.
+- **Known payment companies** are compiled in (**src/projectvault/PaymentCompany.cpp**): Stripe, Adyen, Braintree, PayPal, Square, Checkout.com and Worldline. Any other, Shopify included, brings up a warning.
+- **Saving and updating cards.** A typed card that is not stored is offered for saving; its security code is stored only when ticked. An update asks for the PIN and removes the old security code unless a new one is saved.
+- **Limit on guesses.** Five numbers or security codes that don't match a stored card with the same last four digits stop the comparison until the next unlock.
+- **State in the notification area and a clearer popup.** The icon shows unlocked or locked, with the time left, and the toolbar popup has the vault icon and a status line.
+- **Logins.** Long addresses are shown in full in the approval window, more kinds of hidden fields are left out, and a card's security code is no longer taken for a password.
+
+The full notes are in [releases/vaultwerk-v1.4.0.md](releases/vaultwerk-v1.4.0.md), the design and its limits in [the card design](project-vault-browser-cards-design.md).
+
+## What was new in 1.3.0
 
 - **Catalog schema 5.** This build reads schemas 1 to 5 and always writes schema 5. The first save upgrades an existing catalog, and 1.2.0 refuses it afterwards. Unlocking an older catalog offers a backup first, made from the catalog as it was. Old backups still restore.
 - **Browser logins** for Chrome, Edge and Brave 127 or later, through our own Manifest V3 extension, native messaging, **vaultwerk-bridge.exe** and a named pipe for the current Windows user. No network port is opened. The connection is off until it is turned on under **Settings -> Browser** with the catalog password and a Vaultwerk PIN; until then no browser is registered and there is no pipe. Each browser is connected once with the catalog password. A Vaultwerk started with **--data-directory** has no browser connection.

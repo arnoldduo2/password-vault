@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8"><title>Card fields that want their values in their own way</title></head>
+  <body>
+    <div id="place"></div>
+    <script>
+      // ?form=<name>. "&year=<value>:<text>" is the only year on offer in a list.
+      const wanted = new URLSearchParams(location.search);
+      const list = (options) => options.map(([value, text = value]) => `<option value="${value}">${text}</option>`).join("");
+      const allMonths = (textOf, valueOf = textOf) =>
+        list([["", "Month"], ...[...Array(12).keys()].map((index) => [valueOf(index + 1), textOf(index + 1)])]);
+      const two = (number) => String(number).padStart(2, "0");
+      const NAMES = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+        "November", "December"];
+      const number = `<input id="number" autocomplete="cc-number">`;
+      const year = () => {
+        const [value, text] = (wanted.get("year") ?? "2029:2029").split(":");
+        return `<select id="year" autocomplete="cc-exp-year">${list([["", "Year"], [value, text]])}</select>`;
+      };
+      const lists = (options) => `${number}<select id="month" autocomplete="cc-exp-month">${options}</select>${year()}`;
+      const expires = (attributes) => `${number}<input id="expires" autocomplete="cc-exp" ${attributes}>`;
+      const FORMS = {
+        plain: () => expires(""),
+        placeholder: () => expires(`placeholder="MM / YYYY"`),
+        length: () => expires(`maxlength="7"`),
+        digits: () => expires(`maxlength="4"`),
+        native: () => `${number}<input id="expires" autocomplete="cc-exp" type="month">`,
+        numbers: () => lists(allMonths(String)),
+        padded: () => lists(allMonths(two)),
+        named: () => lists(allMonths((month) => `${two(month)} - ${NAMES[month - 1]}`, String)),
+        words: () => lists(allMonths((month) => NAMES[month - 1], (month) => `m${month}`)),
+        // The value counts from 0, so only the text is right.
+        shifted: () => lists(allMonths(two, (month) => String(month - 1))),
+        texts: () => `${number}<input id="month" autocomplete="cc-exp-month"><input id="year" autocomplete="cc-exp-year">`,
+        shortYear: () => `${number}<input id="month" autocomplete="cc-exp-month" maxlength="2">
+          <input id="year" autocomplete="cc-exp-year" maxlength="2">`,
+        names: () => `${number}<input id="given" autocomplete="cc-given-name"><input id="family" autocomplete="cc-family-name">`,
+        max16: () => `<input id="number" autocomplete="cc-number" maxlength="16">`,
+        grouping: () => `<input id="number" autocomplete="cc-number" maxlength="19"><input id="expires" autocomplete="cc-exp">`,
+        code: () => `<p>Pay with your card ending in 4242</p><input id="cvv" autocomplete="cc-csc">`,
+        // Draws its inputs again from its own state after every change.
+        redraw: () => ``,
+      };
+      const place = document.getElementById("place");
+      place.innerHTML = `<form>${FORMS[wanted.get("form")]()}</form>`;
+      const form = place.firstElementChild;
+      window.submits = 0;
+      form.addEventListener("submit", (event) => {
+        ++window.submits;
+        event.preventDefault();
+      });
+
+      const digitsOf = (text) => text.replace(/\D/g, "");
+      if (wanted.get("form") === "grouping") {
+        const [card, date] = form.elements;
+        card.addEventListener("input", () => (card.value = digitsOf(card.value).replace(/(.{4})(?=.)/g, "$1 ")));
+        date.addEventListener("input", () => (date.value = digitsOf(date.value).slice(0, 4).replace(/^(..)(?=.)/, "$1 / ")));
+      }
+      window.state = { number: "", expires: "", cvv: "" };
+      function redraw() {
+        form.innerHTML = `<input id="number" autocomplete="cc-number"><input id="expires" autocomplete="cc-exp">
+          <input id="cvv" autocomplete="cc-csc">`;
+        for (const input of form.elements) {
+          input.value = window.state[input.id];
+          input.addEventListener("input", () => {
+            window.state[input.id] = input.value;
+            redraw();
+          });
+        }
+      }
+      if (wanted.get("form") === "redraw") {
+        redraw();
+      }
+    </script>
+  </body>
+</html>

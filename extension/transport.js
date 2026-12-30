@@ -8,7 +8,7 @@ const VERSION = 1;
 const SHORT_LIMIT = 5000;
 const LONG_LIMIT = 2 * 60 * 1000;
 // These wait for the user, or for the vault to be decrypted.
-const LONG = new Set(["pair", "unlock", "fill", "code", "check", "save"]);
+const LONG = new Set(["pair", "unlock", "fill", "code", "check", "save", "fillCard", "checkCard", "saveCard"]);
 
 let port = null;
 let lastId = 0;

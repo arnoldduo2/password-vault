@@ -49,12 +49,13 @@ export function isOwnPage(sender, file, framed) {
 // The top frame has introduced itself.
 export function onTop(page) {
   if (page?.frame === 0) {
-    asked.get(page.tab)?.forEach((resolve) => resolve(page.origin));
+    asked.get(page.tab)?.forEach((resolve) => resolve(page));
     asked.delete(page.tab);
   }
 }
 
-function originOfTop(tab) {
+// The page in the top frame of a tab at this moment, or null.
+export function topPage(tab) {
   return new Promise((resolve) => {
     asked.set(tab, [...(asked.get(tab) ?? []), resolve]);
     setTimeout(resolve, TOP_MS, null);
@@ -65,5 +66,5 @@ function originOfTop(tab) {
 
 // A form in a frame counts only when the whole page is of the same origin.
 export async function isWholeSite(page) {
-  return page.frame === 0 || (await originOfTop(page.tab)) === page.origin;
+  return page.frame === 0 || (await topPage(page.tab))?.origin === page.origin;
 }

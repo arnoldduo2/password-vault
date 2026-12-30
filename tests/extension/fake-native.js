@@ -6,7 +6,8 @@
 const VERSION = 1;
 const MAX_WRONG_GUESSES = 5;
 const TOKEN = "dGVzdC10b2tlbi1ub3QtYS1zZWNyZXQ=";
-const WITH_ORIGIN = ["find", "code", "check", "save", "never"];
+const WITH_ORIGIN = ["find", "code", "check", "save", "never", "findCards", "checkCard", "saveCard"];
+const CARD_PARTS = ["number", "cvv", "cardholder", "expires"];
 
 const fake = {
   // What helpers.js passes in: running, state, paired, records, never, clock, hostMissing.
@@ -18,6 +19,10 @@ const fake = {
   hasPin: true,
   paired: true,
   records: [],
+  // { name, bank, number, expires, cardholder, cvv, own }
+  cards: [],
+  // False for one before 1.4.
+  knowsCards: true,
   never: [],
   hostMissing: false,
   startsOnLaunch: true,
@@ -27,6 +32,8 @@ const fake = {
   approval: "ok",
   // Types that never get an answer.
   silent: [],
+  impostors: [],
+  taken: [],
   handleMs: 2 * 60 * 1000,
   codeMs: 60 * 1000,
   // How long a `check` takes. Anything else that needs the vault is `busy` meanwhile.
@@ -151,7 +158,25 @@ chrome.commands.onCommand.addListener = (callback) => {
   fake.showList = (tab) => callback("show-logins", tab);
 };
 
-const isWhole =(value) => Number.isInteger(value) && value >= 0;
+// Before a page takes its part of a card, the same request comes from each of `fake.impostors`, which say what is
+// different about their sender. The browser itself never mixes senders up like that. `fake.taken` has the answers.
+const addMessageListener = chrome.runtime.onMessage.addListener.bind(chrome.runtime.onMessage);
+chrome.runtime.onMessage.addListener = (callback) => {
+  addMessageListener((message, sender, sendResponse) => {
+    if (message?.type !== "takeCard" || fake.impostors.length === 0) {
+      return callback(message, sender, sendResponse);
+    }
+    (async () => {
+      for (const more of fake.impostors) {
+        fake.taken.push(await new Promise((resolve) => callback(message, { ...sender, ...more }, resolve)));
+      }
+      callback(message, sender, sendResponse);
+    })();
+    return true;
+  });
+};
+
+const isWhole = (value) => Number.isInteger(value) && value >= 0;
 const isText = (value) => typeof value === "string";
 
 function parseSite(address) {
@@ -182,9 +207,17 @@ function match(stored, current) {
   return one.host === other.host ? "host" : one.domain === other.domain ? "domain" : "none";
 }
 
+const isSameParty = (one, other) => match(one, other) !== "none";
+
+function isCardNumber(value) {
+  const digits = isText(value) && /^\d{12,19}$/.test(value) ? [...value].reverse().map(Number) : [];
+  const sum = digits.reduce((all, digit, index) => all + (index % 2 ? (digit * 2 > 9 ? digit * 2 - 9 : digit * 2) : digit), 0);
+  return digits.length > 0 && sum % 10 === 0;
+}
+
 function isValid(request) {
   const { type } = request;
-  if (request.v !== VERSION || !isWhole(request.id)) {
+  if (request.v !== VERSION || !isWhole(request.id) || (!fake.knowsCards && /card/i.test(type))) {
     return false;
   }
   if (WITH_ORIGIN.includes(type) && !parseSite(request.origin)) {
@@ -221,6 +254,35 @@ function isValid(request) {
       return isText(request.handle) && request.handle !== "" && isWhole(request.tab);
     case "fill":
       return isText(request.handle) && request.handle !== "";
+    case "findCards":
+      return isWhole(request.tab) && parseSite(request.payee) !== null;
+    case "fillCard":
+      return (
+        isText(request.handle) &&
+        request.handle !== "" &&
+        Array.isArray(request.parts) &&
+        request.parts.length > 0 &&
+        request.parts.length <= CARD_PARTS.length &&
+        request.parts.every((part) => CARD_PARTS.includes(part)) &&
+        Array.isArray(request.frames) &&
+        request.frames.length <= 50 &&
+        request.frames.every((origin) => parseSite(origin) !== null)
+      );
+    case "checkCard":
+    case "saveCard":
+      return (
+        isCardNumber(request.number) &&
+        isText(request.expires) &&
+        /^(20\d\d-(0[1-9]|1[0-2]))?$/.test(request.expires) &&
+        (type === "checkCard"
+          ? request.cvv === undefined
+          : isText(request.name) &&
+            request.name.trim() !== "" &&
+            request.name.trim().length <= 100 &&
+            isText(request.cardholder) &&
+            request.cardholder.length <= 255 &&
+            (request.cvv === undefined || /^\d{3,4}$/.test(request.cvv)))
+      );
     default:
       return false;
   }
@@ -265,6 +327,9 @@ async function outcomeOf(port, request) {
   if (type === "find") {
     return find(port, request);
   }
+  if (type === "findCards") {
+    return findCards(port, request);
+  }
   if (type === "generate") {
     const length = Math.min(20, request.maxLength ?? 20);
     if (length < 12) {
@@ -292,6 +357,12 @@ async function outcomeOf(port, request) {
   if (type === "code") {
     return code(port, request);
   }
+  if (type === "fillCard") {
+    return fillCard(port, request);
+  }
+  if (type === "checkCard") {
+    return matchCard(request);
+  }
   if (type === "check") {
     if (fake.checkMs > 0) {
       fake.active = { client: port, settle() {} };
@@ -312,7 +383,7 @@ async function outcomeOf(port, request) {
     fake.never.push(parseSite(request.origin).host);
     return {};
   }
-  return save(port, request);
+  return type === "saveCard" ? saveCard(port, request) : save(port, request);
 }
 
 // The error to reply with, or "" when approved.
@@ -347,11 +418,7 @@ const accountOf = (record, handle, sameHost) => ({
 });
 
 function find(client, { origin, tab }) {
-  for (const [id, handle] of fake.handles) {
-    if (handle.client === client && handle.tab === tab) {
-      fake.handles.delete(id);
-    }
-  }
+  forgetOffers(client, tab);
   const accounts = fake.records
     .filter((record) => record.password)
     .map((record) => ({ record, how: match(record.address, origin) }))
@@ -365,9 +432,94 @@ function find(client, { origin, tab }) {
   return { accounts };
 }
 
+function forgetOffers(client, tab) {
+  for (const [id, handle] of fake.handles) {
+    if (handle.client === client && handle.tab === tab) {
+      fake.handles.delete(id);
+    }
+  }
+}
+
+function findCards(client, { origin, payee, tab }) {
+  forgetOffers(client, tab);
+  const month = new Date().toISOString().slice(0, 7);
+  return {
+    cards: [...fake.cards]
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map((card) => ({
+        handle: newHandle({ client, tab, origin, payee, card }),
+        name: card.name,
+        bank: card.bank ?? "",
+        lastFour: card.number.slice(-4),
+        expired: Boolean(card.expires) && card.expires < month,
+      })),
+  };
+}
+
+async function fillCard(client, request) {
+  const handle = fake.handles.get(request.handle);
+  if (!handle || handle.client !== client || !handle.card) {
+    return { error: "expired" };
+  }
+  fake.handles.delete(request.handle);
+  if (handle.until <= Date.now()) {
+    return { error: "expired" };
+  }
+  const error = await approve(client);
+  if (error) {
+    return { error };
+  }
+  const secretFrames = request.frames.filter((origin) => isSameParty(handle.payee, origin));
+  const shopAsks = request.frames.includes(handle.origin);
+  const isAllowed = (part) => secretFrames.length > 0 || (shopAsks && !["number", "cvv"].includes(part));
+  const parts = request.parts.filter((part) => handle.card[part] && isAllowed(part));
+  return { secretFrames, ...Object.fromEntries(parts.map((part) => [part, handle.card[part]])) };
+}
+
+const sameNumber = (request) => fake.cards.filter((card) => !card.own && card.number === request.number);
+const hasMonth = (card, { expires }) => expires === "" || card.expires === expires;
+
+function matchCard(request) {
+  const tail = fake.cards.filter(({ number }) => number.slice(-4) === request.number.slice(-4));
+  if (tail.some((card) => (fake.guesses.get(card) ?? 0) >= MAX_WRONG_GUESSES)) {
+    return { error: "limit" };
+  }
+  const known = sameNumber(request);
+  const isStored = (card) => hasMonth(card, request) && (request.cvv === undefined || card.cvv === request.cvv);
+  if (known.some(isStored) || tail.some((card) => card.own && hasMonth(card, request))) {
+    return { result: "same" };
+  }
+  if (known.length === 0 || known.some(({ cvv }) => cvv && request.cvv && cvv !== request.cvv)) {
+    for (const card of tail) {
+      fake.guesses.set(card, (fake.guesses.get(card) ?? 0) + 1);
+    }
+  }
+  return { result: known.length > 0 ? "changed" : "new" };
+}
+
+async function saveCard(client, request) {
+  const found = matchCard(request);
+  if (found.error || found.result === "same") {
+    return found;
+  }
+  const { number, expires, cardholder, name, cvv } = request;
+  const error = (found.result === "changed" && (await approve(client))) || (fake.failWrites ? "failed" : "");
+  if (error) {
+    return { error };
+  }
+  if (found.result === "new") {
+    fake.cards.push({ name: name.trim(), bank: "", number, expires, cardholder, cvv });
+    return { result: "saved" };
+  }
+  const [card] = sameNumber(request);
+  card.expires = expires || card.expires;
+  card.cvv = cvv;
+  return { result: "updated" };
+}
+
 async function fill(client, request) {
   const handle = fake.handles.get(request.handle);
-  if (!handle || handle.client !== client || handle.tab === undefined || handle.codeOnly) {
+  if (!handle || handle.client !== client || handle.tab === undefined || handle.codeOnly || handle.card) {
     return { error: "expired" };
   }
   fake.handles.delete(request.handle);
@@ -392,7 +544,7 @@ async function fill(client, request) {
 
 async function code(client, request) {
   const handle = fake.handles.get(request.handle);
-  if (!handle || handle.client !== client || handle.tab === undefined) {
+  if (!handle || handle.client !== client || handle.tab === undefined || handle.card) {
     return { error: "expired" };
   }
   fake.handles.delete(request.handle);

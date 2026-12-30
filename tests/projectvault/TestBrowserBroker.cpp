@@ -12,6 +12,7 @@
 #include "projectvault/CatalogStore.h"
 #include "projectvault/ItemTypes.h"
 #include "projectvault/PayloadStore.h"
+#include "projectvault/PaymentData.h"
 #include "projectvault/VaultSession.h"
 #include "crypto/Crypto.h"
 #include "keys/CompositeKey.h"
@@ -29,6 +30,7 @@
 #include <QLocalSocket>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QScreen>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
@@ -409,6 +411,26 @@ private slots:
     void leavesAnIndependentItemWithoutAValue();
     void endsWhenThePcSlept();
     void wipesItsReplies();
+    void refusesMalformedCardRequests();
+    void listsCards();
+    void fillsACardAfterPinAndHello();
+    void namesShopAndPayee();
+    void givesSecretsOnlyToThePayee();
+    void saysWhatEachPartyCanGet();
+    void usesACardHandleOnce();
+    void asksForTheOwnPasswordOfACard();
+    void stopsACardWhenLocked();
+    void approvesACardWithTheMasterPassword();
+    void refusesACardItCantRead();
+    void leavesACardThatWasReplaced();
+    void refusesABadCard();
+    void checksACard();
+    void limitsGuessingCards();
+    void limitsGuessingACode();
+    void savesANewCard();
+    void updatesACard();
+    void savesACardOnlyWhenItCan();
+    void leavesACardTheWindowSaved();
     void answersNothingWhileTurnedOff();
     void knowsTheLoginsOfAPageWithoutAUserName();
     void limitsGuessingWithoutAUserName();
@@ -416,6 +438,7 @@ private slots:
     void isReachedOnlyWhileABrowserIsRegistered();
     void leavesThePipeToAnotherVaultwerk();
     void showsThePrompt();
+    void showsTheEndOfALongAddress();
 };
 
 namespace
@@ -2091,6 +2114,801 @@ void TestBrowserBroker::wipesItsReplies()
     QCOMPARE(shared.value(QStringLiteral("password")).toString(), QString(Value.size(), QChar()));
 }
 
+namespace
+{
+const auto Shop = QStringLiteral("https://shop.example");
+const auto Company = QStringLiteral("https://js.stripe.com");
+const auto CardName = QStringLiteral("Everyday card");
+// The payment companies' published test numbers.
+const auto CardNumber = QStringLiteral("4242424242424242");
+const auto Holder = QStringLiteral("A Dummy Holder");
+const auto Cvv = QStringLiteral("123");
+const auto CardPin = QStringLiteral("9876");
+const QMap<QString, QString> WholeCard{{QStringLiteral("number"), CardNumber},
+                                       {QStringLiteral("cardholder"), Holder},
+                                       {QStringLiteral("cvv"), Cvv},
+                                       {QStringLiteral("pin"), CardPin}};
+const auto NextYear = QDate::currentDate().addYears(1).toString(QStringLiteral("yyyy-MM"));
+
+QUuid addCard(Fixture& f, const QString& name, const QMap<QString, QString>& values, const QString& expires = NextYear,
+              bool own = false)
+{
+    CatalogRecord record;
+    record.id = QUuid::createUuid();
+    record.name = name;
+    record.type = TypeName::PaymentCard;
+    record.service = QStringLiteral("Example Bank");
+    record.expires = expires;
+    PaymentChange change;
+    change.values = values;
+    QString value;
+    QString error;
+    if (!mergePayment(record, {}, change, value, error)) {
+        qFatal("Card fixture: %s", qPrintable(error));
+    }
+    return f.addValue(record, value, own);
+}
+QJsonObject findCardsRequest(const QString& shop = Shop, const QString& payee = Shop, int tab = 7)
+{
+    return Fixture::request(QStringLiteral("findCards"), {{QStringLiteral("origin"), shop},
+                                                          {QStringLiteral("payee"), payee},
+                                                          {QStringLiteral("tab"), tab}});
+}
+QJsonArray findCards(Fixture& f, const QString& shop = Shop, const QString& payee = Shop, quint64 client = 1, int tab = 7)
+{
+    const auto reply = f.send(findCardsRequest(shop, payee, tab), client);
+    if (!reply.value(QStringLiteral("ok")).toBool()) {
+        qFatal("findCards failed: %s", qPrintable(reply.value(QStringLiteral("error")).toString()));
+    }
+    return reply.value(QStringLiteral("cards")).toArray();
+}
+QString cardHandle(Fixture& f, const QString& name = CardName, const QString& payee = Shop)
+{
+    for (const auto& card : findCards(f, Shop, payee)) {
+        if (card.toObject().value(QStringLiteral("name")).toString() == name) {
+            return card.toObject().value(QStringLiteral("handle")).toString();
+        }
+    }
+    qFatal("Card not offered: %s", qPrintable(name));
+    return {};
+}
+QJsonObject fillCard(Fixture& f, const QString& handle,
+                     const QJsonArray& parts = {QStringLiteral("number"), QStringLiteral("cvv")},
+                     const QJsonArray& frames = {Shop}, quint64 client = 1)
+{
+    return f.send(Fixture::request(QStringLiteral("fillCard"), {{QStringLiteral("handle"), handle},
+                                                                {QStringLiteral("parts"), parts},
+                                                                {QStringLiteral("frames"), frames}}),
+                  client);
+}
+bool hasCardValue(const QJsonObject& reply)
+{
+    const auto sent = QJsonDocument(reply).toJson();
+    return sent.contains(CardNumber.toUtf8()) || sent.contains(Holder.toUtf8()) || reply.contains(QStringLiteral("cvv"));
+}
+} // namespace
+
+void TestBrowserBroker::refusesMalformedCardRequests()
+{
+    Fixture f;
+    addCard(f, CardName, WholeCard);
+    const auto bad = QStringLiteral("badRequest");
+    const auto find = findCardsRequest();
+    for (const auto* field : {"origin", "payee", "tab"}) {
+        auto request = find;
+        request.remove(QLatin1String(field));
+        QCOMPARE(errorOf(f.send(request)), bad);
+    }
+    QCOMPARE(errorOf(f.send(findCardsRequest(QStringLiteral("http://shop.example")))), bad);
+    QCOMPARE(errorOf(f.send(findCardsRequest(Shop, QStringLiteral("http://js.stripe.com")))), bad);
+    QCOMPARE(errorOf(f.send(findCardsRequest(Shop, QStringLiteral("null")))), bad);
+
+    const auto handle = cardHandle(f);
+    const auto number = QStringLiteral("number");
+    QCOMPARE(errorOf(fillCard(f, {})), bad);
+    QCOMPARE(errorOf(fillCard(f, handle, {})), bad);
+    QCOMPARE(errorOf(fillCard(f, handle, {number, QStringLiteral("pin")})), bad);
+    QCOMPARE(errorOf(fillCard(f, handle, {number, 1})), bad);
+    QCOMPARE(errorOf(fillCard(f, handle, {number}, {QStringLiteral("http://shop.example")})), bad);
+    QCOMPARE(errorOf(fillCard(f, handle, {number}, {1})), bad);
+    QJsonArray many;
+    for (int i = 0; i < 51; ++i) {
+        many.append(Shop);
+    }
+    QCOMPARE(errorOf(fillCard(f, handle, {number}, many)), bad);
+    auto request = Fixture::request(QStringLiteral("fillCard"), {{QStringLiteral("handle"), handle}});
+    QCOMPARE(errorOf(f.send(request)), bad);
+    request.insert(QStringLiteral("parts"), QJsonArray{number});
+    QCOMPARE(errorOf(f.send(request)), bad);
+    QVERIFY(f.prompt.asked.isEmpty());
+    // None of that used the handle up.
+    f.prompt.answers = {Pin};
+    many.removeLast();
+    QCOMPARE(errorOf(fillCard(f, handle, {number}, many)), QStringLiteral("no error"));
+}
+
+void TestBrowserBroker::listsCards()
+{
+    Fixture f;
+    const auto month = QStringLiteral("yyyy-MM");
+    addCard(f, QStringLiteral("travel"), {{QStringLiteral("number"), QStringLiteral("4012888888881881")}},
+            QDate::currentDate().addMonths(-1).toString(month));
+    addCard(f, CardName, WholeCard, QDate::currentDate().toString(month));
+    addCard(f, QStringLiteral("Undated"), WholeCard, {});
+    f.add(QStringLiteral("Login"), Shop, QStringLiteral("user"), Value);
+    CatalogRecord record;
+    record.name = QStringLiteral("No details");
+    record.type = TypeName::PaymentCard;
+    record.protection = QStringLiteral("Standard");
+    QString error;
+    QVERIFY(f.store->saveRecord(record, error));
+    record.id = QUuid::createUuid();
+    record.name = QStringLiteral("Bank account");
+    record.type = TypeName::BankAccount;
+    f.addValue(record, QStringLiteral("{\"version\":1,\"fields\":{\"iban\":\"dummy\"}}"));
+
+    const auto cards = findCards(f, Shop, Company);
+    QCOMPARE(cards.size(), 3);
+    const QStringList names{CardName, QStringLiteral("travel"), QStringLiteral("Undated")};
+    const QList<bool> expired{false, true, false};
+    for (int i = 0; i < cards.size(); ++i) {
+        const auto card = cards.at(i).toObject();
+        QCOMPARE(card.value(QStringLiteral("name")).toString(), names.at(i));
+        QCOMPARE(card.value(QStringLiteral("expired")), QJsonValue(expired.at(i)));
+        QCOMPARE(card.value(QStringLiteral("bank")).toString(), QStringLiteral("Example Bank"));
+        QVERIFY(!card.value(QStringLiteral("handle")).toString().isEmpty());
+        // Nothing else.
+        QCOMPARE(card.size(), 5);
+    }
+    QCOMPARE(cards.at(0).toObject().value(QStringLiteral("lastFour")).toString(), QStringLiteral("4242"));
+    QVERIFY(!hasCardValue({{QStringLiteral("cards"), cards}}));
+    QVERIFY(f.prompt.asked.isEmpty());
+
+    f.lockWindow();
+    QCOMPARE(findCards(f).size(), 3);
+    f.session.lockAll();
+    QCOMPARE(errorOf(f.send(findCardsRequest())), QStringLiteral("locked"));
+}
+
+void TestBrowserBroker::fillsACardAfterPinAndHello()
+{
+    Fixture f;
+    addCard(f, CardName, WholeCard);
+    addCard(f, QStringLiteral("Bare"), {{QStringLiteral("number"), CardNumber}, {QStringLiteral("pin"), CardPin}}, {});
+    const QJsonArray all{QStringLiteral("number"), QStringLiteral("cvv"), QStringLiteral("cardholder"),
+                         QStringLiteral("expires")};
+    f.prompt.answers = {Pin};
+    auto reply = fillCard(f, cardHandle(f), all);
+    QCOMPARE(errorOf(reply), QStringLiteral("no error"));
+    QCOMPARE(f.prompt.asked, (QStringList{QStringLiteral("pin"), QStringLiteral("hello")}));
+    QCOMPARE(reply.value(QStringLiteral("number")).toString(), CardNumber);
+    QCOMPARE(reply.value(QStringLiteral("cvv")).toString(), Cvv);
+    QCOMPARE(reply.value(QStringLiteral("cardholder")).toString(), Holder);
+    QCOMPARE(reply.value(QStringLiteral("expires")).toString(), NextYear);
+    // With v, id, ok and secretFrames.
+    QCOMPARE(reply.size(), 8);
+    QVERIFY(!QJsonDocument(reply).toJson().contains(CardPin.toUtf8()));
+
+    // Only what was asked for.
+    f.prompt.answers = {Pin};
+    reply = fillCard(f, cardHandle(f), {QStringLiteral("cvv")});
+    QCOMPARE(reply.value(QStringLiteral("cvv")).toString(), Cvv);
+    QCOMPARE(reply.size(), 5);
+    // What is not stored is missing.
+    f.prompt.answers = {Pin};
+    reply = fillCard(f, cardHandle(f, QStringLiteral("Bare")), all);
+    QCOMPARE(reply.value(QStringLiteral("number")).toString(), CardNumber);
+    QCOMPARE(reply.size(), 5);
+    QVERIFY(!QJsonDocument(reply).toJson().contains(CardPin.toUtf8()));
+
+    QCOMPARE(errorOf(fillCard(f, cardHandle(f), all)), QStringLiteral("cancelled"));
+}
+
+void TestBrowserBroker::namesShopAndPayee()
+{
+    Fixture f;
+    addCard(f, CardName, WholeCard);
+    struct Case
+    {
+        QString frame;
+        QString payee;
+        bool known;
+    };
+    for (const auto& [frame, payee, known] : {
+             Case{Shop, {}, false},
+             Case{QStringLiteral("https://pay.shop.example"), {}, false},
+             Case{Company, QStringLiteral("js.stripe.com"), true},
+             Case{QStringLiteral("https://pay.example:8443"), QStringLiteral("pay.example:8443"), false}}) {
+        f.prompt.answers = {Pin};
+        QCOMPARE(errorOf(fillCard(f, cardHandle(f, CardName, frame))), QStringLiteral("no error"));
+        QVERIFY(f.prompt.last.card);
+        QCOMPARE(f.prompt.last.site, QStringLiteral("shop.example"));
+        QCOMPARE(f.prompt.last.name, CardName);
+        QCOMPARE(f.prompt.last.lastFour, QStringLiteral("4242"));
+        QCOMPARE(f.prompt.last.payee, payee);
+        QCOMPARE(f.prompt.last.knownPayee, known);
+    }
+}
+
+void TestBrowserBroker::givesSecretsOnlyToThePayee()
+{
+    Fixture f;
+    addCard(f, CardName, WholeCard);
+    const auto sibling = QStringLiteral("https://m.stripe.com");
+    const auto ads = QStringLiteral("https://ads.example");
+    const QJsonArray parts{QStringLiteral("number"), QStringLiteral("cvv"), QStringLiteral("cardholder")};
+    f.prompt.answers = {Pin};
+    auto reply = fillCard(f, cardHandle(f, CardName, Company), parts, {Shop, Company, sibling, ads});
+    QCOMPARE(reply.value(QStringLiteral("secretFrames")).toArray(), (QJsonArray{Company, sibling}));
+    QCOMPARE(reply.value(QStringLiteral("number")).toString(), CardNumber);
+    // Clicked in the shop's own form: the company gets nothing.
+    f.prompt.answers = {Pin};
+    reply = fillCard(f, cardHandle(f), parts, {Company, Shop});
+    QCOMPARE(reply.value(QStringLiteral("secretFrames")).toArray(), QJsonArray{Shop});
+    // Nobody may have them, so they are not sent.
+    f.prompt.answers = {Pin};
+    reply = fillCard(f, cardHandle(f, CardName, Company), parts, {Shop, ads});
+    QCOMPARE(reply.value(QStringLiteral("secretFrames")), QJsonValue(QJsonArray()));
+    QVERIFY(!reply.contains(QStringLiteral("number")) && !reply.contains(QStringLiteral("cvv")));
+    QCOMPARE(reply.value(QStringLiteral("cardholder")).toString(), Holder);
+}
+
+void TestBrowserBroker::saysWhatEachPartyCanGet()
+{
+    Fixture f;
+    addCard(f, CardName, WholeCard);
+    addCard(f, QStringLiteral("Undated"), WholeCard, {});
+    const auto number = QStringLiteral("number");
+    const auto cvv = QStringLiteral("cvv");
+    const auto holder = QStringLiteral("cardholder");
+    const auto expires = QStringLiteral("expires");
+    const auto ads = QStringLiteral("https://ads.example");
+    const auto shopSubdomain = QStringLiteral("https://pay.shop.example");
+    struct Case
+    {
+        QString card;
+        QString payee;
+        QJsonArray parts;
+        QJsonArray frames;
+        QString shopLine;
+        QString payeeLine;
+    };
+    const QVector<Case> cases{
+        {CardName, Shop, {expires, cvv, number, holder}, {Shop},
+         QStringLiteral("The shop can get: card number, security code, name, expiry."), {}},
+        {CardName, shopSubdomain, {number, holder}, {shopSubdomain},
+         QStringLiteral("The shop can get: card number, name."), {}},
+        // The user sees one field, and learns that there is another.
+        {CardName, Company, {number, cvv}, {Company}, {},
+         QStringLiteral("These card fields can get: card number, security code.")},
+        {CardName, Company, {number, holder, expires}, {Company, Shop, ads},
+         QStringLiteral("The shop can get: name, expiry."),
+         QStringLiteral("These card fields can get: card number, name, expiry.")},
+        // The shop has no field for them, or there is nothing it may have.
+        {CardName, Company, {number, holder}, {Company, ads}, {},
+         QStringLiteral("These card fields can get: card number, name.")},
+        {CardName, Company, {number}, {Company, Shop}, {}, QStringLiteral("These card fields can get: card number.")},
+        {CardName, Company, {number, holder}, {Shop}, QStringLiteral("The shop can get: name."), {}},
+        {QStringLiteral("Undated"), Shop, {number, expires}, {Shop}, QStringLiteral("The shop can get: card number."), {}},
+    };
+    BrowserPromptWindow window;
+    for (const auto& [card, payee, parts, frames, shopLine, payeeLine] : cases) {
+        for (const bool master : {false, true}) {
+            f.hello.reason = master ? QStringLiteral("not set up") : QString();
+            f.prompt.answers = {master ? Password : Pin};
+            const auto reply = fillCard(f, cardHandle(f, card, payee), parts, frames);
+            QCOMPARE(errorOf(reply), QStringLiteral("no error"));
+            QStringList shown;
+            QTimer::singleShot(0, qApp, [&shown] {
+                auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+                for (const auto* label : dialog->findChildren<QLabel*>()) {
+                    shown.append(label->text().split(QLatin1Char('\n')));
+                }
+                dialog->reject();
+            });
+            if (master) {
+                QVERIFY(!window.masterPassword(f.prompt.lastReason, {}));
+            } else {
+                QVERIFY(!window.pin(f.prompt.last, {}));
+            }
+            const auto gets = shown.filter(QStringLiteral("can get:"));
+            auto expected = QStringList{shopLine, payeeLine};
+            expected.removeAll(QString());
+            QCOMPARE(gets, expected);
+            // It hands out what it said, and nothing else.
+            const auto all = gets.join(QLatin1Char(' '));
+            QCOMPARE(reply.contains(number), all.contains(QStringLiteral("card number")));
+            QCOMPARE(reply.contains(cvv), all.contains(QStringLiteral("security code")));
+            QCOMPARE(reply.contains(holder), all.contains(QStringLiteral("name")));
+            QCOMPARE(reply.contains(expires), all.contains(QStringLiteral("expiry")));
+        }
+    }
+    // Nobody who asks may have the name, so it is not sent.
+    f.hello.reason.clear();
+    f.prompt.answers = {Pin};
+    const auto reply = fillCard(f, cardHandle(f, CardName, Company), {number, holder, expires}, {ads});
+    QVERIFY(!reply.contains(number) && !reply.contains(holder) && !reply.contains(expires));
+}
+
+void TestBrowserBroker::usesACardHandleOnce()
+{
+    Fixture f;
+    const auto id = addCard(f, CardName, WholeCard);
+    f.add(Example, Shop, QStringLiteral("user"), Value);
+    const auto expired = QStringLiteral("expired");
+    const auto loginHandle = [&f] {
+        return f.find(Shop, 1, 8).first().toObject().value(QStringLiteral("handle")).toString();
+    };
+    // Neither kind does the work of the other.
+    QCOMPARE(errorOf(f.fill(cardHandle(f))), expired);
+    QCOMPARE(errorOf(f.code(cardHandle(f), Shop)), expired);
+    QCOMPARE(errorOf(f.send(with(saveOf(QStringLiteral("user"), Value, Shop), QStringLiteral("handle"), cardHandle(f)))),
+             expired);
+    QCOMPARE(errorOf(fillCard(f, loginHandle())), expired);
+    QVERIFY(f.prompt.asked.isEmpty());
+
+    auto handle = cardHandle(f);
+    QCOMPARE(errorOf(fillCard(f, handle, {QStringLiteral("number")}, {Shop}, 2)), expired);
+    f.prompt.answers = {Pin, Pin};
+    QCOMPARE(errorOf(fillCard(f, handle)), QStringLiteral("no error"));
+    QCOMPARE(errorOf(fillCard(f, handle)), expired);
+    f.prompt.answers.clear();
+    // Also after a cancelled approval.
+    handle = cardHandle(f);
+    QCOMPARE(errorOf(fillCard(f, handle)), QStringLiteral("cancelled"));
+    f.prompt.answers = {Pin};
+    QCOMPARE(errorOf(fillCard(f, handle)), expired);
+    // A newer list for the tab, and time.
+    handle = cardHandle(f);
+    findCards(f);
+    QCOMPARE(errorOf(fillCard(f, handle)), expired);
+    f.broker.handleMs = 1;
+    handle = cardHandle(f);
+    QTest::qWait(20);
+    QCOMPARE(errorOf(fillCard(f, handle)), expired);
+    f.broker.handleMs = 60000;
+    // The item is no longer a card.
+    handle = cardHandle(f);
+    auto record = f.record(id);
+    record.type = TypeName::BankAccount;
+    QString error;
+    QVERIFY(f.store->saveRecord(record, error));
+    QCOMPARE(errorOf(fillCard(f, handle)), expired);
+}
+
+void TestBrowserBroker::asksForTheOwnPasswordOfACard()
+{
+    Fixture f;
+    addCard(f, CardName, WholeCard, NextYear, true);
+    f.prompt.answers = {Pin, Password, OwnPassword};
+    const auto reply = fillCard(f, cardHandle(f));
+    QCOMPARE(reply.value(QStringLiteral("number")).toString(), CardNumber);
+    QCOMPARE(f.prompt.asked, (QStringList{QStringLiteral("pin"), QStringLiteral("hello"), QStringLiteral("own"),
+                                          QStringLiteral("own")}));
+    QVERIFY(f.prompt.last.needsOwnPassword && f.prompt.last.card);
+}
+
+void TestBrowserBroker::stopsACardWhenLocked()
+{
+    // During the PIN, Windows Hello, and the card's own password.
+    for (int step = 0; step < 3; ++step) {
+        for (int what = 0; what < 3; ++what) {
+            Fixture f;
+            addCard(f, CardName, WholeCard, NextYear, true);
+            const auto interrupt = [&f, what] {
+                if (what == 0) {
+                    f.session.lockAll();
+                } else if (what == 1) {
+                    f.broker.clientLeft(1);
+                } else {
+                    const auto access = f.store->browserAccess();
+                    QString error;
+                    QVERIFY(f.store->saveBrowserAccess(withoutBrowser(access, pairedBrowsers(access).first().id), error));
+                    f.session.notifyAccessChanged();
+                }
+            };
+            const auto handle = cardHandle(f);
+            f.prompt.answers = {Pin, OwnPassword};
+            if (step == 0) {
+                f.prompt.onAsk = interrupt;
+            } else if (step == 1) {
+                f.onHello = interrupt;
+            } else {
+                f.onHello = [&f, interrupt] { f.prompt.onAsk = interrupt; };
+            }
+            const auto reply = fillCard(f, handle);
+            QCOMPARE(errorOf(reply), what == 0   ? QStringLiteral("locked")
+                                     : what == 1 ? QStringLiteral("cancelled")
+                                                 : QStringLiteral("notPaired"));
+            QVERIFY(!hasCardValue(reply));
+        }
+    }
+    // While the shared vault is read.
+    Fixture f;
+    addCard(f, CardName, WholeCard);
+    const auto handle = cardHandle(f);
+    f.prompt.answers = {Pin};
+    f.onHello = [&f] { QTimer::singleShot(0, &f.context, [&f] { f.session.lockAll(); }); };
+    QCOMPARE(errorOf(fillCard(f, handle)), QStringLiteral("locked"));
+}
+
+void TestBrowserBroker::approvesACardWithTheMasterPassword()
+{
+    Fixture f;
+    addCard(f, CardName, WholeCard);
+    f.hello.reason = QStringLiteral("not set up");
+    const auto warning = QStringLiteral("Vaultwerk doesn't know this payment company. Go on only if you trust it.");
+    f.prompt.answers = {Password};
+    QCOMPARE(errorOf(fillCard(f, cardHandle(f, CardName, Company))), QStringLiteral("no error"));
+    QCOMPARE(f.prompt.asked, QStringList{QStringLiteral("master")});
+    QVERIFY(f.prompt.lastReason.startsWith(QStringLiteral("Fill the card Everyday card at shop.example.")));
+    // It says as much as the PIN prompt does.
+    QVERIFY(f.prompt.lastReason.contains(QStringLiteral("Card fields from: js.stripe.com")));
+    QVERIFY(f.prompt.lastReason.contains(QStringLiteral("4242")));
+    QVERIFY(!f.prompt.lastReason.contains(warning));
+    f.prompt.answers = {Password};
+    QCOMPARE(errorOf(fillCard(f, cardHandle(f, CardName, QStringLiteral("https://pay.example")))),
+             QStringLiteral("no error"));
+    QVERIFY(f.prompt.lastReason.contains(warning));
+}
+
+void TestBrowserBroker::refusesACardItCantRead()
+{
+    Fixture f;
+    CatalogRecord record;
+    record.type = TypeName::PaymentCard;
+    const auto newer = QStringLiteral("{\"version\":2,\"fields\":{\"number\":\"4242424242424242\"}}");
+    for (const auto& value : {QStringLiteral("dummy text"), newer}) {
+        record.id = QUuid::createUuid();
+        record.name = value.left(5);
+        f.addValue(record, value);
+        f.prompt.answers = {Pin};
+        QCOMPARE(errorOf(fillCard(f, cardHandle(f, record.name))), QStringLiteral("failed"));
+    }
+}
+
+// The user has approved the card with the last four digits in the prompt, and no other.
+void TestBrowserBroker::leavesACardThatWasReplaced()
+{
+    Fixture f;
+    const auto id = addCard(f, CardName, WholeCard);
+    f.prompt.answers = {Pin};
+    f.prompt.onAsk = [&f, &id] {
+        auto record = f.record(id);
+        PaymentChange change;
+        change.values.insert(QStringLiteral("number"), QStringLiteral("4012888888881881"));
+        QString value;
+        QString error;
+        QVERIFY(mergePayment(record, {}, change, value, error));
+        const auto staged = stageSharedPassword(f.store->payloadDirectory(), f.store->sharedVault(),
+                                                payloadForRecord(record).entryId, f.store->keyFor(Password), value, true);
+        QVERIFY(staged && f.store->saveRecord(record, error, &*staged));
+    };
+    QCOMPARE(errorOf(fillCard(f, cardHandle(f))), QStringLiteral("expired"));
+}
+
+namespace
+{
+// Two published test numbers with the same last four digits.
+const auto OtherNumber = QStringLiteral("4111111111111111");
+const auto SameTail = QStringLiteral("5555444433331111");
+const auto Later = QDate::currentDate().addYears(4).toString(QStringLiteral("yyyy-MM"));
+
+QJsonObject checkCardOf(const QString& number, const QString& expires)
+{
+    return Fixture::request(QStringLiteral("checkCard"), {{QStringLiteral("origin"), Shop},
+                                                          {QStringLiteral("number"), number},
+                                                          {QStringLiteral("expires"), expires}});
+}
+QJsonObject saveCardOf(const QString& number, const QString& expires, const QString& cardholder = Holder)
+{
+    auto request = checkCardOf(number, expires);
+    request.insert(QStringLiteral("type"), QStringLiteral("saveCard"));
+    request.insert(QStringLiteral("cardholder"), cardholder);
+    request.insert(QStringLiteral("name"), QStringLiteral("Visa 4242"));
+    return request;
+}
+QMap<QString, QString> storedCard(Fixture& f, const QUuid& id)
+{
+    PaymentData data;
+    if (readPayment(TypeName::PaymentCard, f.stored(id), data) != PaymentRead::Ok) {
+        qFatal("The stored card can't be read");
+    }
+    return data.values;
+}
+} // namespace
+
+void TestBrowserBroker::refusesABadCard()
+{
+    Fixture f;
+    const auto bad = QStringLiteral("(badRequest)");
+    const auto number = QStringLiteral("number");
+    const auto expires = QStringLiteral("expires");
+    const auto check = checkCardOf(CardNumber, NextYear);
+    const auto save = saveCardOf(CardNumber, NextYear);
+    for (const auto& request : {check, save}) {
+        for (const auto& wrong : {QStringLiteral("4242424242424241"), QStringLiteral("42424242424"),
+                                  QStringLiteral("42424242424242424242"), QStringLiteral("4242 4242 4242 4242"), QString()}) {
+            QCOMPARE(resultOf(f.send(with(request, number, wrong))), bad);
+        }
+        for (const auto& wrong : {QStringLiteral("08/29"), QStringLiteral("2029-13"), QStringLiteral("2029-8"),
+                                  QStringLiteral("2029-08\n")}) {
+            QCOMPARE(resultOf(f.send(with(request, expires, wrong))), bad);
+        }
+        QCOMPARE(resultOf(f.send(with(request, expires, 202908))), bad);
+        QCOMPARE(resultOf(f.send(with(request, expires, QJsonValue::Undefined))), bad);
+        QCOMPARE(resultOf(f.send(with(request, QStringLiteral("origin"), QStringLiteral("http://shop.example")))), bad);
+    }
+    const auto cvv = QStringLiteral("cvv");
+    for (const auto& wrong : {QJsonValue(QStringLiteral("12")), QJsonValue(QStringLiteral("12345")),
+                              QJsonValue(QStringLiteral("12a")), QJsonValue(QString()), QJsonValue(123)}) {
+        QCOMPARE(resultOf(f.send(with(save, cvv, wrong))), bad);
+    }
+    // Nobody is asked about a check, so it must not tell anything about a code.
+    QCOMPARE(resultOf(f.send(with(check, cvv, Cvv))), bad);
+    const auto name = QStringLiteral("name");
+    for (const auto& wrong : {QJsonValue(QStringLiteral("  ")), QJsonValue(QString(101, QLatin1Char('x'))),
+                              QJsonValue(QJsonValue::Undefined)}) {
+        QCOMPARE(resultOf(f.send(with(save, name, wrong))), bad);
+    }
+    const auto cardholder = QStringLiteral("cardholder");
+    QCOMPARE(resultOf(f.send(with(save, cardholder, QString(256, QLatin1Char('x'))))), bad);
+    QCOMPARE(resultOf(f.send(with(save, cardholder, QJsonValue::Undefined))), bad);
+    QVERIFY(f.store->records().isEmpty());
+    QVERIFY(f.prompt.asked.isEmpty());
+}
+
+void TestBrowserBroker::checksACard()
+{
+    Fixture f;
+    const auto check = [&f](const QString& number, const QString& expires) {
+        return resultOf(f.send(checkCardOf(number, expires)));
+    };
+    QCOMPARE(check(CardNumber, NextYear), QStringLiteral("new"));
+    addCard(f, CardName, WholeCard);
+    QCOMPARE(check(CardNumber, NextYear), QStringLiteral("same"));
+    QCOMPARE(check(CardNumber, {}), QStringLiteral("same"));
+    QCOMPARE(check(CardNumber, Later), QStringLiteral("changed"));
+    addCard(f, QStringLiteral("Other"), {{QStringLiteral("number"), OtherNumber}});
+    QCOMPARE(check(SameTail, NextYear), QStringLiteral("new"));
+    // Two items with the number: either will do.
+    addCard(f, QStringLiteral("Second"), WholeCard, Later);
+    QCOMPARE(check(CardNumber, NextYear), QStringLiteral("same"));
+    QCOMPARE(check(CardNumber, Later), QStringLiteral("same"));
+    // Nothing is told about a card but this, and nobody is asked.
+    const auto reply = f.send(checkCardOf(CardNumber, NextYear));
+    QCOMPARE(reply.size(), 4);
+    QVERIFY(f.prompt.asked.isEmpty());
+
+    // One with its own password is not opened.
+    Fixture g;
+    addCard(g, CardName, {{QStringLiteral("number"), OtherNumber}}, NextYear, true);
+    const auto checkOwn = [&g](const QString& number, const QString& expires) {
+        return resultOf(g.send(checkCardOf(number, expires)));
+    };
+    QCOMPARE(checkOwn(OtherNumber, NextYear), QStringLiteral("same"));
+    QCOMPARE(checkOwn(SameTail, NextYear), QStringLiteral("same"));
+    QCOMPARE(checkOwn(OtherNumber, Later), QStringLiteral("new"));
+    QCOMPARE(checkOwn(QStringLiteral("4012888888881881"), NextYear), QStringLiteral("new"));
+    // Unreadable details stop nothing, and are not taken for this card.
+    CatalogRecord damaged;
+    damaged.id = QUuid::createUuid();
+    damaged.name = QStringLiteral("Damaged");
+    damaged.type = TypeName::PaymentCard;
+    damaged.lastFour = QStringLiteral("1881");
+    g.addValue(damaged, QStringLiteral("dummy text"));
+    QCOMPARE(checkOwn(QStringLiteral("4012888888881881"), NextYear), QStringLiteral("new"));
+    QVERIFY(g.prompt.asked.isEmpty());
+}
+
+void TestBrowserBroker::limitsGuessingCards()
+{
+    Fixture f;
+    addCard(f, CardName, {{QStringLiteral("number"), OtherNumber}});
+    const auto limit = QStringLiteral("(limit)");
+    for (int i = 0; i < 5; ++i) {
+        // Other last digits open nothing, so they are no guess; the right number is none either.
+        QCOMPARE(resultOf(f.send(checkCardOf(QStringLiteral("4012888888881881"), NextYear))), QStringLiteral("new"));
+        QCOMPARE(resultOf(f.send(checkCardOf(OtherNumber, NextYear))), QStringLiteral("same"));
+        QCOMPARE(resultOf(f.send(checkCardOf(SameTail, NextYear), i % 2 + 1)), QStringLiteral("new"));
+    }
+    // The right one is not told apart any more, and a save is no way around it.
+    QCOMPARE(resultOf(f.send(checkCardOf(SameTail, NextYear))), limit);
+    QCOMPARE(resultOf(f.send(checkCardOf(OtherNumber, NextYear))), limit);
+    QCOMPARE(resultOf(f.send(saveCardOf(OtherNumber, NextYear))), limit);
+    f.lockWindow();
+    QCOMPARE(resultOf(f.send(checkCardOf(OtherNumber, NextYear))), limit);
+    f.session.lockAll();
+    QString error;
+    QVERIFY(f.store->open(Password, false, error));
+    f.session.windowUnlocked(f.store.get());
+    QCOMPARE(resultOf(f.send(checkCardOf(OtherNumber, NextYear))), QStringLiteral("same"));
+
+    // The expiry of a card with its own password can't be found by trying either.
+    addCard(f, QStringLiteral("Own"), WholeCard, NextYear, true);
+    for (int i = 0; i < 5; ++i) {
+        QCOMPARE(resultOf(f.send(checkCardOf(CardNumber, QStringLiteral("2030-0%1").arg(i + 1)))), QStringLiteral("new"));
+    }
+    QCOMPARE(resultOf(f.send(checkCardOf(CardNumber, NextYear))), limit);
+}
+
+void TestBrowserBroker::limitsGuessingACode()
+{
+    Fixture f;
+    const auto id = addCard(f, CardName, WholeCard);
+    const auto cancelled = QStringLiteral("(cancelled)");
+    const auto limit = QStringLiteral("(limit)");
+    const auto saveWith = [](const QString& code, const QString& expires = NextYear) {
+        return with(saveCardOf(CardNumber, expires), QStringLiteral("cvv"), code);
+    };
+    // The right one, and a renewed card without a code, are no guess.
+    for (int i = 0; i < 6; ++i) {
+        QCOMPARE(resultOf(f.send(saveWith(Cvv))), QStringLiteral("same"));
+        QCOMPARE(resultOf(f.send(saveWith(Cvv, Later))), cancelled);
+        QCOMPARE(resultOf(f.send(saveCardOf(CardNumber, Later))), cancelled);
+    }
+    // An ordinary change is served.
+    f.prompt.answers = {Pin};
+    QCOMPARE(resultOf(f.send(saveWith(QStringLiteral("456")))), QStringLiteral("updated"));
+    QCOMPARE(storedCard(f, id).value(QStringLiteral("cvv")), QStringLiteral("456"));
+    // A cancelled prompt gives no new tries.
+    f.prompt.asked.clear();
+    for (int i = 0; i < 4; ++i) {
+        QCOMPARE(resultOf(f.send(saveWith(QStringLiteral("70%1").arg(i)), i % 2 + 1)), cancelled);
+    }
+    QCOMPARE(f.prompt.asked.size(), 4);
+    QCOMPARE(resultOf(f.send(saveWith(QStringLiteral("704")))), limit);
+    QCOMPARE(resultOf(f.send(saveWith(QStringLiteral("456")))), limit);
+    QCOMPARE(resultOf(f.send(checkCardOf(CardNumber, NextYear))), limit);
+    QCOMPARE(f.prompt.asked.size(), 4);
+
+    // The first code of a card that has none tells nothing.
+    Fixture g;
+    addCard(g, CardName, {{QStringLiteral("number"), CardNumber}});
+    for (int i = 0; i < 7; ++i) {
+        QCOMPARE(resultOf(g.send(saveWith(QStringLiteral("70%1").arg(i)))), cancelled);
+    }
+}
+
+void TestBrowserBroker::savesANewCard()
+{
+    Fixture f;
+    QSignalSpy changed(&f.session, &VaultSession::recordsChanged);
+    auto request = with(saveCardOf(CardNumber, NextYear), QStringLiteral("name"), QStringLiteral("  Visa 4242 "));
+    QCOMPARE(resultOf(f.send(request)), QStringLiteral("saved"));
+    QCOMPARE(changed.count(), 1);
+    QCOMPARE(f.store->records().size(), 1);
+    auto record = f.store->records().first();
+    QCOMPARE(record.name, QStringLiteral("Visa 4242"));
+    QCOMPARE(record.type, TypeName::PaymentCard);
+    QCOMPARE(record.protection, QStringLiteral("Standard"));
+    QCOMPARE(record.lastFour, QStringLiteral("4242"));
+    QCOMPARE(record.expires, NextYear);
+    QVERIFY(record.hasPayload && record.payloadShared && !record.isAccount && record.projects.isEmpty());
+    QCOMPARE(storedCard(f, record.id), (QMap<QString, QString>{{QStringLiteral("number"), CardNumber},
+                                                               {QStringLiteral("cardholder"), Holder}}));
+    // With the code, and without a holder or an expiry.
+    request = with(saveCardOf(QStringLiteral("378282246310005"), {}, {}), QStringLiteral("cvv"), QStringLiteral("1234"));
+    QCOMPARE(resultOf(f.send(request)), QStringLiteral("saved"));
+    record = f.store->records().last();
+    QCOMPARE(record.lastFour, QStringLiteral("0005"));
+    QVERIFY(record.expires.isEmpty());
+    QCOMPARE(storedCard(f, record.id), (QMap<QString, QString>{{QStringLiteral("number"), QStringLiteral("378282246310005")},
+                                                               {QStringLiteral("cvv"), QStringLiteral("1234")}}));
+    QVERIFY(f.prompt.asked.isEmpty());
+    // The catalog itself holds none of it.
+    QCOMPARE(resultOf(f.send(checkCardOf(CardNumber, NextYear))), QStringLiteral("same"));
+}
+
+void TestBrowserBroker::updatesACard()
+{
+    Fixture f;
+    const auto id = addCard(f, CardName, WholeCard);
+    const auto updated = QStringLiteral("updated");
+    // A renewed card: the old code must not stay beside the new expiry.
+    f.prompt.answers = {Pin};
+    QCOMPARE(resultOf(f.send(saveCardOf(CardNumber, Later, QStringLiteral("Other Holder")))), updated);
+    QCOMPARE(f.prompt.asked, QStringList{QStringLiteral("pin")});
+    QVERIFY(f.prompt.last.card && f.prompt.last.update && f.prompt.last.dropsCode);
+    QCOMPARE(f.prompt.last.expires, Later);
+    QCOMPARE(f.prompt.last.lastFour, QStringLiteral("4242"));
+    QCOMPARE(f.store->records().size(), 1);
+    auto record = f.record(id);
+    QCOMPARE(record.expires, Later);
+    QCOMPARE(record.lastFour, QStringLiteral("4242"));
+    // What the user keeps in Vaultwerk stays as it was.
+    QCOMPARE(record.name, CardName);
+    QCOMPARE(record.service, QStringLiteral("Example Bank"));
+    QCOMPARE(storedCard(f, id), (QMap<QString, QString>{{QStringLiteral("number"), CardNumber},
+                                                        {QStringLiteral("cardholder"), Holder},
+                                                        {QStringLiteral("pin"), CardPin}}));
+    const auto noPrevious = [&f, &id] {
+        const auto previous = readSharedPrevious(f.store->payloadDirectory(), f.store->sharedVault(),
+                                                 payloadForRecord(f.record(id)).entryId, f.store->keyFor(Password));
+        return !previous || previous->isEmpty();
+    };
+    QVERIFY(noPrevious());
+
+    // The same card with a code that is not stored yet.
+    const auto withCode = with(saveCardOf(CardNumber, Later), QStringLiteral("cvv"), QStringLiteral("456"));
+    f.prompt.answers = {Pin};
+    QCOMPARE(resultOf(f.send(withCode)), updated);
+    QVERIFY(!f.prompt.last.dropsCode);
+    QCOMPARE(storedCard(f, id).value(QStringLiteral("cvv")), QStringLiteral("456"));
+    QCOMPARE(storedCard(f, id).value(QStringLiteral("pin")), CardPin);
+    QVERIFY(noPrevious());
+
+    // Nothing to do.
+    f.prompt.asked.clear();
+    const auto generation = f.store->sharedVault().generation;
+    QCOMPARE(resultOf(f.send(withCode)), QStringLiteral("same"));
+    QCOMPARE(resultOf(f.send(saveCardOf(CardNumber, Later))), QStringLiteral("same"));
+    QCOMPARE(resultOf(f.send(saveCardOf(CardNumber, {}))), QStringLiteral("same"));
+    QCOMPARE(f.store->sharedVault().generation, generation);
+    QVERIFY(f.prompt.asked.isEmpty());
+}
+
+void TestBrowserBroker::savesACardOnlyWhenItCan()
+{
+    Fixture f;
+    const auto id = addCard(f, CardName, WholeCard);
+    const auto renewed = saveCardOf(CardNumber, Later);
+    QCOMPARE(resultOf(f.send(renewed)), QStringLiteral("(cancelled)"));
+    f.prompt.onAsk = [&f] { f.broker.clientLeft(1); };
+    f.prompt.answers = {Pin};
+    QCOMPARE(resultOf(f.send(renewed)), QStringLiteral("(cancelled)"));
+    bool busy = true;
+    f.session.windowBusy = [&busy] { return busy; };
+    QCOMPARE(resultOf(f.send(renewed)), QStringLiteral("(busy)"));
+    busy = false;
+    QCOMPARE(f.record(id).expires, NextYear);
+    QCOMPARE(storedCard(f, id).value(QStringLiteral("cvv")), Cvv);
+    f.prompt.onAsk = [&f] { f.session.lockAll(); };
+    f.prompt.answers = {Pin};
+    QCOMPARE(resultOf(f.send(renewed)), QStringLiteral("(locked)"));
+    QCOMPARE(resultOf(f.send(saveCardOf(SameTail, NextYear))), QStringLiteral("(locked)"));
+    QCOMPARE(resultOf(f.send(checkCardOf(CardNumber, NextYear))), QStringLiteral("(locked)"));
+
+    // One with its own password can't be told apart, so it is left alone.
+    Fixture g;
+    addCard(g, CardName, WholeCard, NextYear, true);
+    QCOMPARE(resultOf(g.send(with(saveCardOf(CardNumber, NextYear), QStringLiteral("cvv"), Cvv))), QStringLiteral("same"));
+    QCOMPARE(g.store->records().size(), 1);
+    QCOMPARE(resultOf(g.send(saveCardOf(CardNumber, Later))), QStringLiteral("saved"));
+    QCOMPARE(g.store->records().size(), 2);
+    QVERIFY(g.prompt.asked.isEmpty());
+}
+
+void TestBrowserBroker::leavesACardTheWindowSaved()
+{
+    // With its details, or only the month, which is in the catalog alone.
+    for (const bool details : {true, false}) {
+        Fixture f;
+        const auto id = addCard(f, CardName, WholeCard);
+        const auto window = QDate::currentDate().addYears(3).toString(QStringLiteral("yyyy-MM"));
+        f.prompt.answers = {Pin};
+        f.prompt.onAsk = [&] {
+            auto record = f.record(id);
+            record.expires = window;
+            QString error;
+            if (!details) {
+                QVERIFY(f.store->saveRecord(record, error));
+                return;
+            }
+            PaymentChange change;
+            change.values.insert(QStringLiteral("cvv"), QStringLiteral("789"));
+            QString value;
+            QVERIFY(mergePayment(record, f.stored(id), change, value, error));
+            const auto staged = stageSharedPassword(f.store->payloadDirectory(), f.store->sharedVault(),
+                                                    payloadForRecord(record).entryId, f.store->keyFor(Password), value, true);
+            QVERIFY(staged && f.store->saveRecord(record, error, &*staged));
+        };
+        QCOMPARE(resultOf(f.send(saveCardOf(CardNumber, Later))), QStringLiteral("(busy)"));
+        QCOMPARE(f.record(id).expires, window);
+        QCOMPARE(storedCard(f, id).value(QStringLiteral("cvv")), details ? QStringLiteral("789") : Cvv);
+    }
+}
+
 void TestBrowserBroker::showsThePrompt()
 {
     BrowserPromptWindow prompt;
@@ -2168,6 +2986,47 @@ void TestBrowserBroker::showsThePrompt()
     });
     QVERIFY(!prompt.ownPassword(request, {}));
 
+    // A card: the shop, and the company its fields come from.
+    const auto warning = QStringLiteral("Vaultwerk doesn't know this payment company. Go on only if you trust it.");
+    ApprovalRequest card{.site = QStringLiteral("shop.example"), .name = QStringLiteral("<i>Card")};
+    card.card = true;
+    card.lastFour = QStringLiteral("4242");
+    during([&](QDialog* dialog) {
+        dialog->reject();
+        QCOMPARE(dialog->windowTitle(), QStringLiteral("Fill this card?"));
+        QVERIFY(shows(dialog, card.name) && shows(dialog, QStringLiteral("... 4242")));
+        QVERIFY(shows(dialog, QStringLiteral("Shop: shop.example")));
+        QVERIFY(shows(dialog, QStringLiteral("Windows Hello comes next.")));
+        QVERIFY(!shows(dialog, QStringLiteral("Card fields from")) && !shows(dialog, warning));
+        QVERIFY(!shows(dialog, QStringLiteral("Saved for")));
+    });
+    QVERIFY(!prompt.pin(card, {}));
+    card.payee = QStringLiteral("js.stripe.com");
+    for (const bool known : {true, false}) {
+        card.knownPayee = known;
+        during([&](QDialog* dialog) {
+            dialog->reject();
+            QVERIFY(shows(dialog, QStringLiteral("Card fields from: js.stripe.com")));
+            QCOMPARE(shows(dialog, warning), !known);
+        });
+        QVERIFY(!prompt.pin(card, {}));
+    }
+    card.payee.clear();
+    card.update = true;
+    card.expires = QStringLiteral("2029-08");
+    for (const bool drops : {true, false}) {
+        card.dropsCode = drops;
+        during([&](QDialog* dialog) {
+            dialog->reject();
+            QCOMPARE(dialog->windowTitle(), QStringLiteral("Update this card?"));
+            QVERIFY(shows(dialog, QStringLiteral("... 4242")) && shows(dialog, QStringLiteral("Shop: shop.example")));
+            QVERIFY(shows(dialog, QStringLiteral("Expires: 08/2029")));
+            QCOMPARE(shows(dialog, QStringLiteral("The stored security code is removed")), drops);
+            QVERIFY(!shows(dialog, QStringLiteral("Windows Hello")));
+        });
+        QVERIFY(!prompt.pin(card, {}));
+    }
+
     // Nothing of a long text is cut off, as when a browser connects.
     QString cut = QStringLiteral("not shown");
     during([&](QDialog* dialog) {
@@ -2197,6 +3056,87 @@ void TestBrowserBroker::showsThePrompt()
         QVERIFY(!open);
     }
     prompt.dismiss();
+}
+
+// An address can begin like that of a known company. The end says whose it is.
+void TestBrowserBroker::showsTheEndOfALongAddress()
+{
+    const auto part = QString(60, QLatin1Char('a'));
+    const auto host = QStringLiteral("js.stripe.com.%1.%1.%1.evil.example").arg(part);
+    QVERIFY(host.size() > 200);
+    const auto belongs = QStringLiteral("Belongs to: evil.example");
+
+    BrowserPromptWindow prompt;
+    // What the open window shows, without the places to break a line, or nothing when any of it is cut off.
+    QString shown;
+    const auto look = [&shown] {
+        QTimer::singleShot(0, qApp, [&shown] {
+            shown.clear();
+            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            if (!dialog) {
+                qFatal("The prompt did not open");
+            }
+            QStringList lines;
+            bool cut = !dialog->screen()->availableGeometry().contains(QRect(dialog->pos(), dialog->size()));
+            for (const auto* label : dialog->findChildren<QLabel*>()) {
+                const auto needed = label->fontMetrics().boundingRect(QRect(0, 0, label->width(), 10000),
+                                                                      Qt::TextWordWrap, label->text());
+                cut = cut || needed.width() > label->width() || needed.height() > label->height()
+                      || !dialog->rect().contains(QRect(label->mapTo(dialog, QPoint()), label->size()));
+                lines.append(label->text().remove(QChar(0x200B)));
+            }
+            dialog->reject();
+            shown = cut ? QStringLiteral("cut off") : lines.join(QLatin1Char('\n'));
+        });
+    };
+
+    ApprovalRequest card{.site = QStringLiteral("shop.example"), .name = CardName};
+    card.card = true;
+    card.lastFour = QStringLiteral("4242");
+    card.payee = host;
+    look();
+    QVERIFY(!prompt.pin(card, {}));
+    QVERIFY2(shown.contains(QStringLiteral("Card fields from: %1\n%2").arg(host, belongs)), qPrintable(shown));
+    card.payee.clear();
+    card.site = host + QStringLiteral(":8443");
+    look();
+    QVERIFY(!prompt.ownPassword(card, {}));
+    QVERIFY2(shown.contains(QStringLiteral("Shop: %1:8443\n%2").arg(host, belongs)), qPrintable(shown));
+
+    // A login, with everything that can be long.
+    ApprovalRequest login{.site = host,
+                          .storedSite = QStringLiteral("other.") + host.mid(14),
+                          .name = QString(100, QLatin1Char('W')),
+                          .account = QString(200, QLatin1Char('W'))};
+    look();
+    QVERIFY(!prompt.pin(login, {}));
+    QVERIFY2(shown.contains(QStringLiteral("Site: %1\n%2").arg(host, belongs)), qPrintable(shown));
+    QVERIFY(shown.contains(QStringLiteral("Saved for %1, this page is %2.").arg(login.storedSite, host)));
+
+    // The master password text, as the broker puts it together.
+    Fixture f;
+    f.hello.reason = QStringLiteral("not set up");
+    addCard(f, CardName, WholeCard);
+    f.add(QStringLiteral("Work"), QStringLiteral("https://") + host, QStringLiteral("user"), Value);
+    fillCard(f, cardHandle(f, CardName, QStringLiteral("https://") + host));
+    // What is compared and passed on is the address itself.
+    QVERIFY(!f.prompt.lastReason.contains(QChar(0x200B)));
+    look();
+    QVERIFY(!prompt.masterPassword(f.prompt.lastReason, {}));
+    QVERIFY2(shown.contains(QStringLiteral("Card fields from: %1\n%2").arg(host, belongs)), qPrintable(shown));
+    const auto accounts = f.find(QStringLiteral("https://") + host);
+    f.fill(accounts.first().toObject().value(QStringLiteral("handle")).toString());
+    look();
+    QVERIFY(!prompt.masterPassword(f.prompt.lastReason, {}));
+    QVERIFY2(shown.contains(QStringLiteral("Fill the login Work at %1.\n%2").arg(host, belongs)), qPrintable(shown));
+
+    // Only when it says something new, and not for an address that has none.
+    for (const auto& plain : {QStringLiteral("shop.example"), QStringLiteral("192.0.2.7:8443")}) {
+        card.site = plain;
+        look();
+        QVERIFY(!prompt.pin(card, {}));
+        QVERIFY(shown.contains(QStringLiteral("Shop: ") + plain) && !shown.contains(QStringLiteral("Belongs to")));
+    }
 }
 
 int main(int argc, char* argv[])

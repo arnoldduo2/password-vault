@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-// The part of the popup that offers to save a password. The password itself is not here, only in the worker.
+// The part of the popup that offers to save a password or a card. The password itself is not here, only in the worker,
+// and neither are the card's number and security code.
 
 import { errorText } from "./texts.js";
 
@@ -44,6 +45,39 @@ const PHASES = {
   retry: () => ({ title: SAVE_TITLE, named: true, main: ["Try again", { do: "retry" }] }),
   checking: () => ({ title: SAVE_TITLE, note: "Asking Vaultwerk.", silent: true }),
   saving: () => ({ title: "Saving the password", note: "If Vaultwerk asks, approve it there.", silent: true }),
+  message: () => ({ title: "Vaultwerk", final: true }),
+};
+
+// The same for a card. `parts`: its own fields that can be changed.
+const CARD_NOTES = {
+  ...NOTES,
+  same: () => "This card is already in Vaultwerk.",
+  updated: () => "Card updated in Vaultwerk.",
+  notSaved: () => "The card was not saved.",
+  unlocking: () => "Unlock Vaultwerk. The card is saved after that.",
+  badExpiry: () => "Enter the expiry as MM/YYYY.",
+  limit: () => "Vaultwerk no longer compares cards with the same last four digits until the next unlock.",
+};
+const CARD_TITLE = "Save this card to Vaultwerk?";
+const CARD_PARTS = ["name", "expires", "code"];
+const CARD_PHASES = {
+  new: () => ({ title: CARD_TITLE, parts: CARD_PARTS, main: ["Save", { do: "save" }] }),
+  // The name stays as it is stored.
+  changed: ({ hasCode }) => ({
+    title: "Update this card?",
+    note: `The stored security code is removed${hasCode ? " unless you save the new one" : ""}.`,
+    parts: ["expires", "code"],
+    main: ["Update card", { do: "save" }],
+  }),
+  locked: () => ({
+    title: CARD_TITLE, note: errorText("locked"), parts: CARD_PARTS, main: ["Unlock and save", { do: "unlock" }],
+  }),
+  notRunning: () => ({
+    title: CARD_TITLE, note: errorText("notRunning"), parts: CARD_PARTS, main: ["Start Vaultwerk", { do: "launch" }],
+  }),
+  retry: () => ({ title: CARD_TITLE, parts: CARD_PARTS, main: ["Try again", { do: "retry" }] }),
+  checking: () => ({ title: CARD_TITLE, note: "Asking Vaultwerk.", silent: true }),
+  saving: () => ({ title: "Saving the card", note: "If Vaultwerk asks, approve it there.", silent: true }),
   message: () => ({ title: "Vaultwerk", final: true }),
 };
 
@@ -95,10 +129,11 @@ export function showPrompt(next, callback) {
     shown = "";
     return;
   }
-  const { title, note = "", named, main, second, silent, final } = PHASES[view.phase](view);
+  const isCard = view.subject === "card";
+  const { title, note = "", named, parts = [], main, second, silent, final } = (isCard ? CARD_PHASES : PHASES)[view.phase](view);
   element("title").textContent = title;
   element("site").textContent = view.host;
-  const said = view.note ? (NOTES[view.note]?.(view) ?? errorText(view.note)) : note;
+  const said = view.note ? ((isCard ? CARD_NOTES : NOTES)[view.note]?.(view) ?? errorText(view.note)) : note;
   element("note").textContent = view.unsure && !silent && !final ? `${said} ${UNSURE}`.trim() : said;
   // The same prompt with another note keeps what the user has typed or picked.
   const what = JSON.stringify([view.id, view.phase, view.accounts]);
@@ -107,7 +142,13 @@ export function showPrompt(next, callback) {
   }
   shown = what;
   element("name").hidden = !named;
-  element("username").value = view.username;
+  element("username").value = view.username ?? "";
+  element("card-name").hidden = !parts.includes("name");
+  element("card").value = view.name ?? "";
+  element("card-expires").hidden = !parts.includes("expires");
+  element("expires").value = view.expires ?? "";
+  element("code-label").hidden = !(parts.includes("code") && view.hasCode);
+  element("code").checked = Boolean(view.savesCode);
   const isChoice = view.phase === "choose";
   element("choices").hidden = !isChoice;
   element("choices").replaceChildren(element("question"));
@@ -124,7 +165,8 @@ export function showPrompt(next, callback) {
   }
   element("later").hidden = Boolean(silent);
   element("later").textContent = final ? FINAL_BUTTONS.later : "Not now";
-  element("never").hidden = Boolean(silent || final);
+  // A card is not tied to a site.
+  element("never").hidden = Boolean(silent || final || isCard);
   guarded = true;
   enable();
   setTimeout(() => {
@@ -137,8 +179,13 @@ export function showPrompt(next, callback) {
 
 function act(message) {
   const named = element("name").hidden ? {} : { username: element("username").value };
+  const card = {
+    ...(!element("card-name").hidden && { name: element("card").value }),
+    ...(!element("card-expires").hidden && { expires: element("expires").value }),
+    ...(!element("code-label").hidden && { savesCode: element("code").checked }),
+  };
   const choice = message.choice === null ? { choice: Number(picked()?.value ?? 0) } : {};
-  send({ id: view.id, ...message, ...named, ...choice });
+  send({ id: view.id, ...message, ...named, ...card, ...choice });
 }
 
 for (const id of ["main", "second"]) {

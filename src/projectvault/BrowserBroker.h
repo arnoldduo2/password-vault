@@ -27,8 +27,8 @@ class VaultSession;
 struct ApprovalRequest;
 
 // Answers what the browser extension asks (docs/project-vault-browser-design.md, "Messages"). It decides everything that
-// matters itself: which browser is paired, which logins belong to a site, and that the user approved. A password leaves
-// it only in the reply to an approved `fill`.
+// matters itself: which browser is paired, which logins belong to a site, which frames may have a card's number, and that
+// the user approved. A password leaves it only in the reply to an approved `fill`, a card only in that to `fillCard`.
 class BrowserBroker final : public QObject
 {
     Q_OBJECT
@@ -70,6 +70,9 @@ private:
         bool codeOnly = false;
         // Until then the approval of that fill counts for the code too.
         QDeadlineTimer approved = {};
+        // For a card: the origin of the frame its fields are in. Such a handle fills only that card, and one without it
+        // never a card.
+        QString payee = {};
     };
     // The logins a user name on a page can belong to.
     struct Known
@@ -92,7 +95,24 @@ private:
         QString token;
     };
 
-    // How often `check` was wrong about one login.
+    // What the vault knows of a card typed on a page.
+    struct CardMatch
+    {
+        enum State
+        {
+            New,
+            Changed,
+            Same
+        };
+        State state = New;
+        // The one to update, when it is Changed.
+        std::optional<CatalogRecord> record;
+        bool hasCode = false;
+        // The generation of the shared vault this was read from.
+        QUuid readFrom;
+    };
+
+    // How often a check was wrong about one item.
     struct Guesses
     {
         QList<QDeadlineTimer> wrong;
@@ -106,6 +126,11 @@ private:
     Outcome find(quint64 client, const QJsonObject& request);
     Outcome fill(quint64 client, const QJsonObject& request);
     Outcome code(quint64 client, const QJsonObject& request);
+    // Any site can ask for the cards, so it tells no more than the user agreed to show before a PIN.
+    Outcome findCards(quint64 client, const QJsonObject& request);
+    Outcome fillCard(quint64 client, const QJsonObject& request);
+    // What a tab was offered before is replaced by a new list.
+    void forgetOffers(quint64 client, int tab);
     static Outcome generate(const QJsonObject& request);
     // The 2FA item of a login.
     std::optional<CatalogRecord> seedOf(const QUuid& login) const;
@@ -130,8 +155,25 @@ private:
     // Offers the known logins for an update, and a new login where that is possible.
     Outcome choose(quint64 client, const QJsonObject& request, const Known& known);
     QString newHandle(const Handle& handle);
+    // Compares a typed card with the stored ones that have its last four digits. Returns the error to reply with.
+    QString matchCard(const QJsonObject& request, CardMatch& match);
+    Outcome checkCard(const QJsonObject& request);
+    Outcome saveCard(const QJsonObject& request);
+    // Both return the error to reply with.
+    QString saveNewCard(const QJsonObject& request, const CardMatch& match);
+    QString updateCard(const QJsonObject& request, const CardMatch& match);
+    // Whether a check of these items must be refused. Asked before they are read.
+    bool guessesUsedUp(const QVector<CatalogRecord>& records);
+    void countWrongGuess(const QVector<CatalogRecord>& records);
     // Both store `value` in one step with the record, or change nothing. They return the error to reply with.
-    QString storeShared(const std::optional<QUuid>& known, CatalogRecord record, const QString& value);
+    // `amend` changes the record as it is at that moment, or refuses with false because the window changed it.
+    // `readFrom` is the generation `value` was made from, when it was made from a stored one: with any other it is Busy.
+    QString storeShared(const std::optional<QUuid>& known,
+                        CatalogRecord record,
+                        const QString& value,
+                        const std::function<bool(CatalogRecord&)>& amend = {},
+                        const std::optional<QUuid>& readFrom = {},
+                        bool keepPrevious = true);
     QString storeOwn(const CatalogRecord& known, const ApprovalRequest& request, const QString& value);
 
     // These ask until the answer is right. They return the error to reply with; empty when approved.

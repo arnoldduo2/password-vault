@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8"><title>Fields that are, or look like, card fields</title></head>
+  <body>
+    <div id="place"></div>
+    <script>
+      // ?form=<name>: one form. data-part says which part of a card a field is; one without it is none.
+      const months = (texts) => texts.map(([value, text]) => `<option value="${value}">${text}</option>`).join("");
+      const trap = (style) => `<input id="trap" autocomplete="cc-number" style="${style}">`;
+      const field = `<input data-part="number" autocomplete="cc-number">`;
+      const FORMS = {
+        hints: () => `
+          <input data-part="number" autocomplete="cc-number">
+          <input data-part="expires" autocomplete="cc-exp">
+          <input data-part="cvv" autocomplete="cc-csc" type="password">
+          <input data-part="cardholder" autocomplete="cc-name">`,
+        split: () => `
+          <input data-part="number" autocomplete="cc-number">
+          <input data-part="month" autocomplete="cc-exp-month">
+          <input data-part="year" autocomplete="cc-exp-year">
+          <input data-part="givenName" autocomplete="cc-given-name">
+          <input data-part="familyName" autocomplete="cc-family-name">`,
+        sections: () => `
+          <input data-part="number" autocomplete="section-pay billing cc-number">
+          <input data-part="expires" autocomplete="billing cc-exp">
+          <input data-part="cvv" autocomplete="section-pay cc-csc">`,
+        names: () => `
+          <input data-part="number" name="cardNumber">
+          <input data-part="month" name="expMonth">
+          <input data-part="year" name="expYear">
+          <input data-part="cvv" id="cvc" type="tel" maxlength="4">
+          <input data-part="cardholder" name="nameOnCard">`,
+        underscores: () => `
+          <input data-part="number" name="card_number" autocomplete="off">
+          <input data-part="expires" name="card_expiry" autocomplete="off">
+          <input data-part="cvv" name="security-code" type="password" autocomplete="new-password">
+          <input data-part="givenName" name="cardholder_first_name">
+          <input data-part="familyName" name="cardholder_last_name">`,
+        selects: () => `
+          <input data-part="number" name="cc-number">
+          <select data-part="month" name="exp-month">${months([["1", "01"], ["8", "08"]])}</select>
+          <select data-part="year" name="exp-year">${months([["2029", "2029"]])}</select>`,
+        // The shop knows the card and asks only for its code.
+        codeHint: () => `<input data-part="cvv" autocomplete="cc-csc">`,
+        codeName: () => `<p>Your card ending in 4242</p><input data-part="cvv" name="cvv" type="password">`,
+        codeWords: () => `<p>Your card ending in 4242</p><input data-part="cvv" name="securityCode">`,
+        gift: () => `<p>Gift card</p><input name="giftCardNumber"><input name="gift_card_code">`,
+        loyalty: () => `<input name="loyalty-card-number"><input id="memberCardNumber">`,
+        others: () => `
+          <p>Pay by card later</p>
+          <input name="phone" type="tel"><input name="postcode"><input name="orderNumber">
+          <input name="experience"><input name="account-number">`,
+        twoFactor: () => `
+          <p>Not a card.</p><input name="security-code" inputmode="numeric" maxlength="6">
+          <input name="cardCode" autocomplete="one-time-code">`,
+        codeWithoutCard: () => `<input name="security-code">`,
+        hidden: () => `
+          <input autocomplete="cc-number" style="position: absolute; left: -9999px">
+          <input autocomplete="cc-number" style="opacity: 0">
+          <input autocomplete="cc-number" disabled>
+          <input autocomplete="cc-number" readonly>
+          <input autocomplete="cc-csc" type="hidden">`,
+
+        // The user sees only the field for the code; a trap for the number is hidden beside it.
+        ...Object.fromEntries(Object.entries({
+          faint: () => trap("opacity: 0.01"),
+          faintTogether: () => `<div style="opacity: 0.3"><div style="opacity: 0.3">${trap("")}</div></div>`,
+          farRight: () => trap("position: absolute; left: 9000px"),
+          clipped: () => trap("clip-path: inset(50%)"),
+          clippedAround: () => `<div style="clip-path: circle(0)">${trap("")}</div>`,
+          clippedBelow: () => trap("position: absolute; top: 4000px; clip-path: inset(50%)"),
+          behind: () => trap("position: absolute; top: 0; left: 0; z-index: -1"),
+          behindPanel: () => `
+            <div style="position: relative; z-index: 0">${trap("position: absolute; top: 0; left: 0; z-index: -1")}
+            <div style="height: 60px; background: white">Pay here</div></div>`,
+          behindBelow: () => trap("position: absolute; top: 4000px; z-index: -1"),
+          flat: () => `<div style="height: 0; overflow: hidden">${trap("")}</div>`,
+          flatScroller: () => `<div style="height: 0; overflow: auto">${trap("")}</div>`,
+          leftOfScroller: () => `
+            <div style="height: 60px; overflow: auto; position: relative">${trap("position: absolute; left: -9000px")}</div>`,
+        }).map(([name, trapped]) => [name, () => `<p>Card</p><input data-part="cvv" autocomplete="cc-csc">${trapped()}`])),
+
+        // Fields that the user can get to, or that are only covered or faded a little.
+        below: () => `<div style="height: 3000px"></div>${field}`,
+        scroller: () => `
+          <div style="height: 120px; overflow: auto"><div style="height: 2000px"></div>${field}</div>`,
+        scrollerBelow: () => `
+          <div style="height: 3000px"></div>
+          <div style="height: 120px; overflow-y: scroll"><div style="height: 2000px"></div>${field}</div>`,
+        sideways: () => `
+          <div style="width: 300px; overflow-x: auto"><div style="width: 3000px; padding-left: 2000px">${field}</div></div>`,
+        rounded: () => `
+          <div style="overflow: hidden; border-radius: 8px; clip-path: inset(0 round 8px)">${field}</div>`,
+        roundedBelow: () => `
+          <div style="height: 3000px"></div>
+          <div style="overflow: hidden; clip-path: inset(0 round 8px)">${field}</div>`,
+        // The panel opens out of a box that has no height itself, and does not cut it off.
+        panel: () => `<div style="height: 0; overflow: hidden"><div style="position: absolute; top: 60px">${field}</div></div>`,
+        faded: () => `<div style="opacity: 0.5">${field}</div>`,
+        labelled: () => `
+          <div style="position: relative"><label for="card" style="position: absolute; inset: 0">Card number</label>
+          <input id="card" data-part="number" autocomplete="cc-number"></div>`,
+        banner: () => `${field}<div style="position: fixed; inset: 0; background: white">Cookies?</div>`,
+        // A stack of its own, in which nothing lies above the field.
+        layered: () => `
+          <div style="isolation: isolate"><div style="position: relative; z-index: -1; width: 400px">${field}</div></div>`,
+        wide: () => `<div style="width: 4000px; padding-left: 2500px">${field}</div>`,
+
+        // Banks let their customers sign in with the number of a card.
+        bankLogin: () => `
+          <input id="user" name="cardNumber"><input id="pass" type="password" name="pin">
+          <button formmethod="post" formaction="/post?to=/welcome.html">Sign in</button>`,
+        bankLoginLoose: () => `
+          <input id="user" name="cardNumber" form="none"><input id="pass" type="password" name="pin" form="none">`,
+        // Cards all the same.
+        passwordCode: () => `<input data-part="number" name="cardNumber"><input data-part="cvv" type="password" name="cvv">`,
+        hintedNumber: () => `
+          <input data-part="number" name="cardNumber" autocomplete="cc-number"><input type="password" name="secret">`,
+        withExpiry: () => `
+          <input data-part="number" name="cardNumber"><input data-part="expires" name="expiry"><input type="password" name="secret">`,
+
+        loginScroller: () => `
+          <div style="height: 60px; overflow: auto"><div style="height: 2000px"></div>
+          <input name="user"><input type="password" name="pass"></div>`,
+        loginBelow: () => `<div style="height: 3000px"></div><input name="user"><input type="password" name="pass">`,
+      };
+      document.getElementById("place").innerHTML =
+        `<form>${FORMS[new URLSearchParams(location.search).get("form")]()}</form>`;
+    </script>
+  </body>
+</html>

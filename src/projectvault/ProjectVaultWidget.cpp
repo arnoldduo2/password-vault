@@ -65,6 +65,8 @@
 #include <QLocale>
 #include <QMenu>
 #include <QMessageBox>
+#include <QPainter>
+#include <QPixmap>
 #include <QPlainTextEdit>
 #include <QPropertyAnimation>
 #include <QPushButton>
@@ -502,12 +504,19 @@ void ProjectVaultWidget::refreshTray()
     // With the tray icon the application goes on without a visible window, also when a prompt closes last.
     QApplication::setQuitOnLastWindowClosed(!wanted);
     if (!wanted) {
+        if (m_trayClock) {
+            m_trayClock->stop();
+        }
+        m_trayShown.reset();
         m_tray.reset();
         return;
     }
     auto* menu = new QMenu(this);
-    menu->addAction(tr("Open Vaultwerk"), this, &ProjectVaultWidget::bringForward);
-    menu->addAction(tr("Lock now"), m_session.get(), &VaultSession::lockAll);
+    m_trayStatus = menu->addAction(QString());
+    m_trayStatus->setEnabled(false);
+    menu->addSeparator();
+    m_trayOpen = menu->addAction(tr("Open Vaultwerk"), this, &ProjectVaultWidget::bringForward);
+    m_trayLock = menu->addAction(tr("Lock now"), m_session.get(), &VaultSession::lockAll);
     menu->addSeparator();
     menu->addAction(tr("Quit"), this, &ProjectVaultWidget::quit);
     m_tray = std::make_unique<QSystemTrayIcon>(windowIcon());
@@ -517,9 +526,54 @@ void ProjectVaultWidget::refreshTray()
             bringForward();
         }
     });
-    m_tray->setToolTip(tr("Vaultwerk"));
     m_tray->setContextMenu(menu);
+    if (!m_trayClock) {
+        // The time is told in minutes, so a few seconds are close enough.
+        m_trayClock = new QTimer(this);
+        m_trayClock->setInterval(5000);
+        connect(m_trayClock, &QTimer::timeout, this, &ProjectVaultWidget::refreshTrayStatus);
+        connect(m_session.get(), &VaultSession::stateChanged, this, &ProjectVaultWidget::refreshTrayStatus);
+        connect(m_session.get(), &VaultSession::unlocked, this, &ProjectVaultWidget::refreshTrayStatus);
+    }
+    m_trayClock->start();
+    refreshTrayStatus();
     m_tray->show();
+}
+
+void ProjectVaultWidget::refreshTrayStatus()
+{
+    if (!m_tray) {
+        return;
+    }
+    const bool unlocked = m_session->store() != nullptr;
+    QString status = tr("Locked");
+    if (unlocked) {
+        const auto minutes = (m_session->remainingMs() + 59999) / 60000;
+        if (minutes >= 60) {
+            status = tr("Unlocked · %1 h %2 min left").arg(minutes / 60).arg(minutes % 60);
+        } else if (minutes >= 1) {
+            status = tr("Unlocked · %1 min left").arg(minutes);
+        } else {
+            status = tr("Unlocked · less than a minute left");
+        }
+    }
+    // The icon is drawn again only when the state changes.
+    if (!m_trayShown || *m_trayShown != unlocked) {
+        m_trayShown = unlocked;
+        QPixmap base = windowIcon().pixmap(64, 64);
+        QPainter painter(&base);
+        painter.setRenderHint(QPainter::Antialiasing);
+        const QRectF dot(base.width() * 0.56, base.height() * 0.56, base.width() * 0.4, base.height() * 0.4);
+        painter.setPen(QPen(QColor(255, 255, 255), base.width() * 0.05));
+        painter.setBrush(unlocked ? QColor(0x2f, 0xbf, 0x71) : QColor(0x8b, 0x93, 0xa1));
+        painter.drawEllipse(dot);
+        painter.end();
+        m_tray->setIcon(QIcon(base));
+        m_trayOpen->setText(unlocked ? tr("Open Vaultwerk") : tr("Unlock Vaultwerk"));
+        m_trayLock->setEnabled(unlocked);
+    }
+    m_tray->setToolTip(tr("Vaultwerk") + QLatin1Char('\n') + status);
+    m_trayStatus->setText(status);
 }
 
 void ProjectVaultWidget::quit()
@@ -2206,7 +2260,14 @@ void ProjectVaultWidget::showLeavingGuide()
              "file: it holds every password in plain text. Vaultwerk does not delete anything at Google.")}) {
         layout->addWidget(label(step));
     }
-    auto* cards = label(tr("Cards are not moved. Keep them in the browser, or add them to Vaultwerk by hand first."));
+    // Google leaves cards out of its export.
+    layout->addWidget(label(tr("Cards are not in the exported file. To move them:")));
+    auto* cards = label(QStringList{
+        tr("1. Add each card in Vaultwerk, or save it when Vaultwerk offers it after a payment."),
+        tr("2. Turn on \"Stop the browser saving and filling cards\" in the same toolbar window."),
+        tr("3. Pay once with a card that Vaultwerk filled."),
+        tr("4. Only then delete the cards in the browser and in your Google account."),
+    }.join(QLatin1Char('\n')));
     cards->setObjectName(QStringLiteral("guideCards"));
     layout->addWidget(cards);
     QStringList logins;

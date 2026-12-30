@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+import { onCardFields, serveCard } from "./checkout.js";
 import { connectBrowser, connectionView, launch, refresh, unlock, watchConnection } from "./connection.js";
-import { isList, openList, serveList, takeLogin } from "./fill.js";
+import { closeCards, isList, openList, serveList, takeCard, takeLogin } from "./fill.js";
 import { isOwnPage, onTop, pageOf } from "./pages.js";
 import {
   answerPrompt, isPromptAction, onUsername, popupClosed, promptView, serveSubmission, watchPrompt,
@@ -46,7 +47,8 @@ function servePopup(port) {
   }
 }
 
-// The popup and the list are pages of this extension; a content script may only report a submitted form.
+// The popup and the list are pages of this extension; a content script may only report a submitted form or a
+// typed card.
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name === "popup" && isOwnPage(port.sender, "popup.html", false)) {
     servePopup(port);
@@ -54,6 +56,8 @@ chrome.runtime.onConnect.addListener((port) => {
     serveList(port);
   } else if (port.name === "submitted" && pageOf(port.sender)) {
     serveSubmission(port);
+  } else if (port.name === "card" && pageOf(port.sender)) {
+    serveCard(port);
   } else {
     port.disconnect();
   }
@@ -65,6 +69,9 @@ chrome.runtime.onConnect.addListener((port) => {
 const PAGE_MESSAGES = {
   open: (message, sender) => openList(sender, message),
   take: (message, sender) => takeLogin(sender, message),
+  closeCards: (message, sender) => closeCards(sender),
+  takeCard: (message, sender) => takeCard(sender),
+  cardFields: (message, sender) => onCardFields(pageOf(sender), message.parts),
   top: (message, sender) => onTop(pageOf(sender)),
   username: (message, sender) => onUsername(sender, message.username),
 };

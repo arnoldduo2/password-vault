@@ -107,6 +107,8 @@ private:
     void releaseStore();
     // The tray icon is there only while the browser connection is on; closing the window then only hides it.
     void refreshTray();
+    // Shows on the tray icon whether the vault is unlocked, and for how much longer.
+    void refreshTrayStatus();
     void quit();
     HelloProvider& hello();
     // Runs `work`, which may show a Windows Hello prompt, with the current page disabled.
@@ -300,6 +302,11 @@ private:
     std::unique_ptr<CatalogStore> m_store;
     std::unique_ptr<VaultSession> m_session;
     std::unique_ptr<QSystemTrayIcon> m_tray;
+    QAction* m_trayStatus = nullptr;
+    QAction* m_trayOpen = nullptr;
+    QAction* m_trayLock = nullptr;
+    QTimer* m_trayClock = nullptr;
+    std::optional<bool> m_trayShown;
     // Tests have no tray, and no application to end.
     std::function<bool()> m_trayAvailable;
     std::function<void()> m_exit;

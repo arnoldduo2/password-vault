@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-// The list of logins, in a frame over the page. The page can't read it, but could lay something over it to mislead the
+// The list of logins or cards, in a frame over the page. The page can't read it, but could lay something over it to mislead the
 // user. So a button works only after the browser has seen it uncovered for a moment.
 
 import { errorText } from "./texts.js";
@@ -12,6 +12,8 @@ const STATES = {
   empty: "No logins are saved for this site.",
   chooseCode: "Choose a login to fill its 2FA code.",
   emptyCode: "No 2FA code is saved for this site.",
+  chooseCard: "Choose a card to fill.",
+  emptyCard: "No cards are saved in Vaultwerk.",
   suggest: "Vaultwerk offers to save it after you have sent the form.",
   making: "Making a password.",
   approving: "Approve it in Vaultwerk.",
@@ -24,7 +26,8 @@ const ACTIONS = {
   suggest: ["suggest", "Use a strong password"],
 };
 const NO_ACTION = [
-  "choose", "empty", "chooseCode", "emptyCode", "making", "approving", "starting", "notPaired", "tooShort",
+  "choose", "empty", "chooseCode", "emptyCode", "chooseCard", "emptyCard", "making", "approving", "starting",
+  "notPaired", "tooShort",
 ];
 const COVERED = "The page covers this list, so it can't be used here.";
 
@@ -88,16 +91,21 @@ function addButton(lines, message) {
   observer.observe(button);
 }
 
-function show({ state, note, accounts }) {
+const linesOfLogin = ({ name, username, host }) => [
+  ["name", name], ["quiet", username], ["host", host && `Saved for ${host}`],
+];
+const linesOfCard = ({ name, bank, lastFour, expired }) => [
+  ["name", name], ["quiet", `${bank} ... ${lastFour}`.trim()], ["host", expired && "Expired"],
+];
+
+// `cards` for a card, else `accounts`.
+function show({ state, note, accounts, cards }) {
   observer.disconnect();
   clear.clear();
   rows.replaceChildren();
   text = note ? errorText(note) : (STATES[state] ?? errorText(state));
-  accounts.forEach(({ name, username, host }, index) => {
-    const lines = [["name", name], ["quiet", username]];
-    if (host) {
-      lines.push(["host", `Saved for ${host}`]);
-    }
+  rows.setAttribute("aria-label", cards ? "Your cards" : "Logins for this site");
+  (cards?.map(linesOfCard) ?? accounts.map(linesOfLogin)).forEach((lines, index) => {
     addButton(lines.filter(([, line]) => line), { do: "choose", index });
   });
   if (!NO_ACTION.includes(state)) {

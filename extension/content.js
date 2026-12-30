@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-// Puts the Vaultwerk mark in the login fields of a page, in the field for a 2FA code and in that for a new password of a
-// sign-up, shows the list and fills what the user chose.
+// Puts the Vaultwerk mark in the login fields of a page, in the field for a 2FA code, in that for a new password of a
+// sign-up and in that for the number of a card, shows the list and fills what the user chose.
 // The page is not trusted: it sees that the mark is there, but not what the list shows, and only the user's own click
 // opens it. What this script says about itself is not trusted either; the worker goes by what the browser says.
 
@@ -10,7 +10,15 @@
   const LIST = { width: 320, height: 264 };
   const SCAN_MS = 250;
   const ROOTS_MS = 2000;
+  // What a transition changes when it shows something, and not only its colour.
+  const MOVES = new Set([
+    "opacity", "transform", "translate", "scale", "left", "right", "top", "margin-left", "width", "height", "max-height",
+    "grid-template-rows", "clip-path", "visibility",
+  ]);
   const POINTER_EVENTS = ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "dblclick"];
+
+  const CARD_TITLE = "Vaultwerk cards";
+  const isTop = window === window.top;
 
   // What a mark is for, by what its list is asked for.
   const LABELS = {
@@ -18,12 +26,13 @@
     username: "Vaultwerk: show logins for this field",
     code: "Vaultwerk: fill a 2FA code",
     password: "Vaultwerk: suggest a password",
+    card: "Vaultwerk: fill a payment card",
   };
 
   let forms = [];
   // By input: { host, wants, after }. `after`: the last field of a split code, which the mark is put behind.
   const marks = new Map();
-  // The open list: { host, id, form, input }.
+  // The open list: { host, id, form, input }. `form` is null for a card.
   let list = null;
   let opening = 0;
 
@@ -202,8 +211,9 @@
     if (now || newElements) {
       observeRoots(now);
     }
-    forms = findForms(document);
-    const wanted = new Map(forms.flatMap(markedFields));
+    forms = isAllowedPage ? findForms(document) : [];
+    const card = findCard();
+    const wanted = new Map([...forms.flatMap(markedFields), ...(card ? [[card.number ?? card.cvv, "card"]] : [])]);
     for (const [input, { host, wants }] of marks) {
       if (wanted.get(input) !== wants || !host.isConnected) {
         host.remove();
@@ -264,8 +274,55 @@
     return limits.length > 0 ? Math.min(...limits) : undefined;
   }
 
+  async function openCards(input) {
+    const turn = ++opening;
+    if (!isTop) {
+      // By the focus the shop's page finds this frame among its others.
+      input.focus({ preventScroll: true });
+    }
+    const reply = await send({ type: "open", wants: "card" });
+    if (isTop && turn === opening && reply?.list && input.isConnected) {
+      drawList(reply.list, CARD_TITLE, null, input);
+    }
+  }
+
+  // The frame with the focus. It can take a moment until this page hears of it.
+  async function focusedFrame() {
+    for (let i = 0; i < 20; ++i) {
+      const active = focusedField();
+      if (active?.localName === "iframe") {
+        return active;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    // One in a closed shadow root: what holds it.
+    const active = focusedField();
+    return active === document.body ? null : active;
+  }
+
+  // A payment frame has asked for the list. It would be cut off there.
+  async function drawForFrame(id) {
+    closeList();
+    const turn = ++opening;
+    const frame = await focusedFrame();
+    if (turn === opening && frame) {
+      drawList(id, CARD_TITLE, null, frame);
+    }
+  }
+
+  // This frame can't see whether its list is open in the shop's page.
+  async function toggleCards(input) {
+    if (!(await send({ type: "closeCards" }))) {
+      await openCards(input);
+    }
+  }
+
   async function openList(field) {
     closeList();
+    if (field && isCardField(field)) {
+      await openCards(field);
+      return;
+    }
     // Any field of a split code stands for the first.
     const input = forms.find(({ codes }) => codes.includes(field))?.codes[0] ?? field;
     const wantsOf = (form) => new Map(markedFields(form)).get(input);
@@ -276,20 +333,23 @@
     const turn = ++opening;
     const wants = wantsOf(form);
     const reply = await send({ type: "open", wants, ...(wants === "password" && { maxLength: maxLengthOf(form) }) });
-    if (turn !== opening || !reply?.list || !input.isConnected) {
-      return;
+    if (turn === opening && reply?.list && input.isConnected) {
+      drawList(reply.list, "Vaultwerk logins", form, input);
     }
+  }
+
+  function drawList(id, title, form, input) {
     const host = makeHost(
       "vaultwerk-list", Math.min(LIST.width, innerWidth - 8), Math.min(LIST.height, innerHeight - 8),
     );
     const root = host.attachShadow({ mode: "closed" });
     const frame = document.createElement("iframe");
-    frame.title = "Vaultwerk logins";
+    frame.title = title;
     frame.style.cssText = "display: block; width: 100%; height: 100%; border: 0; border-radius: 8px;";
-    frame.src = `${chrome.runtime.getURL("list.html")}#${reply.list}`;
+    frame.src = `${chrome.runtime.getURL("list.html")}#${id}`;
     frame.addEventListener("load", () => frame.focus(), { once: true });
     root.append(frame);
-    list = { host, id: reply.list, form, input };
+    list = { host, id, form, input };
     layerFor(input).append(host);
     setShown(host, true);
     placeAll();
@@ -307,7 +367,7 @@
   }
 
   async function fill(id) {
-    if (list?.id !== id) {
+    if (list?.id !== id || !list.form) {
       return;
     }
     const { form } = list;
@@ -340,6 +400,24 @@
     }
   }
 
+  // --- The parts of a card ---
+
+  // The worker asks every document of the tab, and goes by the sender of the answer.
+  function tellCards() {
+    lookForRoots();
+    const parts = cardParts();
+    if (parts.length > 0) {
+      send({ type: "cardFields", parts });
+    }
+  }
+
+  async function takeCard() {
+    const values = await send({ type: "takeCard" });
+    if (values) {
+      await fillCard(values);
+    }
+  }
+
   // --- What comes in ---
 
   // Before the page's own listeners, so that a click on the mark neither closes a menu of the page nor is blocked by it.
@@ -349,11 +427,18 @@
       event.stopImmediatePropagation();
       event.preventDefault();
       if (event.type === "click" && event.isTrusted) {
-        const [input] = mark;
-        list?.input === input ? closeList(true) : openList(input);
+        const [input, { wants }] = mark;
+        if (wants === "card" && !isTop) {
+          toggleCards(input);
+        } else {
+          list?.input === input ? closeList(true) : openList(input);
+        }
       }
     } else if (event.type === "pointerdown" && event.isTrusted && event.target !== list?.host) {
       closeList();
+      if (!isTop && findCardFields()) {
+        send({ type: "closeCards" });
+      }
     }
   }
 
@@ -365,15 +450,23 @@
     return active;
   }
 
-  chrome.runtime.onMessage.addListener((message, sender) => {
+  chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (sender.id !== chrome.runtime.id) {
-      return;
+      return false;
     }
     if (message.type === "introduce") {
       // The worker reads the address of the whole page from the sender of this.
       send({ type: "top" });
-    } else if (!isAllowedPage) {
-      return;
+    } else if (!isCardPage) {
+      return false;
+    } else if (message.type === "tellCards") {
+      tellCards();
+    } else if (message.type === "readyCard") {
+      // The worker waits until this is done.
+      takeCard().finally(() => sendResponse(true));
+      return true;
+    } else if (message.type === "draw" && isTop) {
+      drawForFrame(message.list);
     } else if (message.type === "ready") {
       fill(message.list);
     } else if (message.type === "close" && list?.id === message.list) {
@@ -382,9 +475,10 @@
       scan(true);
       openList(focusedField());
     }
+    return false;
   });
 
-  if (!isAllowedPage) {
+  if (!isCardPage) {
     return;
   }
   for (const type of POINTER_EVENTS) {
@@ -401,9 +495,16 @@
       scanSoon();
     }, true);
     addEventListener("scroll", placeSoon, { capture: true, passive: true });
-    addEventListener("resize", placeSoon);
+    addEventListener("resize", () => {
+      placeSoon();
+      scanSoon();
+    });
+    // The next step of a form can slide or fade into view, and is only there at the end of that.
+    for (const type of ["transitionend", "animationend"]) {
+      addEventListener(type, ({ propertyName }) => (!propertyName || MOVES.has(propertyName)) && scanSoon(), true);
+    }
     // Animations and late styles move fields without an event.
-    setInterval(() => marks.size > 0 && !document.hidden && placeAll(), 500);
+    setInterval(() => (marks.size > 0 || list) &&!document.hidden && placeAll(), 500);
   }
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", start, { once: true });

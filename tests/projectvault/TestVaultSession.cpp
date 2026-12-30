@@ -91,6 +91,7 @@ private slots:
     void endsAfterTheLimit();
     void endsAfterASleep();
     void countsTheTimeAsleep();
+    void tellsTheTimeLeft();
     void renewsWithTheMasterPassword();
     void lockAllClosesEverything();
     void closesDuringARead();
@@ -338,6 +339,40 @@ void TestVaultSession::countsTheTimeAsleep()
     QVERIFY(session.renew(password));
     QTest::qWait(50);
     QVERIFY(session.store());
+}
+
+void TestVaultSession::tellsTheTimeLeft()
+{
+    QTemporaryDir directory;
+    VaultSession session;
+    qint64 now = 1000;
+    session.clock = [&now] { return now; };
+    // The jump past the end below is not a sleep.
+    session.maxGapMs = 24 * 60 * 60 * 1000;
+    session.setEnabled(true);
+    QCOMPARE(session.remainingMs(), qint64(0));
+    Window window(session, openVault(directory));
+    QCOMPARE(session.remainingMs(), qint64(session.limitMs));
+    now += 60 * 1000;
+    QCOMPARE(session.remainingMs(), qint64(session.limitMs - 60 * 1000));
+    // The master password starts the time again.
+    auto password = Password;
+    QVERIFY(session.renew(password));
+    QCOMPARE(session.remainingMs(), qint64(session.limitMs));
+    // Never below 0, and 0 once the browser may not use the vault.
+    now += session.limitMs + 5000;
+    QCOMPARE(session.remainingMs(), qint64(0));
+    session.checkTime();
+    QVERIFY(!session.store());
+    QCOMPARE(session.remainingMs(), qint64(0));
+    // A locked window leaves the time running.
+    password = Password;
+    QVERIFY(session.renew(password));
+    window.lock();
+    QVERIFY(session.store());
+    QVERIFY(session.remainingMs() > 0);
+    session.lockAll();
+    QCOMPARE(session.remainingMs(), qint64(0));
 }
 
 void TestVaultSession::renewsWithTheMasterPassword()

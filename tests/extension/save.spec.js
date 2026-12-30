@@ -962,7 +962,39 @@ test("signing in with what was filled for an item with its own password offers n
   expect(await browserApp.sent("check")).toHaveLength(1);
 });
 
-test("a click that was meant for something else does not save", async ({ browserApp }) => {
+test("the security code of a card is not taken for a password", async ({ browserApp }) => {
+  const page = await start(browserApp);
+  await page.goto("https://shop.test/card-shop.html");
+  // No whole card, so that nothing else is offered either.
+  await page.locator("#holder").fill("A Dummy Holder");
+  await page.locator("#cvv").fill("123");
+  await page.getByRole("button", { name: "Pay" }).click();
+  await expectNothing(browserApp, page);
+  expect(await browserApp.sent("check")).toHaveLength(0);
+});
+
+test("a login with the number of a card is saved with it", async ({ browserApp }) => {
+  const page = await start(browserApp);
+  // A published test number.
+  await signIn(page, "https://shop.test/card-variants.html?form=bankLogin", "4242424242424242");
+  const popup = await prompt(browserApp);
+  await button(popup, "Save").click();
+  await expect.poll(() => saves(browserApp)).toEqual([{ username: "4242424242424242", password: TYPED }]);
+  expect(await browserApp.sent("checkCard")).toHaveLength(0);
+});
+
+test("a login beside a card form is still offered", async ({ browserApp }) => {
+  const page = await start(browserApp);
+  await page.goto("https://shop.test/card-shop.html?login");
+  await page.locator("#user").fill("arnold@mail.test");
+  await page.locator("#pass").fill(TYPED);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  const popup = await prompt(browserApp);
+  await button(popup, "Save").click();
+  expect(await saves(browserApp)).toEqual([{ username: "arnold@mail.test", password: TYPED }]);
+});
+
+test("a click that was meant for something else does not save",async ({ browserApp }) => {
   const page = await start(browserApp);
   await signIn(page);
   const popup = await prompt(browserApp);

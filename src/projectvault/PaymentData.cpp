@@ -73,12 +73,12 @@ bool passesLuhn(const QString& digits)
     }
     return sum % 10 == 0;
 }
+} // namespace
 
 bool looksLikeCardNumber(const QString& number)
 {
     return allDigits(number) && number.size() >= 12 && number.size() <= 19 && passesLuhn(number);
 }
-} // namespace
 
 const QVector<PaymentField>& paymentFields(const QString& type)
 {

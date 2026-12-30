@@ -181,8 +181,9 @@ void SettingsPage::addBrowserSection()
     m_browser = addSection(
         tr("Browser"),
         tr("While Vaultwerk is unlocked for the browser, its key stays in memory for up to 4 hours. Filling a password "
-           "asks for the Vaultwerk PIN and Windows Hello, not for the Authenticator code. Filling only a user name, or a "
-           "2FA code within 60 seconds after its password, does not ask."));
+           "or a card asks for the Vaultwerk PIN and Windows Hello, not for the Authenticator code. Filling only a user "
+           "name, or a 2FA code within 60 seconds after its password, does not ask. On any payment page the names, banks "
+           "and last four digits of your cards can be seen before that."));
     m_browser->addWidget(plainLabel(sharedAccountWarning(), QStringLiteral("browserWarning")));
     m_browserStatus = plainLabel({}, QStringLiteral("browserStatus"));
     m_browser->addWidget(m_browserStatus);
@@ -219,8 +220,8 @@ void SettingsPage::addBrowserSection()
 QString SettingsPage::sharedAccountWarning()
 {
     return tr("Someone who uses your Windows account can change the extension's files, or load a false one, and collect "
-              "passwords you fill or type afterwards. They can't open the vault with that. The only full protection is a "
-              "separate Windows account for them, without administrator rights.");
+              "passwords and cards you fill or type afterwards. They can't open the vault with that. The only full "
+              "protection is a separate Windows account for them, without administrator rights.");
 }
 
 void SettingsPage::addBrowserRow(QVBoxLayout* rows,
